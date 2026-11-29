@@ -217,7 +217,7 @@ fn domain_derives_follow_the_inner_type() {
 /// Asserts, at compile time, the traits each domain is expected to have.
 fn add_derive_checks(project_dir: &std::path::Path) {
     let lib_rs = project_dir.join("src/lib.rs");
-    let mut lib = std::fs::read_to_string(&lib_rs).expect("read lib.rs");
+    let mut lib = crate::integration::read_generated(&lib_rs).expect("read lib.rs");
     lib.push_str(indoc! {r#"
 
         fn eq_hash<T: Eq + std::hash::Hash>() {}

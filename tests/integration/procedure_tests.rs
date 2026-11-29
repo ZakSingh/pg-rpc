@@ -98,7 +98,7 @@ fn test_procedure_with_in_parameters() {
 
         // Also check if procedure is in any file
         for file in &["public.rs", "mod.rs", "errors.rs"] {
-            let content = std::fs::read_to_string(output_path.join(file))
+            let content = crate::integration::read_generated(output_path.join(file))
                 .unwrap_or_else(|_| format!("Could not read {}", file));
             if content.contains("update_user_status") {
                 println!("Found update_user_status in {}", file);

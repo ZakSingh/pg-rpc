@@ -1,6 +1,5 @@
 use indoc::indoc;
 use pgrpc::PgrpcBuilder;
-use std::fs;
 use tempfile::TempDir;
 
 use crate::integration::compile_helpers::prettify;
@@ -42,7 +41,7 @@ fn test_check_constraint_enum_generation() {
 
     // Read the generated public.rs (prettified so substring matches are readable)
     let public_rs = prettify(
-        &fs::read_to_string(output_dir.path().join("public.rs"))
+        &crate::integration::read_generated(output_dir.path().join("public.rs"))
             .expect("Should be able to read generated file"),
     );
 
@@ -125,7 +124,7 @@ fn test_check_constraint_or_chain_enum() {
 
     // Read the generated public.rs (prettified so substring matches are readable)
     let public_rs = prettify(
-        &fs::read_to_string(output_dir.path().join("public.rs"))
+        &crate::integration::read_generated(output_dir.path().join("public.rs"))
             .expect("Should be able to read generated file"),
     );
 
@@ -179,7 +178,7 @@ fn test_multi_column_check_constraint_not_enum() {
 
     // Read the generated public.rs if it exists; absence is acceptable since
     // nothing in this schema requires codegen output for the negative case.
-    let public_rs = fs::read_to_string(output_dir.path().join("public.rs"))
+    let public_rs = crate::integration::read_generated(output_dir.path().join("public.rs"))
         .map(|s| prettify(&s))
         .unwrap_or_default();
 
@@ -231,7 +230,7 @@ fn test_complex_check_constraint_not_enum() {
 
     // Read the generated public.rs if it exists; absence is acceptable since
     // nothing in this schema requires codegen output for the negative case.
-    let public_rs = fs::read_to_string(output_dir.path().join("public.rs"))
+    let public_rs = crate::integration::read_generated(output_dir.path().join("public.rs"))
         .map(|s| prettify(&s))
         .unwrap_or_default();
 

@@ -174,7 +174,81 @@ pub(crate) fn decode_err(item: &str, column: &str, index: usize) -> TokenStream 
     quote! { super::errors::DecodeError::at(#item, #column, #index) }
 }
 
-/// Lint suppressions prepended to every file `codegen_split` generates.
+/// One generated module, before it is written out.
+///
+/// The module file holds `header` (imports and anything shared) followed by
+/// one `include!` per unit; each unit is a file of its own in a directory
+/// named after the module. A unit is everything generated for one database
+/// object: a type, a function with its error enum, a query.
+///
+/// The point of the split is rebuild time in the crate that compiles the
+/// output. rustc's incremental cache is keyed on source positions, so in a
+/// single file an edit to one query moves every item after it and invalidates
+/// them all, along with whatever downstream crates instantiated from them.
+/// With a file per unit, an edit stays in its own file.
+#[derive(Default)]
+pub struct Module {
+    pub header: TokenStream,
+    /// Keyed by file stem. Ordered, so the `include!` lines only change when
+    /// a unit is added or removed.
+    pub units: BTreeMap<String, TokenStream>,
+}
+
+impl Module {
+    /// A module that is small or changes rarely enough to stay in one file.
+    pub fn single(tokens: TokenStream) -> Self {
+        Module { header: tokens, units: BTreeMap::new() }
+    }
+
+    /// Add the code for the object called `name`. Two objects whose names
+    /// give the same file stem (a view and a function, overloads, names that
+    /// differ only by case) share a unit.
+    pub fn add_unit(&mut self, name: &str, tokens: TokenStream) {
+        self.units.entry(unit_file_stem(name)).or_default().extend(tokens);
+    }
+
+    /// The module file and its unit files, as `(path relative to the output
+    /// directory, source)`. The module file comes first.
+    pub fn render(&self, module: &str) -> Vec<(String, String)> {
+        let mut main = WARNING_IGNORES.to_string() + &format_tokens(&self.header);
+        if !self.units.is_empty() {
+            main.push('\n');
+        }
+        let mut files = Vec::with_capacity(self.units.len() + 1);
+        for (stem, tokens) in &self.units {
+            main.push_str(&format!("include!(\"{module}/{stem}.rs\");\n"));
+            files.push((format!("{module}/{stem}.rs"), format_tokens(tokens)));
+        }
+        files.insert(0, (format!("{module}.rs"), main));
+        files
+    }
+}
+
+/// File stem for a unit: lowercase ASCII, so two units never differ only by
+/// case (they would be one file on a case-insensitive filesystem).
+fn unit_file_stem(name: &str) -> String {
+    let mut stem: String = name
+        .chars()
+        .map(|c| if c.is_ascii_alphanumeric() { c.to_ascii_lowercase() } else { '_' })
+        .collect();
+    // `<module>/mod.rs` next to `<module>.rs` is an ambiguous module file.
+    if stem.is_empty() || stem == "mod" {
+        stem.push('_');
+    }
+    stem
+}
+
+/// Format generated code one item per line group, so that an edit moves as
+/// little as possible. Falls back to the raw token string if it does not
+/// parse as a file.
+fn format_tokens(tokens: &TokenStream) -> String {
+    match syn::parse2::<syn::File>(tokens.clone()) {
+        Ok(file) => prettyplease::unparse(&file),
+        Err(_) => tokens.to_string(),
+    }
+}
+
+/// Lint suppressions prepended to every generated module file.
 const WARNING_IGNORES: &str = "#![allow(dead_code)]\n#![allow(unused_variables)]\n#![allow(unused_imports)]\n#![allow(unused_mut)]\n#![allow(non_snake_case)]\n\n";
 
 /// Check every `@pgrpc_*` annotation the run has read: on all indexed
@@ -257,7 +331,7 @@ pub fn codegen_split(
     ty_index: &TypeIndex,
     rel_index: &RelIndex,
     config: &Config,
-) -> anyhow::Result<BTreeMap<SchemaName, String>> {
+) -> anyhow::Result<BTreeMap<SchemaName, Module>> {
     // An annotation that is unknown, malformed or on the wrong kind of
     // object fails the run, naming where it is.
     check_annotations(fn_index, ty_index, rel_index, config)?;
@@ -283,37 +357,28 @@ pub fn codegen_split(
         all_schema_refs.entry(schema).or_default().extend(refs);
     }
 
-    // Concatenate via `TokenStream::extend` rather than `quote! { #acc #ts }`,
-    // which would re-tokenize the accumulator on every step (O(n²) in tokens).
-    let mut schema_code: BTreeMap<SchemaName, String> = type_def_code
-        .into_iter()
-        .chain(fn_code)
-        .into_grouping_map()
-        .fold(TokenStream::new(), |mut acc, _, ts| {
-            acc.extend(ts);
-            acc
-        })
-        .iter()
-        .map(|(schema, tokens)| {
-            let referenced_schemas = all_schema_refs.get(schema).cloned().unwrap_or_default();
-            (schema.clone(), schema_file(schema, referenced_schemas, tokens))
-        })
-        .collect();
+    let mut schema_code: BTreeMap<SchemaName, Module> = BTreeMap::new();
+    for (schema, units) in type_def_code.into_iter().chain(fn_code) {
+        let module = schema_code.entry(schema).or_default();
+        for (name, tokens) in units {
+            module.add_unit(&name, tokens);
+        }
+    }
+    for (schema, module) in &mut schema_code {
+        let referenced_schemas = all_schema_refs.get(schema).cloned().unwrap_or_default();
+        module.header = schema_header(schema, referenced_schemas);
+    }
 
     for (module, code) in shared_modules(error_types_code) {
-        schema_code.insert(module.to_string(), WARNING_IGNORES.to_string() + &code.to_string());
+        schema_code.insert(module.to_string(), Module::single(code));
     }
 
     Ok(schema_code)
 }
 
-/// The file for one schema module: imports of the schema modules it refers
-/// to, the shared runtime modules, then its types and functions.
-fn schema_file(
-    schema: &SchemaName,
-    referenced_schemas: BTreeSet<SchemaName>,
-    tokens: &TokenStream,
-) -> String {
+/// The head of one schema module: imports of the schema modules it refers
+/// to and the shared runtime modules. Its types and functions follow as units.
+fn schema_header(schema: &SchemaName, referenced_schemas: BTreeSet<SchemaName>) -> TokenStream {
     // Generate use statements for referenced schemas
     let schema_imports: Vec<TokenStream> = referenced_schemas
         .into_iter()
@@ -328,7 +393,7 @@ fn schema_file(
     // schema module, still reachable under their old paths.
     let datetime_serde = datetime_serde_reexport();
 
-    let code = quote! {
+    quote! {
             #(#schema_imports)*
 
             use postgres_types::private::BytesMut;
@@ -339,10 +404,7 @@ fn schema_file(
 
             #datetime_serde
             pub use super::tsvector;
-
-            #tokens
-        }.to_string();
-    WARNING_IGNORES.to_string() + &code
+        }
 }
 
 /// The modules generated once and shared by every schema module, `queries`,
@@ -633,45 +695,40 @@ fn codegen_types_with_refs(
     type_index: &TypeIndex,
     config: &Config,
 ) -> (
-    BTreeMap<SchemaName, TokenStream>,
+    BTreeMap<SchemaName, Vec<(String, TokenStream)>>,
     BTreeMap<SchemaName, BTreeSet<SchemaName>>,
 ) {
     let mut schema_refs: BTreeMap<SchemaName, BTreeSet<SchemaName>> = BTreeMap::new();
 
-    let type_code: BTreeMap<SchemaName, Vec<(TokenStream, BTreeSet<String>)>> = type_index
+    let type_code: BTreeMap<SchemaName, Vec<(String, TokenStream, BTreeSet<String>)>> = type_index
         .deref()
         .values()
         .map(|t| {
             let schema = t.schema();
             let tokens = t.to_rust(type_index, config);
             let refs = collect_type_refs(t, type_index);
-            (schema, (tokens, refs))
+            (schema, (t.name().to_string(), tokens, refs))
         })
-        .filter(|(_, (tokens, _))| !tokens.is_empty())
+        .filter(|(_, (_, tokens, _))| !tokens.is_empty())
         .into_group_map()
         .into_iter()
         .collect();
 
-    let result: BTreeMap<SchemaName, TokenStream> = type_code
+    let result: BTreeMap<SchemaName, Vec<(String, TokenStream)>> = type_code
         .into_iter()
         .map(|(schema, items)| {
             let mut all_refs = BTreeSet::new();
-            let token_streams: Vec<TokenStream> = items
+            let units: Vec<(String, TokenStream)> = items
                 .into_iter()
-                .map(|(tokens, refs)| {
+                .map(|(name, tokens, refs)| {
                     all_refs.extend(refs);
-                    tokens
+                    (name, tokens)
                 })
                 .collect();
 
             schema_refs.insert(schema.clone(), all_refs);
 
-            (
-                schema,
-                quote! {
-                    #(#token_streams)*
-                },
-            )
+            (schema, units)
         })
         .collect();
 
@@ -971,7 +1028,7 @@ fn codegen_fns_with_refs(
     table_constraints: &BTreeMap<crate::pg_id::PgId, Vec<crate::pg_constraint::Constraint>>,
     config: &Config,
 ) -> (
-    BTreeMap<SchemaName, TokenStream>,
+    BTreeMap<SchemaName, Vec<(String, TokenStream)>>,
     BTreeMap<SchemaName, BTreeSet<SchemaName>>,
 ) {
     let mut schema_refs: BTreeMap<SchemaName, BTreeSet<SchemaName>> = BTreeMap::new();
@@ -982,7 +1039,7 @@ fn codegen_fns_with_refs(
         .into_iter()
         .collect();
 
-    let result: BTreeMap<SchemaName, TokenStream> = schemas
+    let result: BTreeMap<SchemaName, Vec<(String, TokenStream)>> = schemas
         .into_iter()
         .map(|(schema, fns)| {
             let mut all_refs = BTreeSet::new();
@@ -995,23 +1052,24 @@ fn codegen_fns_with_refs(
             // All functions reference the errors module
             all_refs.insert("errors".to_string());
 
-            let fns_rs: Vec<TokenStream> = fns
+            let fns_rs: Vec<(String, TokenStream)> = fns
                 .into_iter()
                 .map(|f| {
                     // Generate error enum for this function
                     let error_enum = f.generate_error_enum(rel_index, table_constraints, config);
                     let fn_impl = f.to_rust(types, config);
-                    quote! {
+                    let unit = quote! {
                         #error_enum
 
                         #fn_impl
-                    }
+                    };
+                    (f.name.to_string(), unit)
                 })
                 .collect();
 
             schema_refs.insert(schema.to_string(), all_refs);
 
-            (schema.to_string(), quote! { #(#fns_rs)* })
+            (schema.to_string(), fns_rs)
         })
         .collect();
 
@@ -1131,22 +1189,21 @@ fn build_prepared_types_slice(
 
 /// Generate code for SQL query files
 pub fn codegen_queries(
-    query_index: &crate::query_index::QueryIndex,
+    queries: &[&crate::query_introspector::IntrospectedQuery],
     type_index: &TypeIndex,
     rel_index: &RelIndex,
     config: &Config,
-) -> anyhow::Result<TokenStream> {
+) -> anyhow::Result<Vec<(String, TokenStream)>> {
     // Collect table constraints for error generation
     let table_constraints = unified_error::collect_table_constraints(rel_index);
 
-    let query_code: Vec<TokenStream> = query_index
-        .values()
-        .map(|query| generate_query_code(query, type_index, &table_constraints, config))
-        .collect::<anyhow::Result<_>>()?;
-
-    Ok(quote! {
-        #(#query_code)*
-    })
+    queries
+        .iter()
+        .map(|query| {
+            let code = generate_query_code(query, type_index, &table_constraints, config)?;
+            Ok((query.name.clone(), code))
+        })
+        .collect()
 }
 
 /// Reports the types of a query's parameters and result columns that codegen
@@ -1768,6 +1825,39 @@ fn column_type(type_oid: OID, nullable: bool, type_index: &TypeIndex) -> TokenSt
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn module_renders_one_file_per_unit() {
+        let mut module = Module::single(quote! { use super::errors; });
+        module.add_unit("zeta", quote! { pub struct Zeta; });
+        module.add_unit("Alpha", quote! { pub struct Alpha; });
+        // Same stem as `Alpha` once lowercased: one file.
+        module.add_unit("alpha", quote! { pub fn alpha() {} });
+        module.add_unit("mod", quote! { pub struct Mod; });
+
+        let files = module.render("api");
+        let names: Vec<&str> = files.iter().map(|(name, _)| name.as_str()).collect();
+        assert_eq!(names, ["api.rs", "api/alpha.rs", "api/mod_.rs", "api/zeta.rs"]);
+
+        let main = &files[0].1;
+        assert!(main.starts_with("#![allow(dead_code)]"), "{main}");
+        assert!(main.contains("use super::errors;"), "{main}");
+        assert!(
+            main.ends_with(
+                "include!(\"api/alpha.rs\");\ninclude!(\"api/mod_.rs\");\ninclude!(\"api/zeta.rs\");\n"
+            ),
+            "{main}"
+        );
+        assert_eq!(files[1].1, "pub struct Alpha;\npub fn alpha() {}\n");
+    }
+
+    #[test]
+    fn module_without_units_is_one_file() {
+        let files = Module::single(quote! { pub fn f() {} }).render("nullable");
+        assert_eq!(files.len(), 1);
+        assert_eq!(files[0].0, "nullable.rs");
+        assert!(!files[0].1.contains("include!"));
+    }
 
     #[test]
     fn test_rewrite_sql_for_defaults_no_defaults() {

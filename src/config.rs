@@ -17,7 +17,28 @@ pub struct Config {
     /// Composite types and views (as "schema.name") that also derive `bon::Builder`
     pub builders: Vec<String>,
     pub queries: Option<QueriesConfig>,
+    /// Query files whose generated functions go to another crate.
+    pub query_targets: Vec<QueryTarget>,
     pub tracing: Option<TracingConfig>,
+}
+
+/// A set of query files generated into a directory of their own, typically
+/// inside the crate that calls them, instead of into the main output.
+///
+/// The crate holding the main output is upstream of everything that touches
+/// the database, so a query generated there recompiles all of it when edited.
+/// A query generated into the crate that uses it recompiles that crate only.
+/// The functions still use the types of the main output, through `types`.
+#[derive(Deserialize, Debug, Clone)]
+#[serde(deny_unknown_fields)]
+pub struct QueryTarget {
+    /// Glob patterns for this target's SQL query files
+    pub paths: Vec<String>,
+    /// Directory for the generated `mod.rs`, `queries.rs` and `queries/`
+    pub output_path: String,
+    /// Rust path, as written in the target's crate, of the module holding the
+    /// main output: `db` or `db::generated`
+    pub types: String,
 }
 
 #[derive(Deserialize, Debug, Clone, Default)]
@@ -66,6 +87,7 @@ impl Default for Config {
             strict_domains: Vec::new(),
             builders: Vec::new(),
             queries: None,
+            query_targets: Vec::new(),
             tracing: None,
         }
     }

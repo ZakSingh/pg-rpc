@@ -22,7 +22,7 @@ pub fn prettify(source: &str) -> String {
 /// generated file always indicates a real test failure.
 pub fn read_pretty(path: impl AsRef<Path>) -> String {
     let path = path.as_ref();
-    let raw = std::fs::read_to_string(path)
+    let raw = crate::integration::read_generated(path)
         .unwrap_or_else(|e| panic!("Failed to read generated file {}: {}", path.display(), e));
     prettify(&raw)
 }
@@ -154,7 +154,7 @@ pub fn add_test_binary(project_dir: &Path, test_name: &str, test_code: &str) {
     // Update Cargo.toml to include the new binary
     let cargo_toml_path = project_dir.join("Cargo.toml");
     let mut cargo_content =
-        std::fs::read_to_string(&cargo_toml_path).expect("Should read Cargo.toml");
+        crate::integration::read_generated(&cargo_toml_path).expect("Should read Cargo.toml");
 
     cargo_content.push_str(&format!(
         r#"

@@ -32,7 +32,7 @@ fn test_postgis_types() {
             .expect("Should generate code");
 
         // Read the generated code
-        let content = std::fs::read_to_string(output_path.join("postgis_test.rs"))
+        let content = crate::integration::read_generated(output_path.join("postgis_test.rs"))
             .expect("Should read generated file");
 
         // Verify geography and geometry types are properly generated
@@ -137,7 +137,7 @@ fn main() {
             eprintln!("stdout: {}", String::from_utf8_lossy(&output.stdout));
             
             // Also print the generated code for debugging
-            let generated = std::fs::read_to_string(output_path.join("postgis_test.rs"))
+            let generated = crate::integration::read_generated(output_path.join("postgis_test.rs"))
                 .expect("Should read generated file");
             eprintln!("Generated code:\n{}", generated);
         }

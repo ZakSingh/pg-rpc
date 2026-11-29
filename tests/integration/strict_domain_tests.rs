@@ -92,7 +92,7 @@ fn test_strict_domain_end_to_end() {
         // mirrors real usage, where generated code is include!-d into the user's
         // crate alongside their impls.
         let lib_rs_path = project.path().join("src/lib.rs");
-        let mut lib_rs = std::fs::read_to_string(&lib_rs_path).expect("read lib.rs");
+        let mut lib_rs = crate::integration::read_generated(&lib_rs_path).expect("read lib.rs");
         lib_rs.push_str(
             r#"
 #[derive(Debug)]

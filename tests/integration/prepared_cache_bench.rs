@@ -79,7 +79,7 @@ fn prepared_statement_cache_speeds_up_repeated_queries() {
 
         // Re-export queries so the test binary can call them.
         let lib_rs = project_dir.path().join("src/lib.rs");
-        let mut lib_src = std::fs::read_to_string(&lib_rs).unwrap();
+        let mut lib_src = crate::integration::read_generated(&lib_rs).unwrap();
         if !lib_src.contains("generated::queries") {
             lib_src.push_str("\n#[allow(unused_imports)] pub use generated::queries::*;\n");
             std::fs::write(&lib_rs, lib_src).unwrap();
@@ -286,7 +286,7 @@ fn prepared_statement_cache_speeds_up_repeated_function_calls() {
 
         // Re-export the api module so the bench binary can call api::bench_get_user.
         let lib_rs = project_dir.path().join("src/lib.rs");
-        let mut lib_src = std::fs::read_to_string(&lib_rs).unwrap();
+        let mut lib_src = crate::integration::read_generated(&lib_rs).unwrap();
         if !lib_src.contains("pub use generated::api") {
             lib_src.push_str("\n#[allow(unused_imports)] pub use generated::api;\n");
             std::fs::write(&lib_rs, lib_src).unwrap();
