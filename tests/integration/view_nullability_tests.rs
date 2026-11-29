@@ -34,7 +34,7 @@ fn test_view_nullability_simple() {
 
         // Read the generated code
         let public_content =
-            std::fs::read_to_string(output_path.join("public.rs")).expect("Should read public.rs");
+            crate::integration::read_generated(output_path.join("public.rs")).expect("Should read public.rs");
 
         // Check that the UserView struct was generated
         assert!(
@@ -92,7 +92,7 @@ fn test_view_nullability_with_joins() {
 
         // Read the generated code
         let public_content =
-            std::fs::read_to_string(output_path.join("public.rs")).expect("Should read public.rs");
+            crate::integration::read_generated(output_path.join("public.rs")).expect("Should read public.rs");
 
         // Check that the view struct was generated
         assert!(
@@ -148,7 +148,7 @@ fn test_view_nullability_with_aggregates() {
 
         // Read the generated code
         let public_content =
-            std::fs::read_to_string(output_path.join("public.rs")).expect("Should read public.rs");
+            crate::integration::read_generated(output_path.join("public.rs")).expect("Should read public.rs");
 
         // Check that the view struct was generated
         assert!(
@@ -198,7 +198,7 @@ fn test_view_nullability_disabled() {
 
         // Read the generated code
         let public_content =
-            std::fs::read_to_string(output_path.join("public.rs")).expect("Should read public.rs");
+            crate::integration::read_generated(output_path.join("public.rs")).expect("Should read public.rs");
 
         // Check that the view struct was generated
         assert!(
@@ -248,7 +248,7 @@ fn test_view_with_manual_annotations() {
 
         // Read the generated code
         let public_content =
-            std::fs::read_to_string(output_path.join("public.rs")).expect("Should read public.rs");
+            crate::integration::read_generated(output_path.join("public.rs")).expect("Should read public.rs");
 
         // Check that the view struct was generated
         assert!(

@@ -1279,6 +1279,7 @@ mod test {
             strict_domains: Vec::new(),
             builders: Vec::new(),
             queries: None,
+            query_targets: Vec::new(),
             tracing: None,
         };
 
@@ -1371,6 +1372,7 @@ mod test {
             strict_domains: Vec::new(),
             builders: Vec::new(),
             queries: None,
+            query_targets: Vec::new(),
             tracing: None,
         };
 
@@ -1433,6 +1435,7 @@ mod test {
             strict_domains: Vec::new(),
             builders: Vec::new(),
             queries: None,
+            query_targets: Vec::new(),
             tracing: Some(TracingConfig {
                 enabled: true,
             }),
@@ -1506,6 +1509,7 @@ mod test {
             strict_domains: Vec::new(),
             builders: Vec::new(),
             queries: None,
+            query_targets: Vec::new(),
             tracing: None,
         };
 

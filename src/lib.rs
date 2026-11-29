@@ -1,4 +1,4 @@
-use crate::codegen::{codegen_split, datetime_serde_reexport};
+use crate::codegen::{codegen_split, datetime_serde_reexport, Module};
 use crate::config::Config;
 use crate::db::Db;
 use crate::fn_index::FunctionIndex;
@@ -14,7 +14,7 @@ use std::path::{Path, PathBuf};
 use std::time::Instant;
 
 // Re-export public types for use in tests and external code
-pub use crate::config::{ErrorsConfig, QueriesConfig, TaskQueueConfig, TracingConfig};
+pub use crate::config::{ErrorsConfig, QueriesConfig, QueryTarget, TaskQueueConfig, TracingConfig};
 
 pub mod annotations;
 pub mod call_graph;
@@ -252,6 +252,43 @@ impl PgrpcBuilder {
         self
     }
 
+    /// Generate the queries in `paths` into `output_path` instead of the main
+    /// output: a directory in the crate that calls them, which then declares
+    /// it as a module. `types` is the Rust path of the main output as that
+    /// crate writes it.
+    ///
+    /// Editing such a query recompiles the crate it is generated into, not
+    /// the crate holding the main output and everything that depends on it.
+    /// Run the generator from somewhere other than the build script of the
+    /// main output's crate for that to hold: Cargo recompiles a crate whenever
+    /// its build script re-runs, changed output or not.
+    ///
+    /// # Example
+    /// ```rust,no_run
+    /// use pgrpc::PgrpcBuilder;
+    ///
+    /// PgrpcBuilder::new()
+    ///     .connection_string("postgres://localhost/mydb")
+    ///     .schema("api")
+    ///     .output_path("crates/db/src/generated")
+    ///     .query_target(["crates/web/sql/**/*.sql"], "crates/web/src/generated", "db::generated")
+    ///     .build()
+    ///     .expect("Failed to generate code");
+    /// ```
+    pub fn query_target(
+        mut self,
+        paths: impl IntoIterator<Item = impl Into<String>>,
+        output_path: impl Into<String>,
+        types: impl Into<String>,
+    ) -> Self {
+        self.config.query_targets.push(QueryTarget {
+            paths: paths.into_iter().map(Into::into).collect(),
+            output_path: output_path.into(),
+            types: types.into(),
+        });
+        self
+    }
+
     /// Enable or disable tracing spans around generated functions
     ///
     /// When enabled, generated functions will be wrapped with tracing spans
@@ -363,7 +400,21 @@ impl PgrpcBuilder {
 
         // If queries are configured, parse and introspect to collect type OIDs
         // We need a temporary TypeIndex for introspection, then rebuild with all OIDs
-        let query_index_opt = if let Some(queries_config) = &config.queries {
+        // One index over the main query files and every target's: a type
+        // that only a target's query uses still has to be generated, and
+        // names stay unique across them.
+        let all_query_paths = config::QueriesConfig {
+            paths: config
+                .queries
+                .iter()
+                .flat_map(|q| &q.paths)
+                .chain(config.query_targets.iter().flat_map(|t| &t.paths))
+                .cloned()
+                .collect(),
+        };
+        let has_queries = config.queries.is_some() || !config.query_targets.is_empty();
+        let query_index_opt = if has_queries {
+            let queries_config = &all_query_paths;
             // Map of domain name -> OID so cast-to-domain columns
             // (`expr::currency`) keep the domain instead of the base type that
             // prepared-statement metadata reports. Covers all non-system
@@ -423,7 +474,7 @@ impl PgrpcBuilder {
 
         // Every generated module, keyed by module name, in the order mod.rs
         // declares them. Schema modules first; the optional extras follow.
-        let mut modules: BTreeMap<String, String> = schema_files
+        let mut modules: BTreeMap<String, Module> = schema_files
             .into_iter()
             .map(|(schema, code)| (module_name(&schema), code))
             .collect();
@@ -442,31 +493,68 @@ impl PgrpcBuilder {
             modules.insert(CUSTOM_ERRORS_MODULE.to_string(), error_code);
         }
 
+        // Each query goes to the first target whose patterns match its file,
+        // or to the main output.
+        let target_files: Vec<std::collections::HashSet<PathBuf>> = config
+            .query_targets
+            .iter()
+            .map(|target| sql_parser::matching_files(&target.paths))
+            .collect::<anyhow::Result<_>>()?;
+        let mut main_queries = Vec::new();
+        let mut target_queries: Vec<Vec<&query_introspector::IntrospectedQuery>> =
+            vec![Vec::new(); config.query_targets.len()];
         if let Some(query_index) = &query_index_opt {
-            if !query_index.is_empty() {
-                let query_code = generate_query_code(query_index, &ty_index, &rel_index, config)
-                    .context("failed to generate query code")?;
-                modules.insert(QUERIES_MODULE.to_string(), query_code);
+            for query in query_index.values() {
+                let file = sql_parser::canonical(Path::new(&query.file_path));
+                match target_files.iter().position(|files| files.contains(&file)) {
+                    Some(target) => target_queries[target].push(query),
+                    None => main_queries.push(query),
+                }
             }
         }
 
-        fs::create_dir_all(output_path)?;
+        if !main_queries.is_empty() {
+            let query_code = generate_query_code(&main_queries, &ty_index, &rel_index, config)
+                .context("failed to generate query code")?;
+            modules.insert(QUERIES_MODULE.to_string(), query_code);
+        }
 
         let mut files_written = 0;
         let mut files_unchanged = 0;
-        let mut write = |file_name: String, content: &str| -> std::io::Result<()> {
-            if write_if_changed(&output_path.join(file_name), content)? {
-                files_written += 1;
-            } else {
-                files_unchanged += 1;
-            }
-            Ok(())
-        };
+        let mut write_modules =
+            |dir: &Path, modules: &BTreeMap<String, Module>, mod_file: &str| -> std::io::Result<()> {
+                let mut write = |file_name: &str, content: &str| -> std::io::Result<()> {
+                    if write_if_changed(&dir.join(file_name), content)? {
+                        files_written += 1;
+                    } else {
+                        files_unchanged += 1;
+                    }
+                    Ok(())
+                };
+                fs::create_dir_all(dir)?;
+                for (module, code) in modules {
+                    let files = code.render(module);
+                    let unit_dir = dir.join(module);
+                    if files.len() > 1 {
+                        fs::create_dir_all(&unit_dir)?;
+                    }
+                    for (file_name, content) in &files {
+                        write(file_name, content)?;
+                    }
+                    remove_stale_units(&unit_dir, module, &files)?;
+                }
+                write("mod.rs", mod_file)
+            };
 
-        for (module, code) in &modules {
-            write(format!("{module}.rs"), code)?;
+        write_modules(output_path, &modules, &generate_mod_file(&modules))?;
+
+        for (target, queries) in config.query_targets.iter().zip(&target_queries) {
+            let query_code = generate_query_code(queries, &ty_index, &rel_index, config)
+                .context("failed to generate query code")?;
+            let mod_file = generate_target_mod_file(target, &modules)?;
+            let target_modules = BTreeMap::from([(QUERIES_MODULE.to_string(), query_code)]);
+            write_modules(Path::new(&target.output_path), &target_modules, &mod_file)?;
         }
-        write("mod.rs".to_string(), &generate_mod_file(&modules))?;
 
         // Not worth a line each in a build log, but worth knowing about.
         let redundant = annotations::redundant_count();
@@ -505,9 +593,6 @@ impl PgrpcBuilder {
         Ok(())
     }
 }
-
-/// Lint suppressions prepended to every generated file.
-const WARNING_IGNORES: &str = "#![allow(dead_code)]\n#![allow(unused_variables)]\n#![allow(unused_imports)]\n#![allow(unused_mut)]\n\n";
 
 const TASKS_MODULE: &str = "tasks";
 const CUSTOM_ERRORS_MODULE: &str = "custom_errors";
@@ -567,7 +652,7 @@ fn generate_task_code(
     task_config: &TaskQueueConfig,
     ty_index: &TypeIndex,
     config: &Config,
-) -> anyhow::Result<Option<String>> {
+) -> anyhow::Result<Option<Module>> {
     let task_index = TaskIndex::new(db_client, task_config)?;
 
     if task_index.is_empty() {
@@ -599,9 +684,9 @@ fn generate_task_code(
             #date_serde_module
 
             #task_enum_code
-        }.to_string();
+        };
 
-    Ok(Some(WARNING_IGNORES.to_string() + &task_code))
+    Ok(Some(Module::single(task_code)))
 }
 
 /// Generate the custom error module.
@@ -614,7 +699,7 @@ fn generate_error_code(
     errors_config: &config::ErrorsConfig,
     ty_index: &TypeIndex,
     config: &Config,
-) -> anyhow::Result<String> {
+) -> anyhow::Result<Module> {
     let error_index = error_type_index::ErrorTypeIndex::new(db_client, errors_config)?;
 
     // Error payloads are decoded from the JSON hint, so `disable_deserialize`
@@ -651,16 +736,38 @@ fn generate_error_code(
             #error_enum
 
             #message_lookup
-        }.to_string();
+        };
 
-    Ok(WARNING_IGNORES.to_string() + &error_code)
+    Ok(Module::single(error_code))
 }
 
-fn generate_mod_file(modules: &BTreeMap<String, String>) -> String {
+fn generate_mod_file(modules: &BTreeMap<String, Module>) -> String {
     modules
         .keys()
         .map(|module| format!("pub mod {module};\n"))
         .collect()
+}
+
+/// `mod.rs` of a query target. Generated code reaches every other module as
+/// `super::<module>`, so importing the main output's modules here is all it
+/// takes for the target's queries to use them from another crate.
+fn generate_target_mod_file(
+    target: &config::QueryTarget,
+    main_modules: &BTreeMap<String, Module>,
+) -> anyhow::Result<String> {
+    let types: syn::Path = syn::parse_str(&target.types).map_err(|e| {
+        anyhow::anyhow!("query target types \"{}\" is not a Rust path: {e}", target.types)
+    })?;
+    let types = quote!(#types).to_string().replace(' ', "");
+    let mut file = format!(
+        "//! Queries generated by pgrpc into the crate that calls them. Their types are in `{types}`.\n\
+         #![allow(unused_imports)]\n\n"
+    );
+    for module in main_modules.keys().filter(|m| m.as_str() != QUERIES_MODULE) {
+        file.push_str(&format!("use {types}::{module};\n"));
+    }
+    file.push_str(&format!("\npub mod {QUERIES_MODULE};\n"));
+    Ok(file)
 }
 
 /// Build view nullability cache by analyzing all views in the database
@@ -819,25 +926,52 @@ fn build_view_nullability_cache(
 
 /// Generate query code from parsed SQL files
 fn generate_query_code(
-    query_index: &query_index::QueryIndex,
+    queries: &[&query_introspector::IntrospectedQuery],
     ty_index: &TypeIndex,
     rel_index: &rel_index::RelIndex,
     config: &Config,
-) -> anyhow::Result<String> {
-    let query_code_tokens = codegen::codegen_queries(query_index, ty_index, rel_index, config)?;
+) -> anyhow::Result<Module> {
     let date_serde_module = datetime_serde_reexport();
 
-    let query_code = quote! {
-            use postgres_types::private::BytesMut;
-            use postgres_types::{IsNull, ToSql, Type};
-            use rust_decimal::Decimal;
+    let mut module = Module::single(quote! {
+        use postgres_types::private::BytesMut;
+        use postgres_types::{IsNull, ToSql, Type};
+        use rust_decimal::Decimal;
 
-            #date_serde_module
+        #date_serde_module
+    });
+    for (name, tokens) in codegen::codegen_queries(queries, ty_index, rel_index, config)? {
+        module.add_unit(&name, tokens);
+    }
+    Ok(module)
+}
 
-            #query_code_tokens
-        }.to_string();
-
-    Ok(WARNING_IGNORES.to_string() + &query_code)
+/// Delete the unit files of `module` that this run did not produce: the
+/// object they were generated for is gone or renamed. Only `.rs` files
+/// directly inside the module's own directory are touched.
+fn remove_stale_units(
+    unit_dir: &Path,
+    module: &str,
+    files: &[(String, String)],
+) -> std::io::Result<()> {
+    let entries = match fs::read_dir(unit_dir) {
+        Ok(entries) => entries,
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(()),
+        Err(e) => return Err(e),
+    };
+    let current: std::collections::HashSet<String> =
+        files.iter().map(|(name, _)| name.clone()).collect();
+    for entry in entries {
+        let path = entry?.path();
+        let is_rs = path.extension().is_some_and(|e| e == "rs");
+        let Some(file_name) = path.file_name().and_then(|n| n.to_str()) else {
+            continue;
+        };
+        if is_rs && path.is_file() && !current.contains(&format!("{module}/{file_name}")) {
+            fs::remove_file(&path)?;
+        }
+    }
+    Ok(())
 }
 
 /// Write content to a file only if it has changed

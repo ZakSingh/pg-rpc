@@ -282,7 +282,7 @@ fn test_view_and_function_workflow() {
             read_pretty(output_path.join("public.rs"))
         } else {
             // Try mod.rs if public.rs doesn't exist
-            std::fs::read_to_string(output_path.join("mod.rs")).unwrap_or_default()
+            crate::integration::read_generated(output_path.join("mod.rs")).unwrap_or_default()
         };
 
         // The view might be generated with different naming conventions

@@ -51,14 +51,24 @@ pgrpc_cli -c pgrpc.toml
 pgrpc_cli -c pgrpc.toml -o src/custom_path/
 ```
 
-This will create a directory structure with separate files for each schema:
+This will create a module per schema, with a file for each type, function and query:
 ```
 src/generated/
 ├── mod.rs
-├── public.rs
+├── public.rs          # imports, then one include! per file below
+├── public/
+│   ├── account.rs
+│   └── ...
 ├── api.rs
+├── api/
+│   ├── create_account.rs
+│   └── ...
 └── ...
 ```
+
+Each directory belongs to pgrpc: a `.rs` file in one that the current run did not
+produce (its function or query was removed or renamed) is deleted. Ignore or commit the
+whole output directory, not just `*.rs` at its top level.
 
 ### Library Usage
 
@@ -107,15 +117,19 @@ include!(concat!(env!("OUT_DIR"), "/pgrpc/mod.rs"));
 let result = api::my_function(&client, arg1, arg2).await?;
 ```
 
-### Performance Benefits
+### Rebuild times
 
-pgrpc generates separate files for each schema, which provides:
-- **Faster incremental compilation**: Only modified schemas need recompilation
-- **Better IDE performance**: Smaller files for language servers to analyze  
-- **Improved build parallelism**: Rust can compile multiple files concurrently
-- **Reduced memory usage**: Compiler handles smaller compilation units
+The generated code is usually the largest thing in the crate that holds it, and that
+crate is upstream of everything that touches the database. Two things keep an edit from
+recompiling more than it has to:
 
-This is especially beneficial for large databases with many schemas and functions.
+- **One file per object.** rustc's incremental cache is keyed on source positions. Were a
+  module one file, editing a query would move every item after it and invalidate them
+  all, in that crate and in each crate that calls them. With a file per type, function
+  and query, an edit changes one file, and files whose content did not change are not
+  rewritten.
+- **[Query targets](#query-targets)** put a crate's queries in that crate, so editing one
+  recompiles that crate instead of the shared one and all its dependents.
 
 ## Configuration reference
 
@@ -136,6 +150,7 @@ rejected, so a typo fails loudly instead of being ignored.
 | `[queries] paths` | | Glob patterns of SQL query files (see [SQL Query Files](#sql-query-files)) |
 | `[task_queue]` | | `schema`, `task_name_column`, `payload_column`, optional `table_schema`/`table_name` (see [Task Queue Integration](#task-queue-integration)) |
 | `[errors]` | | `schema` and optional `raise_function` (see [Typed errors](#typed-errors)) |
+| `[[query_targets]]` | | `paths`, `output_path`, `types`: query files generated into another crate (see [Query targets](#query-targets)) |
 | `[tracing] enabled` | `false` | Wrap generated functions in `tracing` spans named `schema.function` / `queries.name`. Arguments are never recorded. Requires `tracing = "0.1"` |
 
 A schema whose module name collides with a module pgrpc generates itself (`errors`,
@@ -143,6 +158,43 @@ A schema whose module name collides with a module pgrpc generates itself (`error
 `queries` / `custom_errors` when those features are on) is rejected, as are two schemas
 that map to the same module name. The generated modules refer to each other as
 `super::<module>`, so keep them together in one directory.
+
+### Query targets
+
+Every query in `[queries] paths` is generated into the main output. In a workspace where
+that lives in a shared `db` crate, editing any query recompiles `db` and then every crate
+that depends on it. A query target generates a set of query files somewhere else
+instead, normally inside the one crate that calls them:
+
+```toml
+output_path = "crates/db/src/generated"
+
+[queries]
+paths = ["crates/db/sql/queries/**/*.sql"]   # shared queries, optional
+
+[[query_targets]]
+paths = ["crates/web/sql/**/*.sql"]
+output_path = "crates/web/src/generated"
+types = "db::generated"                      # the main output, as `web` names it
+```
+
+```rust
+// crates/web/src/lib.rs
+mod generated;
+pub use generated::queries;
+```
+
+The target directory gets a `mod.rs`, `queries.rs` and `queries/`. Its functions use the
+types, errors and helpers of the main output through `types`; nothing is duplicated. A
+type that only a target's query uses is still generated in the main output. Query names
+are unique across the main output and all targets, and a file matched both by
+`[queries] paths` and by a target goes to the target.
+
+Paths are relative to the directory pgrpc runs in. One run writes the main output and
+every target, so run it as a step of its own (the CLI, or a small binary calling
+`PgrpcBuilder`) rather than from the build script of the crate holding the main output:
+Cargo recompiles a crate whenever its build script re-runs, whether or not the script
+changed any file, and that would bring back the rebuild the target avoids.
 
 Unqualified table, view and function names in analyzed SQL are resolved along the
 connection's `search_path`, as Postgres does. A function's own `SET search_path` clause is

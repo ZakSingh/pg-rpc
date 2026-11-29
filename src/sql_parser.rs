@@ -142,17 +142,13 @@ impl SqlParser {
     pub fn parse_files(&self, patterns: &[String]) -> Result<Vec<ParsedQuery>> {
         use rayon::prelude::*;
 
-        // Collect all file paths first
+        // Collect all file paths first. A file matched by two patterns is
+        // read once.
+        let mut seen = std::collections::HashSet::new();
         let mut paths = Vec::new();
-        for pattern in patterns {
-            let glob_paths = glob::glob(pattern)
-                .map_err(|e| anyhow!("Invalid glob pattern '{}': {}", pattern, e))?;
-            for path_result in glob_paths {
-                let path = path_result
-                    .map_err(|e| anyhow!("Error reading path from glob: {}", e))?;
-                if path.extension().and_then(|s| s.to_str()) == Some("sql") {
-                    paths.push(path);
-                }
+        for path in glob_sql_files(patterns)? {
+            if seen.insert(canonical(&path)) {
+                paths.push(path);
             }
         }
 
@@ -444,6 +440,32 @@ impl Default for SqlParser {
     fn default() -> Self {
         Self::new()
     }
+}
+
+/// The `.sql` files matching `patterns`, in pattern order.
+fn glob_sql_files(patterns: &[String]) -> Result<Vec<PathBuf>> {
+    let mut paths = Vec::new();
+    for pattern in patterns {
+        let glob_paths = glob::glob(pattern)
+            .map_err(|e| anyhow!("Invalid glob pattern '{}': {}", pattern, e))?;
+        for path_result in glob_paths {
+            let path = path_result.map_err(|e| anyhow!("Error reading path from glob: {}", e))?;
+            if path.extension().and_then(|s| s.to_str()) == Some("sql") {
+                paths.push(path);
+            }
+        }
+    }
+    Ok(paths)
+}
+
+/// `path` in a form two spellings of the same file agree on.
+pub fn canonical(path: &Path) -> PathBuf {
+    fs::canonicalize(path).unwrap_or_else(|_| path.to_path_buf())
+}
+
+/// The `.sql` files matching `patterns`, canonicalized.
+pub fn matching_files(patterns: &[String]) -> Result<std::collections::HashSet<PathBuf>> {
+    Ok(glob_sql_files(patterns)?.iter().map(|p| canonical(p)).collect())
 }
 
 #[cfg(test)]

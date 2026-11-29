@@ -30,6 +30,7 @@ pub mod field_select_nullability_tests;
 pub mod function_out_params_tests;
 pub mod miniswap_view_nullability_tests;
 pub mod out_param_nullability_tests;
+pub mod output_layout_tests;
 pub mod postgis_tests;
 pub mod procedure_tests;
 pub mod query_tests;
@@ -224,6 +225,28 @@ pub fn get_test_container() -> &'static PostgresTestContainer {
         let guard = CONTAINER.lock().unwrap();
         std::mem::transmute(guard.as_ref().unwrap())
     }
+}
+
+/// Read a file as `std::fs::read_to_string` does, with every
+/// `include!("...")` line replaced by the file it names. A generated module is
+/// a module file plus one file per type, function or query; this gives tests
+/// the module as one piece of source to make assertions about.
+pub fn read_generated(path: impl AsRef<std::path::Path>) -> std::io::Result<String> {
+    let path = path.as_ref();
+    let source = std::fs::read_to_string(path)?;
+    let dir = path.parent().unwrap_or(std::path::Path::new("."));
+    let mut out = String::with_capacity(source.len());
+    for line in source.lines() {
+        let included = line
+            .strip_prefix("include!(\"")
+            .and_then(|rest| rest.strip_suffix("\");"));
+        match included {
+            Some(file) => out.push_str(&std::fs::read_to_string(dir.join(file))?),
+            None => out.push_str(line),
+        }
+        out.push('\n');
+    }
+    Ok(out)
 }
 
 /// Execute SQL statements from a string
