@@ -190,6 +190,11 @@ type that only a target's query uses is still generated in the main output. Quer
 are unique across the main output and all targets, and a file matched both by
 `[queries] paths` and by a target goes to the target.
 
+The target's crate needs the dependencies the generated functions are written against,
+the same ones the main output's crate has: `tokio-postgres`, `postgres-types`,
+`deadpool-postgres`, `thiserror`, and whichever of `serde`, `time`, `rust_decimal`, `uuid`
+and `tracing` its queries use.
+
 Paths are relative to the directory pgrpc runs in. One run writes the main output and
 every target, so run it as a step of its own (the CLI, or a small binary calling
 `PgrpcBuilder`) rather than from the build script of the crate holding the main output:
