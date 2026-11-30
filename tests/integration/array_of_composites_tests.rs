@@ -9,6 +9,8 @@ use pgrpc::PgrpcBuilder;
 ///   * function returning `composite[]`
 ///   * function taking `composite[]` as a parameter
 ///   * function returning SETOF a row containing a `composite[]` column
+///
+/// Each is called through a query.
 #[test]
 fn test_array_of_composites_codegen_and_runtime() {
     with_isolated_database_and_container(|client, _container, conn_string| {
@@ -44,21 +46,44 @@ fn test_array_of_composites_codegen_and_runtime() {
         "};
         execute_sql(client, schema_sql).expect("Should create test schema");
 
+        let queries_dir = tempfile::TempDir::new().expect("Failed to create temp directory");
+        let query_file = queries_dir.path().join("queries.sql").to_string_lossy().to_string();
+        std::fs::write(
+            &query_file,
+            indoc! {"
+                -- name: get_contacts :one
+                select api.get_contacts();
+
+                -- name: count_contacts :one
+                select api.count_contacts(:cs);
+
+                -- name: contacts_with_label :many
+                select label, contacts from api.contacts_with_label();
+            "},
+        )
+        .expect("write queries");
+        let configure = |b: PgrpcBuilder| {
+            b.schema("public")
+                .schema("api")
+                .queries_config(pgrpc::QueriesConfig { paths: vec![query_file.clone()] })
+                .query_builders([query_file.clone()])
+        };
+
         let temp_dir = tempfile::TempDir::new().expect("Failed to create temp directory");
         let output_path = temp_dir.path();
 
-        PgrpcBuilder::new()
-            .connection_string(conn_string)
-            .output_path(output_path)
-            .schema("public")
-            .schema("api")
-            .build()
-            .expect("Code generation should succeed");
+        configure(
+            PgrpcBuilder::new()
+                .connection_string(conn_string)
+                .output_path(output_path),
+        )
+        .build()
+        .expect("Code generation should succeed");
 
-        let api_content = read_pretty(output_path.join("api.rs"));
-        println!("Generated api.rs (first 4000 chars):\n{}", &api_content.chars().take(4000).collect::<String>());
+        let api_content = read_pretty(output_path.join("queries.rs"));
+        println!("Generated queries.rs (first 4000 chars):\n{}", &api_content.chars().take(4000).collect::<String>());
 
-        // Return type: Vec<public::Contact> (path is `super::public::Contact` from the api module,
+        // Return type: Vec<public::Contact> (path is `super::public::Contact` from the queries module,
         // possibly wrapped in Option for nullability).
         assert!(
             api_content.contains("Vec<super::public::Contact>"),
@@ -81,10 +106,10 @@ fn test_array_of_composites_codegen_and_runtime() {
         );
 
         // Compile & run end-to-end.
-        let project_dir = create_test_cargo_project(conn_string, vec!["public", "api"]);
+        let project_dir = create_test_cargo_project_with(conn_string, configure);
 
         let test_code = indoc! {r#"
-            use test_project::api::*;
+            use test_project::queries::*;
             use test_project::public::Contact;
             use deadpool_postgres::{Config, Runtime};
 

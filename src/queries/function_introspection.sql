@@ -9,11 +9,6 @@ select distinct on (n.nspname, p.proname)
        pg_get_functiondef(p.oid)                                     as function_definition,
        -- Input arguments only (IN, INOUT, VARIADIC).
        p.proargtypes                                                 as arg_oids,
-       -- Their type names, to cast the arguments of a call to an overloaded
-       -- function so that it resolves to this overload.
-       array(select format_type(a.type_oid, null)
-             from unnest(p.proargtypes::oid[]) with ordinality as a(type_oid, position)
-             order by a.position)                                    as arg_type_names,
        p.prorettype                                                  as return_type,
        p.proretset                                                   as returns_set,
        p.proisstrict                                                 as is_strict,

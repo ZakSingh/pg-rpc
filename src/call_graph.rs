@@ -89,7 +89,7 @@ pub fn sql_callees(parsed: &ParseResult) -> BTreeSet<CallTarget> {
 }
 
 /// Turn a `funcname` list (`[schema, name]` or `[name]`) into a [`CallTarget`].
-fn call_target(funcname: &[pg_query::protobuf::Node]) -> Option<CallTarget> {
+pub(crate) fn call_target(funcname: &[pg_query::protobuf::Node]) -> Option<CallTarget> {
     let parts: Vec<&str> = funcname
         .iter()
         .filter_map(|n| match &n.node {

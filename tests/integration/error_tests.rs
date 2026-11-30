@@ -5,6 +5,7 @@ use tempfile::TempDir;
 use crate::integration::compile_helpers::{
     assert_compilation_success, compile_project, create_test_cargo_project, read_pretty,
 };
+use crate::integration::run_helpers::queries_config;
 
 /// Generate code and compile it in a temporary directory, returning the path
 fn setup_generated_code(conn_string: &str) -> TempDir {
@@ -20,6 +21,25 @@ fn setup_generated_code(conn_string: &str) -> TempDir {
         .expect("Code generation should succeed");
 
     temp_dir
+}
+
+/// The generated `queries.rs` for a query that calls `api.get_account_by_email`:
+/// a function's errors are those of the query that calls it.
+fn generate_account_query(conn_string: &str) -> String {
+    let (_queries_dir, queries) = queries_config(indoc! {"
+        -- name: get_account_by_email :one
+        select api.get_account_by_email(:email);
+    "});
+    let temp_dir = TempDir::new().expect("Failed to create temp directory");
+    PgrpcBuilder::new()
+        .connection_string(conn_string)
+        .output_path(temp_dir.path())
+        .schema("public")
+        .schema("api")
+        .queries_config(queries)
+        .build()
+        .expect("Code generation should succeed");
+    read_pretty(temp_dir.path().join("queries.rs"))
 }
 
 #[test]
@@ -73,12 +93,8 @@ fn test_constraint_violation_mapping() {
 #[test]
 fn test_function_specific_error_enums() {
     with_isolated_database_and_container(|_client, _container, conn_string| {
-        let _temp_dir = setup_generated_code(conn_string);
-        let generated_dir = _temp_dir.path();
-
-        // Read the api schema file which contains our test function
-        let api_content =
-            read_pretty(generated_dir.join("api.rs"));
+        // The query that calls our test function
+        let api_content = generate_account_query(conn_string);
 
         // Functions should have their own error enums
         // Looking for GetAccountByEmailError since that's our test function
@@ -205,12 +221,8 @@ fn test_constraint_enum_coverage() {
 #[test]
 fn test_functions_use_specific_errors() {
     with_isolated_database_and_container(|_client, _container, conn_string| {
-        let _temp_dir = setup_generated_code(conn_string);
-        let generated_dir = _temp_dir.path();
-
-        // Check that API functions use function-specific error types
-        let api_content =
-            read_pretty(generated_dir.join("api.rs"));
+        // Check that a query calling an API function has its own error type
+        let api_content = generate_account_query(conn_string);
 
         // Functions should return Result with function-specific error
         assert!(api_content.contains("Result<"));
@@ -458,19 +470,55 @@ fn setup_shop(client: &mut Client) -> Result<(), postgres::Error> {
     )
 }
 
-/// Generated `shop_api.rs` and `errors.rs` for [`setup_shop`].
+/// Generated `queries.rs` and `errors.rs` for [`setup_shop`], with one query
+/// per `shop_api` function, named after it.
 fn generate_shop(client: &mut Client, conn_string: &str) -> (String, String) {
     setup_shop(client).expect("setup");
+    let (_queries_dir, queries) = queries_config(indoc! {"
+        -- name: add_event :exec
+        select shop_api.add_event(:id, :at);
+
+        -- name: create_account :exec
+        select shop_api.create_account(:email);
+
+        -- name: restore_account :exec
+        select shop_api.restore_account(:id);
+
+        -- name: add_item :exec
+        select shop_api.add_item(:sku);
+
+        -- name: upsert_item :exec
+        select shop_api.upsert_item(:sku, :qty);
+
+        -- name: merge_items :exec
+        select shop_api.merge_items();
+
+        -- name: recode_stocked_item :exec
+        select shop_api.recode_stocked_item(:id, :code);
+
+        -- name: dynamic_lookup :one
+        select shop_api.dynamic_lookup(:sku);
+
+        -- name: checked :one
+        select shop_api.checked(:n);
+
+        -- name: delete_parent :exec
+        select shop_api.delete_parent(:id);
+
+        -- name: renumber_parent :exec
+        select shop_api.renumber_parent(:id, :new_id);
+    "});
     let temp_dir = TempDir::new().unwrap();
     let output_path = temp_dir.path().join("generated");
     PgrpcBuilder::new()
         .connection_string(conn_string)
         .schema("shop_api")
+        .queries_config(queries)
         .output_path(&output_path)
         .build()
         .expect("build");
     (
-        read_pretty(output_path.join("shop_api.rs")),
+        read_pretty(output_path.join("queries.rs")),
         read_pretty(output_path.join("errors.rs")),
     )
 }

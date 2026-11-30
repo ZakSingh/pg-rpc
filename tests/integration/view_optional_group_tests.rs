@@ -4,7 +4,7 @@
 //! column's type.
 
 use super::*;
-use crate::integration::run_helpers::{generate_project, run_binary};
+use crate::integration::run_helpers::{generate_project, queries_config, run_binary};
 
 #[test]
 fn optional_view_group_with_non_json_first_column() {
@@ -42,14 +42,16 @@ fn optional_view_group_with_non_json_first_column() {
         )
         .expect("schema");
 
-        let project = generate_project(conn_string, |b| b.schema("vg"));
+        let (_queries_dir, queries) =
+            queries_config("-- name: items :many\nselect vg.items();\n");
+        let project = generate_project(conn_string, |b| b.schema("vg").queries_config(queries));
         run_binary(
             &project,
             conn_string,
             "view_groups",
             "",
             r#"
-    let items = vg::items().exec(&client).await.expect("rows of the view");
+    let items = queries::items(&client).await.expect("rows of the view");
     assert_eq!(items.len(), 2);
 
     let owner = items[0].owner.as_ref().expect("item 1 has an owner");

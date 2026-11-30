@@ -332,6 +332,29 @@ impl<'a> QueryIntrospector<'a> {
         })
     }
 
+    /// The declared type of the catalog column or function result a value is
+    /// read from.
+    fn source_type(&self, source: crate::view_nullability::ColumnSource) -> Option<OID> {
+        if source.of_function {
+            self.fn_index?.result_type(source.rel_oid, &source.column)
+        } else {
+            self.rel_index.column_type(source.rel_oid, &source.column)
+        }
+    }
+
+    /// The procedure a `CALL` statement calls, when it is a known one whose
+    /// name is not overloaded.
+    fn called_procedure(&self, ast: &pg_query::ParseResult) -> Option<&'a crate::pg_fn::PgFn> {
+        let stmt = ast.protobuf.stmts.first()?.stmt.as_ref()?.node.as_ref()?;
+        let N::CallStmt(call) = stmt else {
+            return None;
+        };
+        let target = call_graph::call_target(&call.funccall.as_ref()?.funcname)?;
+        self.fn_index?
+            .resolve_unique(&target)
+            .filter(|f| f.is_procedure)
+    }
+
     /// Resolve the names in a statement: one analysis, by the same engine and
     /// the same rules as view nullability, that answers both "what is this
     /// output column" and "which column does this reference mean".
@@ -341,7 +364,8 @@ impl<'a> QueryIntrospector<'a> {
         ast: &pg_query::ParseResult,
     ) -> Option<StatementAnalysis> {
         let mut analyzer = ViewNullabilityAnalyzer::new(self.rel_index, self.view_nullability_cache)
-            .with_composite_index(self.composite_index);
+            .with_composite_index(self.composite_index)
+            .with_fn_index(self.fn_index);
         match analyzer.analyze_parsed(&ast.protobuf) {
             Ok(analysis) => Some(analysis),
             Err(e) => {
@@ -391,8 +415,9 @@ impl<'a> QueryIntrospector<'a> {
     /// Columns are matched by position. Each takes the nullability the
     /// expression engine inferred. Its type is, in order: the domain it is
     /// cast to; the declared type of the catalog column it is a plain
-    /// reference to (prepared-statement metadata reports a domain's base
-    /// type); the type the prepared statement reported.
+    /// reference to, or of the user function it is a call of
+    /// (prepared-statement metadata reports a domain's base type); the type
+    /// the prepared statement reported.
     ///
     /// Without an analysis, or when its column count differs from the
     /// statement's (we misread the query), every column stays nullable with
@@ -406,6 +431,24 @@ impl<'a> QueryIntrospector<'a> {
     ) -> Vec<QueryColumn> {
         if columns.is_empty() {
             return columns;
+        }
+        // `CALL p(...)` returns the procedure's OUT / INOUT parameters, in
+        // order, as declared and as its comment annotates them.
+        if let Some(outs) = ast
+            .and_then(|ast| self.called_procedure(ast))
+            .map(|procedure| &procedure.out_args)
+            .filter(|outs| outs.len() == columns.len())
+        {
+            return columns
+                .into_iter()
+                .zip(outs)
+                .map(|(col, out)| QueryColumn {
+                    name: col.name,
+                    type_oid: out.type_oid,
+                    nullable: out.nullable,
+                    nullable_due_to_join: false,
+                })
+                .collect();
         }
         if let Some(target) = ast.and_then(dml_target) {
             if self.rel_index.resolve_range_var(target).is_none() {
@@ -442,10 +485,7 @@ impl<'a> QueryIntrospector<'a> {
                 let type_oid = cast_domain_map
                     .get(&col.name)
                     .copied()
-                    .or_else(|| {
-                        let source = output.source?;
-                        self.rel_index.column_type(source.rel_oid, &source.column)
-                    })
+                    .or_else(|| self.source_type(output.source?))
                     .unwrap_or(col.type_oid);
                 log::debug!(
                     "[REFINE] Column '{}': nullable={} (join_nullable={}), type_oid={} -> {}",
@@ -628,7 +668,7 @@ impl<'a> QueryIntrospector<'a> {
                 None => compared_column
                     .filter(|compared| compared.same_type)
                     .and_then(|compared| analysis?.column_ref_source(compared.location))
-                    .and_then(|source| self.rel_index.column_type(source.rel_oid, &source.column)),
+                    .and_then(|source| self.source_type(source)),
             };
 
             // Get context-inferred nullability for this parameter
@@ -1462,6 +1502,7 @@ mod tests {
         cache: crate::view_nullability::ViewNullabilityCache,
         domains: crate::domain_index::DomainIndex,
         composites: crate::composite_index::CompositeIndex,
+        functions: Option<FunctionIndex>,
     }
 
     impl Fixture {
@@ -1475,7 +1516,13 @@ mod tests {
                 cache: Default::default(),
                 domains: crate::domain_index::DomainIndex::empty(),
                 composites: Default::default(),
+                functions: None,
             }
+        }
+
+        fn with_functions(mut self, fns: impl IntoIterator<Item = crate::pg_fn::PgFn>) -> Self {
+            self.functions = Some(FunctionIndex::from_fns(fns, &["public"]));
+            self
         }
 
         fn introspector(&self) -> QueryIntrospector<'_> {
@@ -1485,7 +1532,7 @@ mod tests {
                 None,
                 &self.domains,
                 &self.composites,
-                None,
+                self.functions.as_ref(),
                 None,
             )
         }
@@ -2189,5 +2236,131 @@ mod tests {
         assert_eq!((cols[0].1, cols[1].2), (true, TEXT));
         let cols = result_columns(sql, &["label", "code"]);
         assert_eq!((cols[0].1, cols[1].2), (true, TEXT));
+    }
+
+    /// A type OID standing for a domain: nothing the statement metadata
+    /// (always `TEXT` in these tests) would report.
+    const SLUG: OID = 9001;
+    const REPORT_ROW: OID = 9002;
+
+    fn function(oid: OID, name: &str, return_type_oid: OID) -> crate::pg_fn::PgFn {
+        crate::pg_fn::PgFn {
+            oid,
+            schema: "public".to_string(),
+            name: name.to_string(),
+            args: vec![],
+            out_args: vec![],
+            return_type_oid,
+            returns_set: false,
+            is_strict: false,
+            return_not_null: false,
+            is_procedure: false,
+            overloaded: false,
+            definition: String::new(),
+            language: "plpgsql".to_string(),
+            comment: None,
+            exceptions: vec![],
+            rel_deps: vec![],
+            callees: Default::default(),
+        }
+    }
+
+    fn out_arg(name: &str, type_oid: OID, nullable: bool) -> crate::pg_fn::PgArg {
+        crate::pg_fn::PgArg {
+            name: name.to_string(),
+            type_oid,
+            has_default: false,
+            nullable,
+            nullable_due_to_join: false,
+        }
+    }
+
+    fn function_fixture() -> Fixture {
+        let mut composites = crate::composite_index::CompositeIndex::empty();
+        composites.insert_composite(REPORT_ROW, None, vec![]);
+        let mut fixture = Fixture::new().with_functions([
+            // Annotated `@pgrpc_not_null`, or inferred from a SQL body.
+            crate::pg_fn::PgFn { return_not_null: true, ..function(1, "slug_of", SLUG) },
+            function(2, "maybe_slug", SLUG),
+            crate::pg_fn::PgFn {
+                out_args: vec![out_arg("o_total", INT, false), out_arg("o_slug", SLUG, true)],
+                ..function(3, "report", 2249)
+            },
+            crate::pg_fn::PgFn { returns_set: true, ..function(4, "report_rows", REPORT_ROW) },
+            crate::pg_fn::PgFn { returns_set: true, ..function(5, "slugs", SLUG) },
+            crate::pg_fn::PgFn { return_not_null: true, is_strict: true, ..function(6, "strict_slug", SLUG) },
+            // One of several functions of that name; the index keeps one.
+            crate::pg_fn::PgFn { return_not_null: true, overloaded: true, ..function(7, "twice", SLUG) },
+        ]);
+        fixture.composites = composites;
+        fixture
+    }
+
+    #[test]
+    fn a_called_function_gives_its_result_the_declared_type_and_nullability() {
+        let fixture = function_fixture();
+        let one = |sql: &str| result_columns_in(&fixture, sql, &["x"])[0].clone();
+
+        assert_eq!(one("SELECT public.slug_of($1) AS x"), ("x".to_string(), false, SLUG));
+        // Unqualified: resolved along the search path.
+        assert_eq!(one("SELECT slug_of($1) AS x"), ("x".to_string(), false, SLUG));
+        // Nothing says it cannot be NULL; the type is still the declared one.
+        assert_eq!(one("SELECT public.maybe_slug($1) AS x"), ("x".to_string(), true, SLUG));
+        // A cast, or any other expression around the call, has its own type.
+        assert_eq!(one("SELECT public.slug_of($1)::text AS x"), ("x".to_string(), false, TEXT));
+        assert_eq!(one("SELECT public.slug_of($1) || '!' AS x"), ("x".to_string(), false, TEXT));
+
+        // The rows of a set of composites are rows; values in a set of
+        // scalars may be NULL.
+        assert_eq!(one("SELECT public.report_rows($1) AS x"), ("x".to_string(), false, REPORT_ROW));
+        assert_eq!(one("SELECT public.slugs($1) AS x"), ("x".to_string(), true, SLUG));
+
+        // STRICT: NULL for a NULL argument, whatever the body returns.
+        assert_eq!(one("SELECT public.strict_slug($1) AS x").1, true);
+        assert_eq!(one("SELECT public.strict_slug('a') AS x").1, false);
+
+        // An overloaded name does not say which function is meant.
+        assert_eq!(one("SELECT public.twice($1) AS x"), ("x".to_string(), true, TEXT));
+    }
+
+    #[test]
+    fn a_call_returns_the_procedures_out_parameters() {
+        let fixture = Fixture::new().with_functions([crate::pg_fn::PgFn {
+            is_procedure: true,
+            out_args: vec![out_arg("p_total", INT, false), out_arg("p_slug", SLUG, true)],
+            ..function(1, "tally", 2249)
+        }]);
+        let cols = result_columns_in(&fixture, "CALL public.tally($1, NULL, NULL)", &["p_total", "p_slug"]);
+        assert_eq!(nullable_flags(&cols), vec![false, true]);
+        assert_eq!(types(&cols), vec![INT, SLUG]);
+    }
+
+    #[test]
+    fn a_function_in_from_gives_its_out_columns() {
+        let fixture = function_fixture();
+        let cols = result_columns_in(&fixture, "SELECT * FROM public.report($1)", &["o_total", "o_slug"]);
+        assert_eq!(nullable_flags(&cols), vec![false, true]);
+        assert_eq!(types(&cols), vec![INT, SLUG]);
+
+        // Through aliases, and whatever the column is renamed to.
+        let cols = result_columns_in(
+            &fixture,
+            "SELECT r.o_slug AS slug, r.o_total AS total FROM public.report($1) AS r",
+            &["slug", "total"],
+        );
+        assert_eq!(nullable_flags(&cols), vec![true, false]);
+        assert_eq!(types(&cols), vec![SLUG, INT]);
+
+        // An outer join makes them nullable like any other column.
+        let cols = result_columns_in(
+            &fixture,
+            "SELECT r.o_total FROM widget w LEFT JOIN LATERAL public.report(w.id) r ON w.id = r.o_total",
+            &["o_total"],
+        );
+        assert_eq!(nullable_flags(&cols), vec![true]);
+
+        // A scalar function in FROM is one column named after it.
+        let cols = result_columns_in(&fixture, "SELECT slug_of FROM public.slug_of($1)", &["slug_of"]);
+        assert_eq!(cols, vec![("slug_of".to_string(), false, SLUG)]);
     }
 }

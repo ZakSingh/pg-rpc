@@ -37,7 +37,26 @@ fn timestamp_oid_and_char_round_trip() {
         )
         .expect("schema");
 
-        let project = generate_project(conn_string, |b| b.schema("tm"));
+        let (_queries_dir, queries) = queries_config(indoc! {"
+            -- name: echo_ts :one
+            select tm.echo_ts(:at);
+
+            -- name: echo_oid :one
+            select tm.echo_oid(:oid);
+
+            -- name: echo_char :one
+            select tm.echo_char(:c);
+
+            -- name: events :many
+            select tm.events();
+        "});
+        let query_file = queries.paths[0].clone();
+
+        let project = generate_project(conn_string, |b| {
+            b.schema("tm")
+                .queries_config(queries)
+                .query_builders([query_file])
+        });
         run_binary(
             &project,
             conn_string,
@@ -45,16 +64,16 @@ fn timestamp_oid_and_char_round_trip() {
             "use time::macros::datetime;",
             r#"
     let at: time::PrimitiveDateTime = datetime!(2024-01-02 03:04:05.25);
-    let echoed: Option<time::PrimitiveDateTime> = tm::echo_ts().at(&at).exec(&client).await.expect("timestamp");
+    let echoed: Option<time::PrimitiveDateTime> = queries::echo_ts().at(&at).exec(&client).await.expect("timestamp");
     assert_eq!(echoed, Some(at));
 
-    let echoed: Option<u32> = tm::echo_oid().oid(4_000_000_000).exec(&client).await.expect("oid");
+    let echoed: Option<u32> = queries::echo_oid().oid(4_000_000_000).exec(&client).await.expect("oid");
     assert_eq!(echoed, Some(4_000_000_000));
 
-    let echoed: Option<i8> = tm::echo_char().c(b'q' as i8).exec(&client).await.expect("char");
+    let echoed: Option<i8> = queries::echo_char().c(b'q' as i8).exec(&client).await.expect("char");
     assert_eq!(echoed, Some(b'q' as i8));
 
-    let events = tm::events().exec(&client).await.expect("events");
+    let events = queries::events().exec(&client).await.expect("events");
     assert_eq!(events.len(), 1);
     let event = &events[0];
     assert_eq!(event.at, at);
@@ -78,7 +97,7 @@ fn timestamp_oid_and_char_round_trip() {
 }
 
 /// Types with no Rust mapping (ranges, intervals, …) do not abort
-/// generation: the functions, queries and columns that use them are left
+/// generation: the queries (calls of functions among them) and columns that use them are left
 /// out, and everything else still compiles and runs.
 #[test]
 fn unsupported_types_are_skipped() {
@@ -137,26 +156,53 @@ fn unsupported_types_are_skipped() {
 
             -- name: booking_by_range :many
             select id from un.booking where during && :during;
+
+            -- name: bookings :many
+            select un.bookings();
+
+            -- name: mixed :one
+            select un.mixed(:id);
+
+            -- name: label :one
+            select un.label(:id);
+
+            -- name: takes_range :one
+            select un.takes_range(:r);
+
+            -- name: returns_interval :one
+            select un.returns_interval();
+
+            -- name: returns_span :one
+            select un.returns_span();
+
+            -- name: returns_intervals :one
+            select un.returns_intervals();
+
+            -- name: out_money :one
+            select p_a, p_b from un.out_money();
         "});
 
         let project = generate_project(conn_string, |b| b.schema("un").queries_config(queries));
         let un_rs = read_pretty(project.path().join("src/generated/un.rs"));
         let queries_rs = read_pretty(project.path().join("src/generated/queries.rs"));
 
+        assert!(!un_rs.contains("struct Span"), "`struct Span` should be skipped:\n{un_rs}");
         for skipped in [
             "fn takes_range",
             "fn returns_interval",
             "fn returns_span",
             "fn returns_intervals",
             "fn out_money",
-            "struct Span",
+            "fn booking_took",
+            "fn booking_by_range",
         ] {
-            assert!(!un_rs.contains(skipped), "`{skipped}` should be skipped:\n{un_rs}");
+            assert!(!queries_rs.contains(skipped), "`{skipped}` should be skipped:\n{queries_rs}");
         }
-        for skipped in ["fn booking_took", "fn booking_by_range"] {
-            assert!(!queries_rs.contains(skipped), "`{skipped}` should be skipped");
+        for kept in ["fn booking_label", "fn bookings", "fn mixed", "fn label"] {
+            assert!(queries_rs.contains(kept), "`{kept}` should be generated:\n{queries_rs}");
         }
-        assert!(queries_rs.contains("fn booking_label"));
+        assert!(!un_rs.contains("compile_error"), "nothing should fall through:\n{un_rs}");
+        assert!(!queries_rs.contains("compile_error"), "nothing should fall through:\n{queries_rs}");
         assert!(!un_rs.contains("compile_error"), "nothing should fall through:\n{un_rs}");
 
         run_binary(
@@ -165,14 +211,14 @@ fn unsupported_types_are_skipped() {
             "unsupported",
             "",
             r#"
-    let rows = un::bookings().exec(&client).await.expect("view rows");
+    let rows = queries::bookings(&client).await.expect("view rows");
     assert_eq!(rows.len(), 1);
     assert_eq!((rows[0].id, rows[0].label.as_str()), (1, "first"));
 
-    let mixed = un::mixed().id(5).exec(&client).await.expect("composite");
+    let mixed = queries::mixed(&client, 5).await.expect("composite");
     assert_eq!((mixed.id, mixed.label.as_deref()), (Some(5), Some("m")));
 
-    assert_eq!(un::label().id(1).exec(&client).await.expect("label").as_deref(), Some("first"));
+    assert_eq!(queries::label(&client, 1).await.expect("label").as_deref(), Some("first"));
     assert_eq!(queries::booking_label(&client, 1).await.expect("query"), "first");
 "#,
         );
@@ -254,20 +300,32 @@ fn configured_type_mapping_is_used() {
         )
         .expect("schema");
 
+        let query_file = |queries_dir: &tempfile::TempDir| pgrpc::QueriesConfig {
+            paths: vec![queries_dir.path().join("queries.sql").to_string_lossy().to_string()],
+        };
+        let (queries_dir, _) = queries_config(indoc! {"
+            -- name: echo_mac :one
+            select tmap.echo_mac(:mac);
+
+            -- name: echo_span :one
+            select tmap.echo_span(:span);
+        "});
+
         let generate = |configure: fn(pgrpc::PgrpcBuilder) -> pgrpc::PgrpcBuilder| {
             let out = tempfile::TempDir::new().expect("temp dir");
             configure(
                 pgrpc::PgrpcBuilder::new()
                     .connection_string(conn_string)
                     .schema("tmap")
+                    .queries_config(query_file(&queries_dir))
                     .output_path(out.path()),
             )
             .build()
             .expect("generation should succeed");
-            crate::integration::compile_helpers::read_pretty(out.path().join("tmap.rs"))
+            crate::integration::compile_helpers::read_pretty(out.path().join("queries.rs"))
         };
 
-        // Unmapped: both functions use unsupported types and are left out.
+        // Unmapped: both queries use unsupported types and are left out.
         let unmapped = generate(|b| b);
         assert!(!unmapped.contains("fn echo_mac"), "{unmapped}");
         assert!(!unmapped.contains("fn echo_span"), "{unmapped}");
@@ -286,6 +344,7 @@ fn configured_type_mapping_is_used() {
         let err = pgrpc::PgrpcBuilder::new()
             .connection_string(conn_string)
             .schema("tmap")
+            .queries_config(query_file(&queries_dir))
             .type_mapping("macaddr", "not a type!")
             .output_path(out.path())
             .build()

@@ -3,6 +3,14 @@ use indoc::indoc;
 use pgrpc::*;
 use tempfile::TempDir;
 use crate::integration::compile_helpers::read_pretty;
+use crate::integration::run_helpers::queries_config;
+
+/// Functions are reached through query files; this one calls the function of
+/// the shared test schema.
+const GET_ACCOUNT_BY_EMAIL: &str = "\
+-- name: get_account_by_email :one
+select api.get_account_by_email(:email);
+";
 
 /// Test the complete workflow from schema to working generated code
 #[test]
@@ -19,12 +27,14 @@ fn test_complete_workflow() {
         // Step 2: Generate code
         let temp_dir = TempDir::new().expect("Failed to create temp directory");
         let output_path = temp_dir.path();
+        let (_queries_dir, queries) = queries_config(GET_ACCOUNT_BY_EMAIL);
 
         PgrpcBuilder::new()
             .connection_string(conn_string)
             .output_path(output_path)
             .schema("public")
             .schema("api")
+            .queries_config(queries)
             .build()
             .expect("Code generation should succeed");
 
@@ -34,16 +44,18 @@ fn test_complete_workflow() {
             .map(|e| e.unwrap().file_name().to_string_lossy().to_string())
             .collect();
 
+        // `api` holds only a function, so it has no module of its own: the
+        // function is called through the query.
         assert!(entries.contains(&"mod.rs".to_string()));
         assert!(entries.contains(&"public.rs".to_string()));
-        assert!(entries.contains(&"api.rs".to_string()));
+        assert!(entries.contains(&"queries.rs".to_string()));
         assert!(entries.contains(&"errors.rs".to_string()));
 
         // Step 4: Verify the content of each file has the expected structure
         let mod_content =
             read_pretty(output_path.join("mod.rs"));
         assert!(mod_content.contains("pub mod public;"));
-        assert!(mod_content.contains("pub mod api;"));
+        assert!(mod_content.contains("pub mod queries;"));
 
         let public_content =
             read_pretty(output_path.join("public.rs"));
@@ -51,7 +63,7 @@ fn test_complete_workflow() {
         assert!(public_content.contains("enum Role"));
 
         let api_content =
-            read_pretty(output_path.join("api.rs"));
+            read_pretty(output_path.join("queries.rs"));
         assert!(api_content.contains("get_account_by_email"));
 
         let errors_content =
@@ -89,6 +101,12 @@ fn test_multiple_schema_workflow() {
         // Generate code for multiple schemas
         let temp_dir = TempDir::new().expect("Failed to create temp directory");
         let output_path = temp_dir.path();
+        let (_queries_dir, queries) = queries_config(&format!(
+            "{GET_ACCOUNT_BY_EMAIL}
+-- name: get_test_by_name :one
+select test_schema.get_test_by_name(:name);
+"
+        ));
 
         PgrpcBuilder::new()
             .connection_string(conn_string)
@@ -96,6 +114,7 @@ fn test_multiple_schema_workflow() {
             .schema("public")
             .schema("api")
             .schema("test_schema")
+            .queries_config(queries)
             .build()
             .expect("Code generation should succeed");
 
@@ -105,15 +124,19 @@ fn test_multiple_schema_workflow() {
             .map(|e| e.unwrap().file_name().to_string_lossy().to_string())
             .collect();
 
+        // (`api` holds only a function: it is in `queries.rs`.)
         assert!(entries.contains(&"public.rs".to_string()));
-        assert!(entries.contains(&"api.rs".to_string()));
+        assert!(entries.contains(&"queries.rs".to_string()));
         assert!(entries.contains(&"test_schema.rs".to_string()));
         assert!(entries.contains(&"errors.rs".to_string()));
 
         // Check that test_schema content is correct
         let test_schema_content = read_pretty(output_path.join("test_schema.rs"));
         assert!(test_schema_content.contains("struct TestTable"));
-        assert!(test_schema_content.contains("get_test_by_name"));
+        let queries_content = read_pretty(output_path.join("queries.rs"));
+        assert!(queries_content.contains("get_account_by_email"));
+        assert!(queries_content.contains("get_test_by_name"));
+        assert!(queries_content.contains("test_schema::TestTable"));
 
         // Check that errors include constraints from all schemas
         let errors_content =
@@ -268,12 +291,14 @@ fn test_view_and_function_workflow() {
         // Generate code
         let temp_dir = TempDir::new().expect("Failed to create temp directory");
         let output_path = temp_dir.path();
+        let (_queries_dir, queries) = queries_config(GET_ACCOUNT_BY_EMAIL);
 
         PgrpcBuilder::new()
             .connection_string(conn_string)
             .output_path(output_path)
             .schema("public")
             .schema("api")
+            .queries_config(queries)
             .build()
             .expect("Code generation should succeed");
 
@@ -294,9 +319,9 @@ fn test_view_and_function_workflow() {
                 public_content.contains("struct")
         );
 
-        // Check that API functions are generated
+        // Check that queries calling API functions are generated
         let api_content =
-            read_pretty(output_path.join("api.rs"));
+            read_pretty(output_path.join("queries.rs"));
         assert!(api_content.contains("get_account_by_email"));
         assert!(api_content.contains("pub async fn"));
         assert!(api_content.contains("Result<"));

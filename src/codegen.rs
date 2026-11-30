@@ -3,7 +3,6 @@ use crate::config::Config;
 use crate::exceptions::PgException;
 use crate::fn_index::FunctionIndex;
 use crate::ident::schema_mod_ident;
-use crate::pg_fn::PgFn;
 use crate::pg_type::{field_serde_attrs, unsupported_type, PgType};
 use crate::rel_index::RelIndex;
 use crate::ty_index::TypeIndex;
@@ -344,29 +343,16 @@ pub fn codegen_split(
     let error_types_code = generate_unified_errors(fn_index, &table_constraints, config);
 
     // Generate types and collect referenced schemas
-    let (type_def_code, type_schema_refs) = codegen_types_with_refs(ty_index, config);
-    let (fn_code, fn_schema_refs) =
-        codegen_fns_with_refs(fn_index, ty_index, rel_index, &table_constraints, config);
-
-    // Merge schema references
-    let mut all_schema_refs: BTreeMap<SchemaName, BTreeSet<SchemaName>> = BTreeMap::new();
-    for (schema, refs) in type_schema_refs {
-        all_schema_refs.entry(schema).or_default().extend(refs);
-    }
-    for (schema, refs) in fn_schema_refs {
-        all_schema_refs.entry(schema).or_default().extend(refs);
-    }
+    let (type_def_code, mut schema_refs) = codegen_types_with_refs(ty_index, config);
 
     let mut schema_code: BTreeMap<SchemaName, Module> = BTreeMap::new();
-    for (schema, units) in type_def_code.into_iter().chain(fn_code) {
-        let module = schema_code.entry(schema).or_default();
+    for (schema, units) in type_def_code {
+        let referenced_schemas = schema_refs.remove(&schema).unwrap_or_default();
+        let module = schema_code.entry(schema.clone()).or_default();
+        module.header = schema_header(&schema, referenced_schemas);
         for (name, tokens) in units {
             module.add_unit(&name, tokens);
         }
-    }
-    for (schema, module) in &mut schema_code {
-        let referenced_schemas = all_schema_refs.get(schema).cloned().unwrap_or_default();
-        module.header = schema_header(schema, referenced_schemas);
     }
 
     for (module, code) in shared_modules(error_types_code) {
@@ -399,7 +385,6 @@ fn schema_header(schema: &SchemaName, referenced_schemas: BTreeSet<SchemaName>) 
             use postgres_types::private::BytesMut;
             use postgres_types::{IsNull, ToSql, Type};
             use rust_decimal::Decimal;
-            use bon::builder;
             use postgis_butmaintained::ewkb;
 
             #datetime_serde
@@ -1020,87 +1005,6 @@ fn generate_unified_errors(
     }
 }
 
-/// Generate function definitions and collect referenced schemas
-fn codegen_fns_with_refs(
-    fns: &FunctionIndex,
-    types: &TypeIndex,
-    rel_index: &RelIndex,
-    table_constraints: &BTreeMap<crate::pg_id::PgId, Vec<crate::pg_constraint::Constraint>>,
-    config: &Config,
-) -> (
-    BTreeMap<SchemaName, Vec<(String, TokenStream)>>,
-    BTreeMap<SchemaName, BTreeSet<SchemaName>>,
-) {
-    let mut schema_refs: BTreeMap<SchemaName, BTreeSet<SchemaName>> = BTreeMap::new();
-
-    let schemas: BTreeMap<&str, Vec<&PgFn>> = fns
-        .codegen_fns()
-        .into_group_map_by(|f| f.schema.as_str())
-        .into_iter()
-        .collect();
-
-    let result: BTreeMap<SchemaName, Vec<(String, TokenStream)>> = schemas
-        .into_iter()
-        .map(|(schema, fns)| {
-            let mut all_refs = BTreeSet::new();
-
-            // Collect references from all functions in this schema
-            for pg_fn in &fns {
-                all_refs.extend(collect_fn_refs(pg_fn, types));
-            }
-
-            // All functions reference the errors module
-            all_refs.insert("errors".to_string());
-
-            let fns_rs: Vec<(String, TokenStream)> = fns
-                .into_iter()
-                .map(|f| {
-                    // Generate error enum for this function
-                    let error_enum = f.generate_error_enum(rel_index, table_constraints, config);
-                    let fn_impl = f.to_rust(types, config);
-                    let unit = quote! {
-                        #error_enum
-
-                        #fn_impl
-                    };
-                    (f.name.to_string(), unit)
-                })
-                .collect();
-
-            schema_refs.insert(schema.to_string(), all_refs);
-
-            (schema.to_string(), fns_rs)
-        })
-        .collect();
-
-    (result, schema_refs)
-}
-
-/// Collect all schema references for a function
-fn collect_fn_refs(pg_fn: &PgFn, types: &TypeIndex) -> BTreeSet<String> {
-    let mut refs = BTreeSet::new();
-
-    // Collect from return type
-    if let Some(ret_type) = types.get(&pg_fn.return_type_oid) {
-        if let Some(schema) = get_type_schema(ret_type) {
-            refs.insert(schema);
-        }
-        refs.extend(collect_type_refs(ret_type, types));
-    }
-
-    // Collect from arguments
-    for arg in &pg_fn.args {
-        if let Some(arg_type) = types.get(&arg.type_oid) {
-            if let Some(schema) = get_type_schema(arg_type) {
-                refs.insert(schema);
-            }
-            refs.extend(collect_type_refs(arg_type, types));
-        }
-    }
-
-    refs
-}
-
 /// The most parameters of one query that may fall back to the column
 /// DEFAULT. Each combination of given/omitted needs its own SQL text, so the
 /// generated function carries `2^n` of them.
@@ -1187,12 +1091,14 @@ fn build_prepared_types_slice(
     })
 }
 
-/// Generate code for SQL query files
+/// Generate code for SQL query files. The functions of the queries defined
+/// in `builder_files` (canonical paths) take their parameters by name.
 pub fn codegen_queries(
     queries: &[&crate::query_introspector::IntrospectedQuery],
     type_index: &TypeIndex,
     rel_index: &RelIndex,
     config: &Config,
+    builder_files: &std::collections::HashSet<std::path::PathBuf>,
 ) -> anyhow::Result<Vec<(String, TokenStream)>> {
     // Collect table constraints for error generation
     let table_constraints = unified_error::collect_table_constraints(rel_index);
@@ -1200,7 +1106,13 @@ pub fn codegen_queries(
     queries
         .iter()
         .map(|query| {
-            let code = generate_query_code(query, type_index, &table_constraints, config)?;
+            let file = crate::sql_parser::canonical(std::path::Path::new(&query.file_path));
+            let style = if builder_files.contains(&file) {
+                CallStyle::Builder
+            } else {
+                CallStyle::Positional
+            };
+            let code = generate_query_code(query, type_index, &table_constraints, config, style)?;
             Ok((query.name.clone(), code))
         })
         .collect()
@@ -1247,11 +1159,23 @@ fn query_uses_unsupported_type(
 }
 
 /// Generate code for a single query
+/// How a generated query function takes its parameters.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum CallStyle {
+    /// `f(client, a, b)`. A nullable parameter is `impl Into<Option<T>>`.
+    Positional,
+    /// `f().a(a).b(b).exec(client)`, through a `bon` builder. A nullable
+    /// parameter is `Option<T>`, which the builder makes optional: leaving
+    /// it out, or `maybe_a(None)`, passes NULL.
+    Builder,
+}
+
 fn generate_query_code(
     query: &crate::query_introspector::IntrospectedQuery,
     type_index: &TypeIndex,
     table_constraints: &BTreeMap<crate::pg_id::PgId, Vec<crate::pg_constraint::Constraint>>,
     config: &Config,
+    style: CallStyle,
 ) -> anyhow::Result<TokenStream> {
     use crate::ident::{sql_to_rs_ident, CaseType};
     use crate::sql_parser::QueryType;
@@ -1274,7 +1198,7 @@ fn generate_query_code(
         .iter()
         .map(|param| {
             let param_name = sql_to_rs_ident(&param.name, CaseType::Snake);
-            let param_type = get_param_type(param.type_oid, type_index, param.nullable);
+            let param_type = get_param_type(param.type_oid, type_index, param.nullable, style);
             quote! { #param_name: #param_type }
         })
         .collect();
@@ -1426,7 +1350,7 @@ fn generate_query_code(
     let param_conversions: Vec<TokenStream> = query
         .params
         .iter()
-        .filter(|p| p.nullable)
+        .filter(|p| p.nullable && style == CallStyle::Positional)
         .map(|p| {
             let name = sql_to_rs_ident(&p.name, CaseType::Snake);
             quote! { let #name = #name.into(); }
@@ -1445,10 +1369,12 @@ fn generate_query_code(
             })
             .collect();
 
+        // `query` last: a parameter may be called that, and the references
+        // to the parameters must be taken before the name means the SQL.
         quote! {
-            let query = #sql;
             #(#nullable_domain_bindings)*
             let params: Vec<&(dyn postgres_types::ToSql + Sync)> = vec![#(#param_refs),*];
+            let query = #sql;
         }
     } else {
         // Generate match arms for all 2^N combinations of default-eligible params
@@ -1475,6 +1401,15 @@ fn generate_query_code(
         },
     };
 
+    // `bon` by path: the queries module does not import it.
+    let (builder_attr, client_attr) = match style {
+        CallStyle::Positional => (quote! {}, quote! {}),
+        CallStyle::Builder => (
+            quote! { #[bon::builder(finish_fn = exec)] },
+            quote! { #[builder(finish_fn)] },
+        ),
+    };
+
     Ok(quote! {
         #row_struct
 
@@ -1482,7 +1417,9 @@ fn generate_query_code(
 
         #[doc = #doc_comment]
         #tracing_attr
+        #builder_attr
         pub async fn #fn_name(
+            #client_attr
             client: &impl deadpool_postgres::GenericClient,
             #(#params),*
         ) -> #return_type {
@@ -1737,7 +1674,12 @@ fn generate_row_struct(
 }
 
 /// Get Rust type for a parameter
-fn get_param_type(type_oid: OID, type_index: &TypeIndex, nullable: bool) -> TokenStream {
+fn get_param_type(
+    type_oid: OID,
+    type_index: &TypeIndex,
+    nullable: bool,
+    style: CallStyle,
+) -> TokenStream {
     let base_type = match type_index.get(&type_oid) {
         // Query parameters take floats by value; function arguments have
         // always taken them by reference.
@@ -1748,10 +1690,10 @@ fn get_param_type(type_oid: OID, type_index: &TypeIndex, nullable: bool) -> Toke
         None => quote! { &(dyn postgres_types::ToSql + Sync) },
     };
 
-    if nullable {
-        quote! { impl Into<Option<#base_type>> }
-    } else {
-        base_type
+    match (nullable, style) {
+        (false, _) => base_type,
+        (true, CallStyle::Positional) => quote! { impl Into<Option<#base_type>> },
+        (true, CallStyle::Builder) => quote! { Option<#base_type> },
     }
 }
 
@@ -1958,7 +1900,7 @@ mod tests {
     #[test]
     fn default_params_up_to_the_cap_generate_every_combination() {
         let query = query_with_default_params(MAX_DEFAULT_PARAMS);
-        let code = generate_query_code(&query, &int_types(), &BTreeMap::new(), &Config::default())
+        let code = generate_query_code(&query, &int_types(), &BTreeMap::new(), &Config::default(), CallStyle::Positional)
             .expect("the cap itself is allowed")
             .to_string();
         assert_eq!(
@@ -1971,7 +1913,7 @@ mod tests {
     #[test]
     fn too_many_default_params_is_an_error_not_an_explosion() {
         let query = query_with_default_params(MAX_DEFAULT_PARAMS + 1);
-        let err = generate_query_code(&query, &int_types(), &BTreeMap::new(), &Config::default())
+        let err = generate_query_code(&query, &int_types(), &BTreeMap::new(), &Config::default(), CallStyle::Positional)
             .expect_err("more than the cap must fail");
         let message = format!("{err:#}");
         assert!(message.contains("insert_wide"), "{message}");

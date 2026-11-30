@@ -3,6 +3,16 @@ use tempfile::TempDir;
 use crate::integration::compile_helpers::{
     assert_compilation_success, compile_project, create_test_cargo_project_with, read_pretty,
 };
+use crate::integration::run_helpers::queries_config;
+
+/// The `pub enum <name> { … }` block of a prettified file.
+fn enum_block<'a>(src: &'a str, name: &str) -> &'a str {
+    let start = src
+        .find(&format!("pub enum {name} {{"))
+        .unwrap_or_else(|| panic!("{name} missing"));
+    let block = &src[start..];
+    &block[..block.find("\n}\n").unwrap()]
+}
 
 /// Strip whitespace, braces and the trailing commas prettyplease adds when it
 /// wraps, so substring checks survive formatting.
@@ -128,6 +138,17 @@ fn test_custom_error_types() {
         )
         .expect("Should create check_authorization function");
 
+        // A function's errors are those of the query that calls it.
+        let (_queries_dir, queries) = queries_config(
+            r#"
+            -- name: validate_user :one
+            select core.validate_user(:user_id, :email);
+
+            -- name: check_authorization :one
+            select core.check_authorization(:user_id, :resource, :action);
+            "#,
+        );
+
         // Generate code with errors config
         let temp_dir = TempDir::new().expect("Should create temp directory");
         let output_path = temp_dir.path();
@@ -136,6 +157,7 @@ fn test_custom_error_types() {
             .connection_string(conn_string)
             .schema("core")
             .enable_errors("errors")
+            .queries_config(queries)
             .output_path(output_path)
             .build()
             .expect("Should generate code");
@@ -173,21 +195,20 @@ fn test_custom_error_types() {
             "Should have AuthorizationError variant"
         );
 
-        // Read the generated core.rs file
-        let core_content =
-            read_pretty(output_path.join("core.rs"));
+        // Read the generated queries.rs file
+        let core_content = read_pretty(output_path.join("queries.rs"));
 
         // Hand-written `RAISE ... USING HINT = 'application/json', MESSAGE =
         // jsonb_build_object('type', '<name>', …)` is detected from the literal.
-        let core_compact = compact(&core_content);
         assert!(
-            core_compact.contains(&compact(
+            compact(enum_block(&core_content, "ValidateUserError")).contains(&compact(
                 "ValidationError(super::custom_errors::ValidationError, #[source] tokio_postgres::error::DbError)"
             )),
             "validate_user should carry the typed payload and the DbError:\n{core_content}"
         );
         assert!(
-            core_compact.contains("AuthorizationError(super::custom_errors::AuthorizationError"),
+            compact(enum_block(&core_content, "CheckAuthorizationError"))
+                .contains("AuthorizationError(super::custom_errors::AuthorizationError"),
             "check_authorization should carry its typed payload:\n{core_content}"
         );
         // The JSON-hint arm leads the From<tokio_postgres::Error> match.
@@ -307,7 +328,19 @@ fn test_custom_error_json_deserialization() {
         let queries_path = temp_dir.path().join("queries.sql");
         std::fs::write(
             &queries_path,
-            "-- name: CheckImage :one\nSELECT core.validate_item_image(:item_id) AS ok;\n",
+            r#"
+-- name: CheckImage :one
+SELECT core.validate_item_image(:item_id) AS ok;
+
+-- name: validate_item_image :one
+select core.validate_item_image(:item_id);
+
+-- name: publish_item :one
+select api.publish_item(:item_id);
+
+-- name: insert_item :exec
+select api.insert_item(:image);
+"#,
         )
         .unwrap();
 
@@ -335,39 +368,27 @@ fn test_custom_error_json_deserialization() {
             "Should have item_id field"
         );
 
-        // Read the generated core.rs to verify the function detected the custom error
-        let core_content =
-            read_pretty(output_path.join("core.rs"));
+        // Read the generated queries.rs to verify the query calling the
+        // function detected the custom error
+        let queries_content = read_pretty(output_path.join("queries.rs"));
 
         // The validate_item_image function should have detected the custom error from CALL
-        assert!(
-            core_content.contains("ValidateItemImageError")
-                || core_content.contains("validate_item_image_error"),
-            "Should generate error enum for validate_item_image function"
-        );
-
         let typed = compact("NewItemImageRequired(super::custom_errors::NewItemImageRequired, #[source] tokio_postgres::error::DbError)");
         assert!(
-            compact(&core_content).contains(&typed),
-            "validate_item_image should carry the typed payload:\n{core_content}"
+            compact(enum_block(&queries_content, "ValidateItemImageError")).contains(&typed),
+            "validate_item_image should carry the typed payload:\n{queries_content}"
         );
 
         // Through a call from another schema, and through a trigger on a
         // table the function writes.
-        let api_content = read_pretty(output_path.join("api.rs"));
         for enum_name in ["PublishItemError", "InsertItemError"] {
-            let start = api_content
-                .find(&format!("pub enum {enum_name} {{"))
-                .unwrap_or_else(|| panic!("{enum_name} missing"));
-            let block = &api_content[start..];
-            let block = &block[..block.find("\n}\n").unwrap()];
+            let block = enum_block(&queries_content, enum_name);
             assert!(compact(block).contains(&typed), "{enum_name}: {block}");
         }
 
-        // Through a query file.
-        let queries_content = read_pretty(output_path.join("queries.rs"));
+        // Through a query with a name and column alias of its own.
         assert!(
-            compact(&queries_content).contains(&typed),
+            compact(enum_block(&queries_content, "CheckImageError")).contains(&typed),
             "CheckImageError should carry the typed payload:\n{queries_content}"
         );
 
@@ -455,20 +476,23 @@ fn test_raise_helper_detection_and_payload_struct_shape() {
         )
         .expect("setup");
 
+        let (_queries_dir, queries) = queries_config(
+            "-- name: find_thing :one\nselect app.find_thing(:id);\n",
+        );
+
         let temp_dir = TempDir::new().expect("Should create temp directory");
         let output_path = temp_dir.path();
         pgrpc::PgrpcBuilder::new()
             .connection_string(conn_string)
             .schema("app")
             .enable_errors("errors")
+            .queries_config(queries)
             .output_path(output_path)
             .build()
             .expect("Should generate code");
 
-        let app = read_pretty(output_path.join("app.rs"));
-        let start = app.find("pub enum FindThingError {").expect("FindThingError");
-        let block = &app[start..];
-        let block = &block[..block.find("\n}\n").unwrap()];
+        let app = read_pretty(output_path.join("queries.rs"));
+        let block = enum_block(&app, "FindThingError");
         for variant in ["NotFound(", "Forbidden(", "InAssignment("] {
             assert!(block.contains(variant), "{variant} missing: {block}");
         }

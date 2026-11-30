@@ -6,6 +6,30 @@ use crate::integration::compile_helpers::read_pretty;
 
 /// Helper to test code generation in memory without writing files
 fn test_code_generation(conn_string: &str, schemas: &[&str]) -> HashMap<String, String> {
+    generate_with(conn_string, schemas, None)
+}
+
+/// The query through which the tests below reach `api.get_account_by_email`:
+/// functions are only callable through query files.
+const GET_ACCOUNT_BY_EMAIL: &str = "\
+-- name: get_account_by_email :one
+select api.get_account_by_email(:email);
+";
+
+/// Like [`test_code_generation`], with a query file as well.
+fn test_code_generation_with_queries(
+    conn_string: &str,
+    schemas: &[&str],
+    queries: &str,
+) -> HashMap<String, String> {
+    generate_with(conn_string, schemas, Some(queries))
+}
+
+fn generate_with(
+    conn_string: &str,
+    schemas: &[&str],
+    queries: Option<&str>,
+) -> HashMap<String, String> {
     let temp_dir = TempDir::new().expect("Failed to create temp directory");
     let output_path = temp_dir.path();
 
@@ -16,6 +40,12 @@ fn test_code_generation(conn_string: &str, schemas: &[&str]) -> HashMap<String, 
     for schema in schemas {
         builder = builder.schema(*schema);
     }
+
+    let _queries_dir = queries.map(|queries| {
+        let (dir, config) = crate::integration::run_helpers::queries_config(queries);
+        builder = std::mem::take(&mut builder).queries_config(config);
+        dir
+    });
 
     // Execute the build
     builder.build().expect("Code generation should succeed");
@@ -40,18 +70,24 @@ fn test_code_generation(conn_string: &str, schemas: &[&str]) -> HashMap<String, 
 #[test]
 fn test_basic_code_generation() {
     with_isolated_database_and_container(|_client, _container, conn_string| {
-        let generated = test_code_generation(conn_string, &["public", "api"]);
+        let generated = test_code_generation_with_queries(
+            conn_string,
+            &["public", "api"],
+            GET_ACCOUNT_BY_EMAIL,
+        );
 
-        // Should have generated files for each schema plus mod.rs
+        // Should have generated a file for each schema that has types, one
+        // for the queries, plus mod.rs. `api` holds only a function, which is
+        // reached through the query file.
         assert!(generated.contains_key("mod.rs"));
         assert!(generated.contains_key("public.rs"));
-        assert!(generated.contains_key("api.rs"));
+        assert!(generated.contains_key("queries.rs"));
         assert!(generated.contains_key("errors.rs"));
 
         // Check mod.rs content
         let mod_content = &generated["mod.rs"];
         assert!(mod_content.contains("pub mod public;"));
-        assert!(mod_content.contains("pub mod api;"));
+        assert!(mod_content.contains("pub mod queries;"));
     });
 }
 
@@ -129,9 +165,10 @@ fn test_struct_generation() {
 #[test]
 fn test_function_generation() {
     with_isolated_database_and_container(|_client, _container, conn_string| {
-        let generated = test_code_generation(conn_string, &["api"]);
+        let generated =
+            test_code_generation_with_queries(conn_string, &["api"], GET_ACCOUNT_BY_EMAIL);
 
-        let api_content = &generated["api.rs"];
+        let api_content = &generated["queries.rs"];
 
         // Should generate the API function
         assert!(api_content.contains("get_account_by_email"));
@@ -197,11 +234,15 @@ fn test_constraint_enum_details() {
 #[test]
 fn test_cross_schema_references() {
     with_isolated_database_and_container(|_client, _container, conn_string| {
-        let generated = test_code_generation(conn_string, &["public", "api"]);
+        let generated = test_code_generation_with_queries(
+            conn_string,
+            &["public", "api"],
+            GET_ACCOUNT_BY_EMAIL,
+        );
 
-        let api_content = &generated["api.rs"];
+        let api_content = &generated["queries.rs"];
 
-        // API functions should reference types from other schemas
+        // Queries calling API functions should reference types from other schemas
         // Should use crate:: for cross-schema references
         assert!(
             api_content.contains("crate::public::Account")

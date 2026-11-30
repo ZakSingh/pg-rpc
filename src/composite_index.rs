@@ -283,6 +283,11 @@ impl CompositeIndex {
         None
     }
 
+    /// Whether `type_oid` is a composite type (not a domain over one).
+    pub fn is_composite(&self, type_oid: OID) -> bool {
+        self.composites.contains_key(&type_oid)
+    }
+
     /// Resolve attribute `attr` of `type_oid`, where `type_oid` is a composite
     /// or a domain (possibly nested) over one.
     ///

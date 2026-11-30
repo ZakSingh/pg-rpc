@@ -4,7 +4,8 @@
 
 use super::*;
 use crate::integration::compile_helpers::read_pretty;
-use crate::integration::run_helpers::{generate_project, run_binary};
+use crate::integration::run_helpers::{generate_project, queries_config, run_binary};
+use indoc::indoc;
 
 /// A `prefix__` group of a SQL function's result columns that comes from the
 /// nullable side of an outer join is `Option<Struct>`, as it is for views
@@ -35,16 +36,20 @@ fn grouped_out_params_from_an_outer_join_are_optional() {
         )
         .expect("schema");
 
-        let project = generate_project(conn_string, |b| b.schema("gp"));
+        let (_queries_dir, queries) = queries_config(indoc! {"
+            -- name: pets :many
+            select id, name, owner__id, owner__name from gp.pets();
+        "});
+        let project = generate_project(conn_string, |b| b.schema("gp").queries_config(queries));
         run_binary(
             &project,
             conn_string,
             "grouped_out",
             "",
             r#"
-    let pets = gp::pets().exec(&client).await.expect("pets");
+    let pets = queries::pets(&client).await.expect("pets");
     assert_eq!(pets.len(), 2);
-    let owner: &Option<gp::PetsRowOwner> = &pets[0].owner;
+    let owner: &Option<queries::PetsRowOwner> = &pets[0].owner;
     let owner = owner.as_ref().expect("rex has an owner");
     assert_eq!(Option::<i32>::from(owner.id), Some(10));
     assert_eq!(Option::<String>::from(owner.name.clone()).as_deref(), Some("ann"));
@@ -178,6 +183,8 @@ fn sql_function_result_nullability_needs_a_certain_row() {
             -- Skips its body, returning NULL, when the default NULL is used.
             create function rn.strict_scalar(p_n int default null) returns int
                 language sql strict as $$ select count(*)::int from rn.t $$;
+            create function rn.strict_plain(p_n int) returns int
+                language sql strict as $$ select count(*)::int from rn.t $$;
 
             create function rn.sure_pair(out o_sure_a int, out o_sure_b int)
                 language sql as $$ select count(*)::int, count(id)::int from rn.t $$;
@@ -191,21 +198,54 @@ fn sql_function_result_nullability_needs_a_certain_row() {
         )
         .expect("schema");
 
+        let (_queries_dir, queries) = queries_config(indoc! {"
+            -- name: sure_scalar :one
+            select rn.sure_scalar();
+
+            -- name: maybe_scalar :one
+            select rn.maybe_scalar(:id);
+
+            -- name: strict_scalar :one
+            select rn.strict_scalar();
+
+            -- name: strict_plain :one
+            select rn.strict_plain(:n);
+
+            -- name: strict_plain_literal :one
+            select rn.strict_plain(1);
+
+            -- name: sure_pair :one
+            select o_sure_a as sure_a, o_sure_b as sure_b from rn.sure_pair();
+
+            -- name: maybe_pair :one
+            select o_maybe_a as maybe_a, o_maybe_b as maybe_b from rn.maybe_pair(:id);
+
+            -- name: listing :many
+            select set_a, set_b from rn.listing();
+        "});
         let out = tempfile::TempDir::new().expect("temp dir");
         pgrpc::PgrpcBuilder::new()
             .connection_string(conn_string)
             .schema("rn")
+            .queries_config(queries)
             .output_path(out.path())
             .build()
             .expect("generation");
-        let code = read_pretty(out.path().join("rn.rs"));
+        let code = read_pretty(out.path().join("queries.rs"));
         let squashed: String = code.split_whitespace().collect();
 
         assert!(squashed.contains("->Result<i32,SureScalarError>"), "{code}");
         assert!(squashed.contains("->Result<Option<String>,MaybeScalarError>"), "{code}");
         assert!(squashed.contains("->Result<Option<i32>,StrictScalarError>"), "{code}");
+        // Handed an argument that is not NULL, a STRICT function runs its body.
+        assert!(squashed.contains("->Result<i32,StrictPlainLiteralError>"), "{code}");
+        // A query parameter counts as possibly NULL, whatever Rust type the
+        // generated function takes it as, so a STRICT function called with
+        // one may return NULL.
+        assert!(squashed.contains("->Result<Option<i32>,StrictPlainError>"), "{code}");
 
         assert!(squashed.contains("pubsure_a:i32,"), "{code}");
+        assert!(squashed.contains("pubsure_b:i32,"), "{code}");
         assert!(squashed.contains("pubmaybe_a:Option<i32>,"), "{code}");
         assert!(squashed.contains("pubmaybe_b:Option<String>,"), "{code}");
 
@@ -214,8 +254,9 @@ fn sql_function_result_nullability_needs_a_certain_row() {
     });
 }
 
-/// Unnamed, partially named and VARIADIC arguments all reach the generated
-/// function, and SQL-standard bodies are analyzed like dollar-quoted ones.
+/// Functions with unnamed, partially named, VARIADIC and overloaded
+/// signatures are callable through queries, and SQL-standard bodies are
+/// analyzed like dollar-quoted ones.
 #[test]
 fn unnamed_variadic_and_sql_standard_functions() {
     with_isolated_database_and_container(|client, _container, conn_string| {
@@ -243,7 +284,7 @@ fn unnamed_variadic_and_sql_standard_functions() {
             create function sig.total_or_default(p_scale int, variadic p_nums int[] default array[1, 2]) returns int
                 language sql as $$ select p_scale * coalesce(sum(n), 0)::int from unnest(p_nums) n $$;
 
-            -- Overloads: the one with the fewest arguments is kept.
+            -- Overloads: the query's argument types pick one.
             create function sig.over(p_a int) returns int language sql as $$ select p_a $$;
             create function sig.over(p_a int, p_b int) returns int language sql as $$ select p_a + p_b $$;
             create function sig.over(p_a text) returns text language sql as $$ select p_a $$;
@@ -267,19 +308,42 @@ fn unnamed_variadic_and_sql_standard_functions() {
         )
         .expect("schema");
 
-        let project = generate_project(conn_string, |b| b.schema("sig"));
-        let sig_rs = read_pretty(project.path().join("src/generated/sig.rs"));
+        let (_queries_dir, queries) = queries_config(indoc! {"
+            -- name: add_unnamed :one
+            select sig.add_unnamed(:a, :b);
+
+            -- name: partly_named :one
+            select sig.partly_named(:base, :arg2);
+
+            -- name: unnamed_out :one
+            select column1, column2 from sig.unnamed_out(:n);
+
+            -- name: total :one
+            select sig.total(:scale, variadic :nums);
+
+            -- name: total_or_default :one
+            select sig.total_or_default(:scale, variadic :nums);
+
+            -- name: total_or_default_omitted :one
+            select sig.total_or_default(:scale);
+
+            -- name: over :one
+            select sig.over(:a::int);
+
+            -- name: insert_item :one
+            select sig.insert_item(:id, :label);
+
+            -- name: plus_one :one
+            select sig.plus_one(:n);
+        "});
+        let project = generate_project(conn_string, |b| b.schema("sig").queries_config(queries));
+        let queries_rs = read_pretty(project.path().join("src/generated/queries.rs"));
 
         // The SQL-standard body was found and analyzed: the insert's
-        // constraints are in the function's error enum.
+        // constraints are in the error enum of the query that calls it.
         assert!(
-            sig_rs.contains("InsertItemError::ItemConstraint"),
-            "BEGIN ATOMIC body should be analyzed:\n{sig_rs}"
-        );
-        assert_eq!(
-            sig_rs.matches("pub async fn over(").count(),
-            1,
-            "exactly one overload is generated"
+            queries_rs.contains("InsertItemError::ItemConstraint"),
+            "BEGIN ATOMIC body should be analyzed:\n{queries_rs}"
         );
 
         run_binary(
@@ -288,36 +352,36 @@ fn unnamed_variadic_and_sql_standard_functions() {
             "signatures",
             "",
             r#"
-    assert_eq!(sig::add_unnamed().arg1(2).arg2(3).exec(&client).await.expect("unnamed"), Some(5));
+    assert_eq!(queries::add_unnamed(&client, 2, 3).await.expect("unnamed"), Some(5));
 
-    assert_eq!(sig::partly_named().base(1).arg2(5).exec(&client).await.expect("partly named"), Some(6));
+    assert_eq!(queries::partly_named(&client, 1, 5).await.expect("partly named"), Some(6));
 
-    let out = sig::unnamed_out().n(4).exec(&client).await.expect("unnamed out");
+    let out = queries::unnamed_out(&client, 4).await.expect("unnamed out");
     assert_eq!(Option::<i32>::from(out.column1), Some(8));
     assert_eq!(Option::<String>::from(out.column2).as_deref(), Some("4"));
 
     let nums = vec![1, 2, 3];
-    assert_eq!(sig::total().scale(2).nums(&nums).exec(&client).await.expect("variadic"), Some(12));
+    assert_eq!(queries::total(&client, 2, &nums).await.expect("variadic"), Some(12));
     assert_eq!(
-        sig::total_or_default().scale(2).nums(&nums).exec(&client).await.expect("variadic given"),
+        queries::total_or_default(&client, 2, &nums).await.expect("variadic given"),
         Some(12)
     );
     assert_eq!(
-        sig::total_or_default().scale(2).exec(&client).await.expect("variadic defaulted"),
+        queries::total_or_default_omitted(&client, 2).await.expect("variadic defaulted"),
         Some(6)
     );
 
-    // Fewest arguments, then argument types in text order: over(integer).
-    let kept: Option<i32> = sig::over().a(7).exec(&client).await.expect("overload");
+    // An overloaded function's result is as reported, and nullable.
+    let kept: Option<i32> = queries::over(&client, 7).await.expect("overload");
     assert_eq!(kept, Some(7));
 
-    assert_eq!(sig::insert_item().id(1).label("a").exec(&client).await.expect("insert"), Some(1));
-    match sig::insert_item().id(2).label("a").exec(&client).await {
-        Err(sig::InsertItemError::ItemConstraint(errors::ItemConstraint::ItemLabelKey, _)) => {}
+    assert_eq!(queries::insert_item(&client, 1, "a").await.expect("insert"), Some(1));
+    match queries::insert_item(&client, 2, "a").await {
+        Err(queries::InsertItemError::ItemConstraint(errors::ItemConstraint::ItemLabelKey, _)) => {}
         other => panic!("expected the unique violation as a typed variant, got {other:?}"),
     }
 
-    let next: i32 = sig::plus_one().n(41).exec(&client).await.expect("return body");
+    let next: i32 = queries::plus_one(&client, 41).await.expect("return body");
     assert_eq!(next, 42);
 "#,
         );

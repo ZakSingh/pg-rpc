@@ -1,6 +1,36 @@
+//! What a function's OUT parameters / RETURNS TABLE columns give a query that
+//! calls it.
+
 use super::*;
-use tempfile::TempDir;
 use crate::integration::compile_helpers::read_pretty;
+use crate::integration::run_helpers::queries_config;
+use indoc::indoc;
+use tempfile::TempDir;
+
+/// Generate `queries` against `schema`; returns the output directory and the
+/// prettified queries module.
+fn generate_queries(conn_string: &str, schema: &str, queries: &str) -> (TempDir, String) {
+    let (_queries_dir, config) = queries_config(queries);
+    let out = TempDir::new().expect("Should create temp directory");
+    pgrpc::PgrpcBuilder::new()
+        .connection_string(conn_string)
+        .schema(schema)
+        .queries_config(config)
+        .output_path(out.path())
+        .build()
+        .expect("Should generate code");
+    let content = read_pretty(out.path().join("queries.rs"));
+    (out, content)
+}
+
+/// The text of `pub struct <name> { ... }` in `content`.
+fn struct_def<'a>(content: &'a str, name: &str) -> &'a str {
+    let start = content
+        .find(&format!("pub struct {name} {{"))
+        .unwrap_or_else(|| panic!("no struct {name} in:\n{content}"));
+    let end = content[start..].find("\n}").expect("struct end") + start;
+    &content[start..end]
+}
 
 /// Tests functions with OUT parameters and proper query syntax
 #[test]
@@ -61,25 +91,21 @@ fn test_function_out_params_query_syntax() {
         )
         .expect("Should create test schema");
 
-        // Generate code
-        let temp_dir = TempDir::new().expect("Should create temp directory");
-        let output_path = temp_dir.path();
+        let (_out, content) = generate_queries(
+            conn_string,
+            "func_out_test",
+            indoc! {"
+                -- name: get_current_time :one
+                select func_out_test.get_current_time();
 
-        pgrpc::PgrpcBuilder::new()
-            .connection_string(conn_string)
-            .schema("func_out_test")
-            .output_path(output_path)
-            .build()
-            .expect("Should generate code");
+                -- name: get_server_info :one
+                select server_version, server_time, database_name
+                from func_out_test.get_server_info();
 
-        let content = read_pretty(output_path.join("func_out_test.rs"));
-            
-        // Debug: Print part of the generated content
-        if content.contains("get_server_info") {
-            let start = content.find("get_server_info").unwrap();
-            let snippet = &content[start.saturating_sub(100)..std::cmp::min(start + 500, content.len())];
-            println!("Generated code around get_server_info:\n{}", snippet);
-        }
+                -- name: list_numbers :many
+                select num, squared from func_out_test.list_numbers(:limit);
+            "},
+        );
 
         // Test single OUT parameter function
         assert!(
@@ -96,13 +122,10 @@ fn test_function_out_params_query_syntax() {
             content.contains("pub async fn get_server_info"),
             "Should generate function for multiple OUT parameters"
         );
+        // (Wrappers named this `...Out`; a query's result struct is `...Row`.)
         assert!(
-            content.contains("pub struct GetServerInfoOut"),
-            "Should generate struct with Out suffix for function with OUT params"
-        );
-        assert!(
-            !content.contains("pub struct GetServerInfoRow"),
-            "Should NOT use Row suffix for regular OUT params"
+            content.contains("pub struct GetServerInfoRow"),
+            "Should generate a Row struct for a function with OUT params:\n{content}"
         );
 
         // Check field types in the OUT struct
@@ -130,21 +153,19 @@ fn test_function_out_params_query_syntax() {
             content.contains("pub struct ListNumbersRow"),
             "Should generate struct with Row suffix for RETURNS TABLE"
         );
+        let list_numbers = struct_def(&content, "ListNumbersRow");
         assert!(
-            !content.contains("pub struct ListNumbersOut"),
-            "Should NOT use Out suffix for RETURNS TABLE"
+            list_numbers.contains("pub num: i32") && list_numbers.contains("pub squared: i32"),
+            "TABLE columns should not be wrapped in Option due to @pgrpc_not_null:\n{list_numbers}"
         );
 
-        // Check that SELECT * FROM is used for functions with multiple OUT params
-        // We can't directly test the generated query, but we can verify the function works
-        // by checking that the correct struct type is returned
         assert!(
             content.contains("-> Result<Vec<ListNumbersRow>,"),
             "RETURNS TABLE should return Vec of Row structs"
         );
         assert!(
-            content.contains("-> Result<GetServerInfoOut,"),
-            "Function with multiple OUT params should return Out struct"
+            content.contains("-> Result<GetServerInfoRow,"),
+            "Function with multiple OUT params should return its Row struct"
         );
 
         println!("✅ Function OUT parameters and query syntax correctly implemented!");
@@ -195,33 +216,33 @@ fn test_mixed_out_param_scenarios() {
         )
         .expect("Should create test schema");
 
-        // Generate code
-        let temp_dir = TempDir::new().expect("Should create temp directory");
-        let output_path = temp_dir.path();
+        let (_out, content) = generate_queries(
+            conn_string,
+            "mixed_test",
+            indoc! {"
+                -- name: process_data :one
+                -- @pgrpc_nullable(data1, data2)
+                call mixed_test.process_data(:data1, :data2);
 
-        pgrpc::PgrpcBuilder::new()
-            .connection_string(conn_string)
-            .schema("mixed_test")
-            .output_path(output_path)
-            .build()
-            .expect("Should generate code");
-
-        let content = read_pretty(output_path.join("mixed_test.rs"));
+                -- name: calculate_stats :one
+                select total, average, count from mixed_test.calculate_stats(:numbers);
+            "},
+        );
 
         // Test procedure with INOUT params
         assert!(
-            content.contains("pub struct ProcessDataOut"),
-            "Procedure should use Out suffix"
+            content.contains("pub struct ProcessDataRow"),
+            "Procedure with INOUT params should get a Row struct:\n{content}"
         );
 
         // Test function with OUT params
         assert!(
-            content.contains("pub struct CalculateStatsOut"),
-            "Function with OUT params should use Out suffix"
+            content.contains("pub struct CalculateStatsRow"),
+            "Function with OUT params should get a Row struct:\n{content}"
         );
         assert!(
             content.contains("pub total: i32"),
-            "total should not be nullable due to annotation"
+            "total should not be nullable due to annotation:\n{content}"
         );
         assert!(
             content.contains("pub average: Option<rust_decimal::Decimal>"),
@@ -267,23 +288,22 @@ fn test_out_param_prefix_stripping() {
         )
         .expect("Should create test schema");
 
-        // Generate code
-        let temp_dir = TempDir::new().expect("Should create temp directory");
-        let output_path = temp_dir.path();
-
-        pgrpc::PgrpcBuilder::new()
-            .connection_string(conn_string)
-            .schema("prefix_test")
-            .output_path(output_path)
-            .build()
-            .expect("Should generate code");
-
-        let content = read_pretty(output_path.join("prefix_test.rs"));
+        // The alias is where the `o_` prefix comes off; the annotation names
+        // the OUT parameters and must follow them through the alias.
+        let (_out, content) = generate_queries(
+            conn_string,
+            "prefix_test",
+            indoc! {"
+                -- name: get_user_data :one
+                select o_name as name, o_email as email, o_created_at as created_at
+                from prefix_test.get_user_data(:user_id);
+            "},
+        );
 
         // Verify the struct is generated
         assert!(
-            content.contains("pub struct GetUserDataOut"),
-            "Should generate Out struct"
+            content.contains("pub struct GetUserDataRow"),
+            "Should generate Row struct:\n{content}"
         );
 
         // Verify o_ prefixes are stripped from field names
@@ -314,10 +334,11 @@ fn test_out_param_prefix_stripping() {
             "Should NOT have o_created_at field (prefix should be stripped)"
         );
 
-        // Verify serde derives are present
+        // A query's row struct is written by the database and read by the
+        // application: it serializes, and is never deserialized.
         assert!(
-            content.contains("#[derive(Debug, Clone, serde::Serialize, serde::Deserialize)]"),
-            "Out struct should have serde derives"
+            content.contains("#[derive(Debug, Clone, serde::Serialize)]\npub struct GetUserDataRow"),
+            "Row struct should have serde derives:\n{content}"
         );
 
         println!("✅ OUT parameter o_ prefix stripping works correctly!");
