@@ -114,7 +114,7 @@ impl PgFn {
     }
 
     /// The function body as SQL text; empty if none was found.
-    fn body(&self) -> Cow<'_, str> {
+    pub(crate) fn body(&self) -> Cow<'_, str> {
         fn_body(&self.definition).unwrap_or_default()
     }
 

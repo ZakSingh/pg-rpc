@@ -33,7 +33,7 @@ pub struct QueryParam {
     pub has_default: bool,
 }
 
-#[derive(Debug, Clone)]
+#[derive(Debug, Clone, PartialEq)]
 pub struct QueryColumn {
     pub name: String,
     pub type_oid: OID,
@@ -246,6 +246,7 @@ impl<'a> QueryIntrospector<'a> {
             ast,
             analysis,
             postgres_param_types.len(),
+            true,
         );
 
         // Build parameter list, preferring inferred column types (preserves domains)
@@ -274,10 +275,12 @@ impl<'a> QueryIntrospector<'a> {
             .collect();
 
         // Get return columns using statement metadata
+        let mut inferred_columns = None;
         let return_columns = match final_query_type {
             QueryType::One | QueryType::Opt | QueryType::Many => {
                 let mut cols =
                     self.introspect_return_columns_from_stmt(&parsed.name, &stmt, ast, analysis);
+                inferred_columns = Some(cols.clone());
                 // `-- @pgrpc_not_null(col1, col2)` lets the user assert NOT NULL
                 // on columns whose nullability we couldn't (or won't) prove —
                 // unnest output, jsonb_to_recordset values, lateral subqueries,
@@ -321,6 +324,17 @@ impl<'a> QueryIntrospector<'a> {
             QueryType::Exec | QueryType::ExecRows => None,
         };
 
+        if let Some(ast) = ast {
+            self.warn_redundant_casts(
+                client,
+                parsed,
+                ast,
+                &stmt,
+                &param_info,
+                inferred_columns.as_deref(),
+            );
+        }
+
         // Analyze exceptions and table dependencies, following function calls
         let (exceptions, table_dependencies) =
             self.analyze_errors(&parsed.name, ast);
@@ -351,6 +365,144 @@ impl<'a> QueryIntrospector<'a> {
             table_dependencies,
             read_only,
         })
+    }
+
+    /// Warn about each cast written on a parameter (`$N::bigint`) that
+    /// changes nothing: without it the statement still prepares, Postgres
+    /// gives every parameter and result column the same type, and the
+    /// analysis here comes to the same parameters, columns and cardinality.
+    /// The parameter then has the cast's type anyway, so the cast is a no-op
+    /// at run time as well.
+    ///
+    /// A parameter is reported when all of its casts can go. Parameters are
+    /// tried one at a time and a removal that changes nothing is kept while
+    /// the next is tried, so everything reported for a query can be deleted
+    /// together (`coalesce($1::int, $2::int)` needs one of its two). Never reported: a cast to a domain (it applies the domain's
+    /// CHECK) and one with a type modifier (`numeric(10, 2)` rounds).
+    fn warn_redundant_casts(
+        &self,
+        client: &mut Client,
+        parsed: &ParsedQuery,
+        ast: &pg_query::ParseResult,
+        stmt: &postgres::Statement,
+        param_info: &[(String, bool, Option<OID>, bool)],
+        columns: Option<&[QueryColumn]>,
+    ) {
+        let casts = removable_param_casts(ast, &parsed.postgres_sql, self.domain_index);
+        if casts.is_empty() {
+            return;
+        }
+        let cardinality = |ast: &pg_query::ParseResult| {
+            if parsed.explicit_query_type.is_some() {
+                return None;
+            }
+            CardinalityAnalyzer::new(self.rel_index)
+                .with_fn_index(self.fn_index)
+                .infer_parsed(&ast.protobuf)
+                .ok()
+                .map(|inference| inference.cardinality)
+        };
+        let reported = |stmt: &postgres::Statement| {
+            (
+                stmt.params().iter().map(|t| t.oid()).collect::<Vec<_>>(),
+                stmt.columns()
+                    .iter()
+                    .map(|c| (c.name().to_string(), c.type_().oid()))
+                    .collect::<Vec<_>>(),
+            )
+        };
+        let expected_types = reported(stmt);
+        let expected_cardinality = cardinality(ast);
+
+        // A parameter's casts go together or not at all: one that is needed
+        // in a single place is better written in every place. Parameters are
+        // tried one after another, keeping what could be removed.
+        let positions: std::collections::BTreeSet<usize> =
+            casts.iter().map(|cast| cast.position).collect();
+        let mut removed = std::collections::BTreeSet::new();
+        for position in positions.into_iter().rev() {
+            // From the end of the text, so a removal does not move the rest.
+            let mut candidate = parsed.postgres_sql.clone();
+            for cast in casts.iter().rev() {
+                if cast.position == position || removed.contains(&cast.position) {
+                    candidate.replace_range(cast.range.clone(), "");
+                }
+            }
+            let unchanged = (|| {
+                let ast = pg_query::parse(&candidate).ok()?;
+                let stmt = client.prepare(&candidate).ok()?;
+                if reported(&stmt) != expected_types || cardinality(&ast) != expected_cardinality {
+                    return None;
+                }
+                let analysis = ViewNullabilityAnalyzer::new(self.rel_index, self.view_nullability_cache)
+                    .with_composite_index(self.composite_index)
+                    .with_fn_index(self.fn_index)
+                    .analyze_parsed(&ast.protobuf)
+                    .ok();
+                let info = self.determine_parameter_info(
+                    &parsed.name,
+                    &parsed.parameters,
+                    Some(&ast),
+                    analysis.as_ref(),
+                    param_info.len(),
+                    false,
+                );
+                // The type a parameter ends up with: the inferred one, else
+                // the one Postgres reported (equal on both sides by now).
+                let effective = |info: &[(String, bool, Option<OID>, bool)]| {
+                    info.iter()
+                        .zip(&expected_types.0)
+                        .map(|((name, nullable, inferred, default), reported)| {
+                            (name.clone(), *nullable, inferred.unwrap_or(*reported), *default)
+                        })
+                        .collect::<Vec<_>>()
+                };
+                if effective(&info) != effective(param_info) {
+                    return None;
+                }
+                if let Some(columns) = columns {
+                    let refined = self.introspect_return_columns_from_stmt(
+                        &parsed.name,
+                        &stmt,
+                        Some(&ast),
+                        analysis.as_ref(),
+                    );
+                    if refined != columns {
+                        return None;
+                    }
+                }
+                Some(())
+            })()
+            .is_some();
+            if !unchanged {
+                continue;
+            }
+            removed.insert(position);
+
+            let param = parsed
+                .parameters
+                .iter()
+                .find_map(|spec| match spec {
+                    ParameterSpec::Named { name, position: at, .. } if *at == position => {
+                        Some(format!(":{name}"))
+                    }
+                    _ => None,
+                })
+                .unwrap_or_else(|| format!("${position}"));
+            let own: Vec<&ParamCast> = casts.iter().filter(|cast| cast.position == position).collect();
+            // The line in the query file, as long as the query starts on
+            // the line after its `-- name:`.
+            let line = parsed.line_number
+                + 1
+                + parsed.postgres_sql[..own[0].range.start].matches('\n').count();
+            crate::annotations::warn_redundant_cast(
+                &format!("query {}", parsed.name),
+                &param,
+                &own[0].type_text,
+                own.len(),
+                &format!("{}:{}", parsed.file_path.display(), line),
+            );
+        }
     }
 
     /// The declared type of the catalog column or function result a value is
@@ -648,6 +800,7 @@ impl<'a> QueryIntrospector<'a> {
         parse_result: Option<&pg_query::ParseResult>,
         analysis: Option<&StatementAnalysis>,
         param_count: usize,
+        report: bool,
     ) -> Vec<(String, bool, Option<OID>, bool)> {
         // Infer nullability from expression context (COALESCE, IS NULL, etc.)
         let context_nullability = infer_parameter_nullability_from_ast(parse_result, param_count);
@@ -738,7 +891,7 @@ impl<'a> QueryIntrospector<'a> {
             // compared column, a parameter gets no default handling.)
             let has_default = has_default && (spec.is_some() || has_column);
 
-            if explicit_nullable && nullable {
+            if report && explicit_nullable && nullable {
                 crate::annotations::warn_redundant_nullable(&format!("query {query_name}"), &name);
             }
 
@@ -944,6 +1097,98 @@ fn param_casts(parse_result: &pg_query::ParseResult) -> HashMap<usize, Vec<Strin
         }
     });
     found.into_iter().map(|(position, (_, names))| (position, names)).collect()
+}
+
+/// A cast written directly on a parameter, `$N::type`, as text to cut out.
+struct ParamCast {
+    position: usize,
+    /// `::type` in the statement text.
+    range: std::ops::Range<usize>,
+    /// The type as written, `text[]`.
+    type_text: String,
+}
+
+/// The `$N::type` casts of a statement that [`QueryIntrospector::warn_redundant_casts`]
+/// may try to remove, in the order they are written. Leaves out `cast($N as
+/// type)`, casts with a type modifier, casts to a domain or an array of one,
+/// and type names of more than one word (`double precision`).
+fn removable_param_casts(
+    parse_result: &pg_query::ParseResult,
+    sql: &str,
+    domain_index: &crate::domain_index::DomainIndex,
+) -> Vec<ParamCast> {
+    let mut casts = Vec::new();
+    walk_statements(parse_result, &mut |node| {
+        let N::TypeCast(type_cast) = node else { return };
+        let Some(N::ParamRef(param)) = type_cast.arg.as_ref().and_then(|a| a.node.as_ref()) else {
+            return;
+        };
+        let Some(type_name) = &type_cast.type_name else { return };
+        if !type_name.typmods.is_empty() || type_name.pct_type || type_name.setof {
+            return;
+        }
+        let names: Vec<&str> = type_name
+            .names
+            .iter()
+            .filter_map(|n| match &n.node {
+                Some(N::String(s)) => Some(s.sval.as_str()),
+                _ => None,
+            })
+            .collect();
+        let is_domain = domain_index.get(&names.join(".")).is_some()
+            || names.last().is_some_and(|name| domain_index.get(name).is_some());
+        if is_domain {
+            return;
+        }
+        let Ok(start) = usize::try_from(type_cast.location) else { return };
+        let Some(end) = type_cast_end(sql, start) else { return };
+        casts.push(ParamCast {
+            position: param.number as usize,
+            type_text: sql[start + 2..end].trim().to_string(),
+            range: start..end,
+        });
+    });
+    casts.sort_by_key(|cast| cast.range.start);
+    casts.dedup_by_key(|cast| cast.range.start);
+    casts
+}
+
+/// Where the `::type` starting at `start` ends: after a (qualified, possibly
+/// quoted) one-word type name and any `[]`. `None` if `start` is not at `::`.
+fn type_cast_end(sql: &str, start: usize) -> Option<usize> {
+    let bytes = sql.as_bytes();
+    if !sql.get(start..)?.starts_with("::") {
+        return None;
+    }
+    let mut at = start + 2;
+    while bytes.get(at).is_some_and(u8::is_ascii_whitespace) {
+        at += 1;
+    }
+    loop {
+        if bytes.get(at) == Some(&b'"') {
+            at += 1 + sql.get(at + 1..)?.find('"')? + 1;
+        } else {
+            let word = at;
+            while bytes
+                .get(at)
+                .is_some_and(|b| b.is_ascii_alphanumeric() || *b == b'_' || *b == b'$')
+            {
+                at += 1;
+            }
+            if at == word {
+                return None;
+            }
+        }
+        if bytes.get(at) == Some(&b'.') {
+            at += 1;
+        } else {
+            break;
+        }
+    }
+    while bytes.get(at) == Some(&b'[') {
+        at += 1 + sql.get(at..)?.find(']')?;
+    }
+    Some(at)
 }
 
 /// A comparison operator: `=`, `<>`, `!=`, `<`, `>`, `<=`, `>=`.
@@ -1838,7 +2083,7 @@ mod tests {
         let ast = parse(sql);
         let introspector = fixture.introspector();
         let analysis = introspector.analyze_statement("test", &ast);
-        introspector.determine_parameter_info("test", specs, Some(&ast), analysis.as_ref(), count)
+        introspector.determine_parameter_info("test", specs, Some(&ast), analysis.as_ref(), count, true)
     }
 
     /// The type each parameter takes from the column it is compared with.
@@ -2014,6 +2259,32 @@ mod tests {
         assert_eq!(info[1], ("bio".to_string(), false, Some(TEXT), false));
         // Named after the column, but an array: no type taken from it.
         assert_eq!(info[2], ("email_3".to_string(), false, None, false));
+    }
+
+    #[test]
+    fn removable_casts_are_the_plain_ones_written_on_a_parameter() {
+        let sql = "select $1::int, $2::text[], $3::pg_catalog.int8, cast($4 as int), \
+                   $5::numeric(10, 2), $6::double precision, lower($7)::text, $8::text::\"char\"";
+        let ast = parse(sql);
+        let domains = crate::domain_index::DomainIndex::default();
+        let casts: Vec<(usize, String)> = removable_param_casts(&ast, sql, &domains)
+            .into_iter()
+            .map(|cast| {
+                assert_eq!(&sql[cast.range.start..cast.range.start + 2], "::");
+                (cast.position, cast.type_text)
+            })
+            .collect();
+        assert_eq!(
+            casts,
+            [
+                (1, "int".to_string()),
+                (2, "text[]".to_string()),
+                (3, "pg_catalog.int8".to_string()),
+                // Only the first word: what is left does not parse, so it is never reported.
+                (6, "double".to_string()),
+                (8, "text".to_string()),
+            ]
+        );
     }
 
     #[test]

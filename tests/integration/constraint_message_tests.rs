@@ -128,9 +128,10 @@ fn constraint_messages_are_generated_and_compile() {
         assert!(errors_c.contains(&compact("impl AsDbError for tokio_postgres::error::DbError")), "{errors}");
         assert!(errors_c.contains(&compact("fn is_typed_error(&self) -> bool")), "{errors}");
 
-        // The enum of a query calling the function still routes the typed variants.
+        // The enum of a query calling the function still has the table's variant.
         let api = read_pretty(generated.join("queries.rs"));
-        assert!(api.contains("SubmissionConstraint::TitleLength"), "{api}");
+        assert!(api.contains("SubmissionConstraint(constraint, db_error)"), "{api}");
+        assert!(api.contains("`title_length`"), "{api}");
 
         assert_compilation_success(compile_project(project.path()));
     });

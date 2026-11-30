@@ -210,17 +210,20 @@ fn test_custom_error_types() {
                 .contains("AuthorizationError(super::custom_errors::AuthorizationError"),
             "check_authorization should carry its typed payload:\n{core_content}"
         );
-        // The JSON-hint arm leads the From<tokio_postgres::Error> match.
-        let validate_from = core_content
-            .find("impl From<tokio_postgres::Error> for ValidateUserError")
-            .expect("From impl");
-        let hint_pos = core_content[validate_from..]
+        // The JSON hint is looked at before the SQLSTATE, in the one classification.
+        let errors = read_pretty(output_path.join("errors.rs"));
+        let classify = errors.find("fn classify(").expect("classify");
+        let hint_pos = errors[classify..]
             .find("db_error.hint() == Some(\"application/json\")")
-            .expect("hint arm");
-        let code_pos = core_content[validate_from..]
-            .find("SqlState::from_code(")
-            .unwrap_or(usize::MAX);
-        assert!(hint_pos < code_pos, "typed arm must precede SQLSTATE arms");
+            .expect("hint check");
+        let code_pos = errors[classify..].find("db_error.code()").expect("code match");
+        assert!(hint_pos < code_pos, "typed errors must precede SQLSTATE arms");
+        assert!(
+            compact(&core_content).contains(&compact(
+                "super::custom_errors::CustomError::ValidationError(payload), db_error,) => ValidateUserError::ValidationError(payload, db_error)"
+            )),
+            "the query's enum takes its typed error out of PgRpcError:\n{core_content}"
+        );
 
         println!("Custom error types test completed successfully!");
     });

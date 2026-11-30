@@ -18,6 +18,12 @@
 //!   produce a value (`random()`, `clock_timestamp()`, ...) are let through;
 //! - the same holds for the definition of every view it reads, at any depth.
 //!
+//! A function left `VOLATILE` whose body only reads is the usual reason a
+//! plain read is not read-only. Bodies are not trusted to make a query
+//! read-only, but such a function is reported (see [`stable_hints`]) so its
+//! author can declare it `STABLE`; Postgres then enforces that it does not
+//! write.
+//!
 //! Not looked at: functions behind operators, casts and row-level-security
 //! policies. Those are almost never volatile, let alone writing.
 
@@ -29,8 +35,32 @@ use crate::query_introspector::walk_statements;
 use crate::rel_index::RelIndex;
 use pg_query::protobuf as pb;
 use pg_query::protobuf::node::Node as N;
-use std::collections::HashMap;
+use crate::pg_fn::PgFn;
+use once_cell::sync::Lazy;
+use regex::Regex;
+use std::collections::{BTreeSet, HashMap};
 use std::sync::Mutex;
+
+/// Words in a function body that could mean it does more than read: DML and
+/// DDL, dynamic SQL, row locks, transaction control, sequence and setting
+/// changes. Deliberately crude (it also sees comments): a function with any
+/// of these is simply not suggested.
+static MAY_WRITE: Lazy<Regex> = Lazy::new(|| {
+    Regex::new(
+        r"(?i)\b(insert|update|delete|merge|truncate|execute|copy|notify|listen|lock|create|drop|alter|refresh|call|commit|rollback|nextval|setval|set_config|share|set\s+local)\b",
+    )
+    .unwrap()
+});
+
+/// `schema.function` of every function reported so far as `VOLATILE` but
+/// apparently only reading.
+static STABLE_HINTS: Mutex<BTreeSet<String>> = Mutex::new(BTreeSet::new());
+
+/// The functions that keep a query from being read-only only by being
+/// declared `VOLATILE`: nothing in their body, or in what they call, writes.
+pub fn stable_hints() -> Vec<String> {
+    STABLE_HINTS.lock().unwrap().iter().cloned().collect()
+}
 
 /// Built-in functions that are `VOLATILE` because their result changes from
 /// call to call, not because they change anything. They run on a standby.
@@ -105,11 +135,62 @@ impl<'a> ReadOnlyAnalyzer<'a> {
             Some(("pg_catalog", true)) if VOLATILE_BUT_READ_ONLY.contains(&target.name.as_str()) => {
                 None
             }
-            Some((schema, true)) => Some(format!(
-                "it calls {}.{}, which is VOLATILE",
-                schema, target.name
-            )),
+            Some((schema, true)) => {
+                let only_reads = self
+                    .fn_index
+                    .resolve_unique(&target)
+                    .is_some_and(|f| self.only_reads(f, &mut BTreeSet::new()));
+                if only_reads {
+                    let name = format!("{}.{}", schema, target.name);
+                    if STABLE_HINTS.lock().unwrap().insert(name.clone()) {
+                        log::warn!(
+                            "{name} is VOLATILE but looks like it only reads; declare it STABLE \
+                             and the queries that call it can be READ_ONLY"
+                        );
+                    }
+                }
+                Some(format!(
+                    "it calls {}.{}, which is VOLATILE{}",
+                    schema,
+                    target.name,
+                    if only_reads { " (but looks like it only reads)" } else { "" }
+                ))
+            }
         }
+    }
+
+    /// Whether nothing `f` does is seen to write: it and the functions it
+    /// calls (followed by name, as error analysis does) run no DML, its body
+    /// has none of the [`MAY_WRITE`] words, and everything else it calls is
+    /// declared `STABLE` or `IMMUTABLE`. A hint for its author, not a proof.
+    fn only_reads(&self, f: &PgFn, visiting: &mut BTreeSet<OID>) -> bool {
+        if f.is_procedure
+            || !f.rel_deps.is_empty()
+            || !matches!(f.language.as_str(), "sql" | "plpgsql")
+        {
+            return false;
+        }
+        // Already being looked at: a cycle adds nothing of its own.
+        if !visiting.insert(f.oid) {
+            return true;
+        }
+        if MAY_WRITE.is_match(&f.body()) {
+            return false;
+        }
+        f.callees.iter().all(|target| match self.fn_index.resolve(target, Some(&f.schema)) {
+            Some(callee) => {
+                let declared = self.fn_index.volatile(&CallTarget {
+                    schema: Some(callee.schema.clone()),
+                    name: callee.name.clone(),
+                });
+                matches!(declared, Some((_, false))) || self.only_reads(callee, visiting)
+            }
+            None => match self.fn_index.volatile(target) {
+                Some((_, false)) => true,
+                Some(("pg_catalog", true)) => VOLATILE_BUT_READ_ONLY.contains(&target.name.as_str()),
+                _ => false,
+            },
+        })
     }
 
     /// A view is read by running its definition. Anything else (a table, a

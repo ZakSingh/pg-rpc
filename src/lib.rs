@@ -42,7 +42,7 @@ mod pg_rel;
 mod pg_type;
 pub mod query_index;
 pub mod query_introspector;
-mod read_only;
+pub mod read_only;
 pub mod rel_index;
 mod row_struct;
 pub mod sql_parser;
@@ -522,12 +522,28 @@ impl PgrpcBuilder {
 
         // Not worth a line each in a build log, but worth knowing about.
         let redundant = annotations::redundant_count();
-        if redundant > 0 {
+        let redundant_casts = annotations::redundant_cast_count();
+        if redundant > 0 || redundant_casts > 0 {
             let note = format!(
-                "pgrpc: {redundant} @pgrpc annotation(s) are redundant \
-                 (already inferred); run with RUST_LOG=pgrpc=warn to list them"
+                "pgrpc: {redundant} @pgrpc annotation(s) and {redundant_casts} parameter cast(s) \
+                 are redundant (already inferred); run with RUST_LOG=pgrpc=warn to list them"
             );
             // `OUT_DIR` is set for build scripts, where stderr is hidden.
+            if std::env::var_os("OUT_DIR").is_some() {
+                println!("cargo:warning={note}");
+            } else {
+                eprintln!("{note}");
+            }
+        }
+
+        let stable = read_only::stable_hints();
+        if !stable.is_empty() {
+            let note = format!(
+                "pgrpc: {} function(s) are VOLATILE but look like they only read, which keeps \
+                 the queries calling them from being READ_ONLY; declare them STABLE: {}",
+                stable.len(),
+                stable.join(", ")
+            );
             if std::env::var_os("OUT_DIR").is_some() {
                 println!("cargo:warning={note}");
             } else {

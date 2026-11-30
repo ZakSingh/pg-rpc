@@ -347,6 +347,32 @@ pub fn warn_redundant_nullable(owner: &str, name: &str) {
     log::warn!("{owner}: @pgrpc_nullable on `{name}` is redundant, it is already inferred nullable");
 }
 
+static REDUNDANT_CASTS: std::sync::Mutex<Vec<(String, String, String)>> =
+    std::sync::Mutex::new(Vec::new());
+
+/// Report a query parameter whose casts (`places` of them, the first to
+/// `type_text`) change nothing: the parameter has that type without them.
+pub fn warn_redundant_cast(owner: &str, param: &str, type_text: &str, places: usize, at: &str) {
+    REDUNDANT_CASTS.lock().unwrap().push((
+        owner.to_string(),
+        param.to_string(),
+        type_text.to_string(),
+    ));
+    let places = if places > 1 { format!(" (written {places} times)") } else { String::new() };
+    log::warn!("{at}: {owner}: the cast `::{type_text}` on `{param}`{places} is redundant, the parameter has that type without it");
+}
+
+/// The redundant parameter casts reported so far, as (owner, parameter,
+/// type): `("query get_user", ":id", "bigint")`.
+pub fn redundant_casts() -> Vec<(String, String, String)> {
+    REDUNDANT_CASTS.lock().unwrap().clone()
+}
+
+/// How many redundant parameter casts have been reported.
+pub fn redundant_cast_count() -> usize {
+    REDUNDANT_CASTS.lock().unwrap().len()
+}
+
 /// How many redundant annotations have been reported.
 pub fn redundant_count() -> usize {
     REDUNDANT.load(Ordering::Relaxed)
