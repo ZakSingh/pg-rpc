@@ -552,12 +552,27 @@ DELETE FROM authors WHERE id = :author_id;
 - `:exec` - Returns `Result<(), Error>` for commands with no return value
 - `:execrows` - Returns `Result<u64, Error>` for commands returning affected row count
 
-The `:type` is optional. Without it the cardinality is inferred from the query: a filter
-that pins a primary key or unique constraint gives `:opt`, an aggregate without `GROUP BY`
-gives `:one`, a statement without a result gives `:exec`, and anything unproven is `:many`.
+The `:type` is optional. Without it the cardinality is inferred from the query, and
+anything unproven is `:many`:
+
+- A statement without a result is `:exec`: DML without `RETURNING`, `select f(...)` of a
+  function that returns `void`, a `call` of a procedure without `OUT` parameters.
+- An aggregate without `GROUP BY`, a single-row `INSERT ... RETURNING`, and
+  `select ... from f(...)` of a function that does not return a set are `:one`. So are
+  such sources combined with nothing that can drop the row: cross joins, and `LEFT JOIN`s
+  to at most one row.
+- A query is `:opt` when every table it reads is down to one row: a primary key or
+  unique constraint of the table is pinned, by a parameter or literal, or by a column
+  of a table that is itself down to one row (through `ON`, `USING` or `WHERE`). The
+  condition of a `LEFT JOIN` counts for its right side only. A subquery or CTE that
+  returns at most one row is one row, and a view is when the columns pinned on it are
+  a key of what its definition reads. `GROUP BY` keys that all have one value make one
+  group. `UPDATE` / `DELETE ... RETURNING` is `:opt` when the target's key is pinned,
+  and `INSERT ... SELECT ... RETURNING` when the `SELECT` is.
+
 The inference never claims fewer rows than the query can return (partial unique indexes,
-`OR` between different key values, window functions and set-returning functions all fall
-back to `:many`).
+`OR` between different key values, window functions, set-returning functions, `RIGHT`
+and `FULL` joins all fall back to `:many`).
 
 A query name may be defined only once across all query files; a duplicate is a generation
 error listing every definition.
