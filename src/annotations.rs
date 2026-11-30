@@ -340,7 +340,14 @@ pub fn warn_redundant(owner: &str, name: &str) {
     log::warn!("{owner}: @pgrpc_not_null on `{name}` is redundant, it is already inferred NOT NULL");
 }
 
-/// How many redundant annotations [`warn_redundant`] has reported.
+/// Report a `@pgrpc_nullable` naming a query parameter that is inferred
+/// nullable anyway.
+pub fn warn_redundant_nullable(owner: &str, name: &str) {
+    REDUNDANT.fetch_add(1, Ordering::Relaxed);
+    log::warn!("{owner}: @pgrpc_nullable on `{name}` is redundant, it is already inferred nullable");
+}
+
+/// How many redundant annotations have been reported.
 pub fn redundant_count() -> usize {
     REDUNDANT.load(Ordering::Relaxed)
 }

@@ -16,6 +16,11 @@ select distinct on (n.nspname, p.proname)
        array(select i > (p.pronargs - p.pronargdefaults)
              from generate_series(1, p.pronargs) as i
              order by i)                                             as has_defaults,
+       -- Per argument of `all_arg_types` (of `arg_oids` when that is NULL):
+       -- the text of its default expression, NULL without one.
+       array(select pg_get_function_arg_default(p.oid, i)
+             from generate_series(1, coalesce(array_length(p.proallargtypes, 1), p.pronargs)) as i
+             order by i)                                             as arg_defaults,
        d.description                                                 as comment,
        l.lanname                                                     as language,
        -- All arguments, when any is not IN; NULL otherwise.
