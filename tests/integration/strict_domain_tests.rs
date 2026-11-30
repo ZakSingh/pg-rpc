@@ -37,8 +37,10 @@ fn test_strict_domain_via_config() {
         let temp_dir = TempDir::new().expect("Should create temp directory");
         let output_path = temp_dir.path();
 
+        let (_views_dir, views) = crate::integration::run_helpers::view_values(conn_string);
         pgrpc::PgrpcBuilder::new()
             .connection_string(conn_string)
+            .queries_config(views)
             .strict_domain("strict_test.zip")
             .output_path(output_path)
             .build()
@@ -79,8 +81,9 @@ fn test_strict_domain_end_to_end() {
     with_isolated_database_and_container(|client, _container, conn_string| {
         execute_sql(client, STRICT_SCHEMA).expect("Should create test schema");
 
+        let (_views_dir, views) = crate::integration::run_helpers::view_values(conn_string);
         let project = create_test_cargo_project_with(conn_string, |builder| {
-            builder.strict_domain("strict_test.zip")
+            builder.queries_config(views).strict_domain("strict_test.zip")
         });
 
         // The TryFrom impl must live in the same crate as the generated struct

@@ -44,8 +44,10 @@ fn test_composite_type_fromsql_generation() {
         let temp_dir = tempfile::TempDir::new().expect("Failed to create temp directory");
         let output_path = temp_dir.path();
 
+        let (_views_dir, views) = crate::integration::run_helpers::view_values(conn_string);
         PgrpcBuilder::new()
             .connection_string(conn_string)
+            .queries_config(views)
             .output_path(output_path)
             .build()
             .expect("Code generation should succeed");
@@ -66,9 +68,10 @@ fn test_composite_type_fromsql_generation() {
             public_content.contains("impl<'a> postgres_types::FromSql<'a> for Contact"),
             "Should have a FromSql impl"
         );
+        // No query takes a contact as a parameter, so it is never written.
         assert!(
-            public_content.contains("impl postgres_types::ToSql for Contact"),
-            "Should have a ToSql impl"
+            !public_content.contains("impl postgres_types::ToSql for Contact"),
+            "Should have no ToSql impl"
         );
         assert!(
             public_content.contains("super::composite::accepts") && public_content.contains("&[\"contact\"]"),
@@ -96,7 +99,6 @@ fn test_composite_type_fromsql_generation() {
         let project_dir = create_test_cargo_project_with(conn_string, |b| {
             b
                 .queries_config(queries)
-                .query_builders([query_file])
         });
 
         // Create a simple test that uses the generated types
@@ -119,9 +121,7 @@ fn test_composite_type_fromsql_generation() {
                 let client = pool.get().await.expect("Failed to get client");
                 
                 // Test calling function that returns composite type.
-                // The query file is listed in `query_builders`: `f().exec(&client).await`.
-                let contact = get_test_contact()
-                    .exec(&client)
+                let contact = get_test_contact(&client)
                     .await
                     .expect("Should get contact")
                     .expect("Contact should not be null");
@@ -130,8 +130,7 @@ fn test_composite_type_fromsql_generation() {
                 println!("Contact email: {:?}", contact.email);
 
                 // Test calling function that returns nested composite type
-                let person = get_test_person()
-                    .exec(&client)
+                let person = get_test_person(&client)
                     .await
                     .expect("Should get person")
                     .expect("Person should not be null");
@@ -216,8 +215,10 @@ fn test_nested_composite_extraction() {
         let temp_dir = tempfile::TempDir::new().expect("Failed to create temp directory");
         let output_path = temp_dir.path();
 
+        let (_views_dir, views) = crate::integration::run_helpers::view_values(conn_string);
         PgrpcBuilder::new()
             .connection_string(conn_string)
+            .queries_config(views)
             .output_path(output_path)
             .build()
             .expect("Code generation should succeed");
@@ -234,7 +235,6 @@ fn test_nested_composite_extraction() {
         let project_dir = create_test_cargo_project_with(conn_string, |b| {
             b
                 .queries_config(queries)
-                .query_builders([query_file])
         });
 
         // Create test that extracts nested composite values
@@ -257,8 +257,7 @@ fn test_nested_composite_extraction() {
                 let client = pool.get().await.expect("Failed to get client");
                 
                 // Test calling function that returns deeply nested composite type
-                let employee = get_test_employee()
-                    .exec(&client)
+                let employee = get_test_employee(&client)
                     .await
                     .expect("Should get employee")
                     .expect("Employee should not be null");

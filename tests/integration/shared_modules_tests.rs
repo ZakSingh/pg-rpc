@@ -83,8 +83,10 @@ fn schema_named_like_a_shared_module_is_rejected() {
             )
             .expect("schema");
             let out = tempfile::TempDir::new().expect("temp dir");
+            let (_views_dir, views) = crate::integration::run_helpers::view_values(conn_string);
             let error = pgrpc::PgrpcBuilder::new()
                 .connection_string(conn_string)
+                .queries_config(views)
                 .output_path(out.path())
                 .build()
                 .expect_err("a reserved module name");

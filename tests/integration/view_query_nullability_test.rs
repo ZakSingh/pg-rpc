@@ -61,9 +61,11 @@ SELECT * FROM view_one;
             .connection_string(conn_string)
             .output_path(&output_dir);
 
-        builder = builder.queries_config(pgrpc::QueriesConfig {
-            paths: vec![sql_file_path.to_string_lossy().to_string()],
-        });
+        // The views' own structs are generated because a query returns each
+        // view as a value.
+        let (_views_dir, mut queries) = crate::integration::run_helpers::view_values(conn_string);
+        queries.paths.push(sql_file_path.to_string_lossy().to_string());
+        builder = builder.queries_config(queries);
 
         builder.build().expect("Code generation should succeed");
 
@@ -168,9 +170,11 @@ SELECT * FROM user_posts;
             .connection_string(conn_string)
             .output_path(&output_dir);
 
-        builder = builder.queries_config(pgrpc::QueriesConfig {
-            paths: vec![sql_file_path.to_string_lossy().to_string()],
-        });
+        // The views' own structs are generated because a query returns each
+        // view as a value.
+        let (_views_dir, mut queries) = crate::integration::run_helpers::view_values(conn_string);
+        queries.paths.push(sql_file_path.to_string_lossy().to_string());
+        builder = builder.queries_config(queries);
 
         builder.build().expect("Code generation should succeed");
 
@@ -258,9 +262,11 @@ SELECT * FROM product_stats;
             .connection_string(conn_string)
             .output_path(&output_dir);
 
-        builder = builder.queries_config(pgrpc::QueriesConfig {
-            paths: vec![sql_file_path.to_string_lossy().to_string()],
-        });
+        // The views' own structs are generated because a query returns each
+        // view as a value.
+        let (_views_dir, mut queries) = crate::integration::run_helpers::view_values(conn_string);
+        queries.paths.push(sql_file_path.to_string_lossy().to_string());
+        builder = builder.queries_config(queries);
 
         builder.build().expect("Code generation should succeed");
 

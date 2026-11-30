@@ -76,8 +76,10 @@ const FIELD_SELECT_SCHEMA: &str = r#"
 fn generate(conn_string: &str) -> (TempDir, String) {
     let temp_dir = TempDir::new().expect("Should create temp directory");
 
+    let (_views_dir, views) = crate::integration::run_helpers::view_values(conn_string);
     pgrpc::PgrpcBuilder::new()
         .connection_string(conn_string)
+        .queries_config(views)
         .output_path(temp_dir.path())
         .build()
         .expect("Should generate code");

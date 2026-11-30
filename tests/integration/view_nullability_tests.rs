@@ -24,8 +24,10 @@ fn test_view_nullability_simple() {
         let temp_dir = TempDir::new().expect("Should create temp directory");
         let output_path = temp_dir.path();
 
+        let (_views_dir, views) = crate::integration::run_helpers::view_values(conn_string);
         pgrpc::PgrpcBuilder::new()
             .connection_string(conn_string)
+            .queries_config(views)
             .output_path(output_path)
             .build()
             .expect("Should generate code");
@@ -80,8 +82,10 @@ fn test_view_nullability_with_joins() {
         let temp_dir = TempDir::new().expect("Should create temp directory");
         let output_path = temp_dir.path();
 
+        let (_views_dir, views) = crate::integration::run_helpers::view_values(conn_string);
         pgrpc::PgrpcBuilder::new()
             .connection_string(conn_string)
+            .queries_config(views)
             .output_path(output_path)
             .build()
             .expect("Should generate code");
@@ -134,8 +138,10 @@ fn test_view_nullability_with_aggregates() {
         let temp_dir = TempDir::new().expect("Should create temp directory");
         let output_path = temp_dir.path();
 
+        let (_views_dir, views) = crate::integration::run_helpers::view_values(conn_string);
         pgrpc::PgrpcBuilder::new()
             .connection_string(conn_string)
+            .queries_config(views)
             .output_path(output_path)
             .build()
             .expect("Should generate code");
@@ -186,8 +192,10 @@ fn test_view_with_manual_annotations() {
         let temp_dir = TempDir::new().expect("Should create temp directory");
         let output_path = temp_dir.path();
 
+        let (_views_dir, views) = crate::integration::run_helpers::view_values(conn_string);
         pgrpc::PgrpcBuilder::new()
             .connection_string(conn_string)
+            .queries_config(views)
             .output_path(output_path)
             .build()
             .expect("Should generate code");

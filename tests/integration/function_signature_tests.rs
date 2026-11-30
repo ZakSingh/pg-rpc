@@ -146,8 +146,10 @@ fn not_null_all_with_nullable_exceptions_and_config_builders() {
         .expect("schema");
 
         let out = tempfile::TempDir::new().expect("temp dir");
+        let (_views_dir, views) = crate::integration::run_helpers::view_values(conn_string);
         pgrpc::PgrpcBuilder::new()
             .connection_string(conn_string)
+            .queries_config(views)
             .builder_type("nn.item")
             .output_path(out.path())
             .build()

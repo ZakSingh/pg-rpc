@@ -15,9 +15,9 @@ pub struct Config {
     /// Query files whose generated functions go to another crate.
     pub query_targets: Vec<QueryTarget>,
     /// Query files (paths or globs) whose generated functions take their
-    /// parameters by name, through a `bon` builder:
-    /// `f().account_id(1).exec(client)`.
-    pub query_builders: Vec<String>,
+    /// parameters by name, as the fields of a struct:
+    /// `f(client, FParams { account_id: 1 })`.
+    pub named_params: Vec<String>,
     /// Wrap generated functions in tracing spans
     pub tracing: bool,
 }

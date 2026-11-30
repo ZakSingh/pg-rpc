@@ -141,7 +141,7 @@ fn composite_from_sql_impl(
                 buf: &'a [u8],
             ) -> std::result::Result<Self, Box<dyn std::error::Error + std::marker::Sync + std::marker::Send>> {
                 #(let mut #vars: Option<#tys> = None;)*
-                super::composite::read(ty, buf, |field, raw| {
+                super::composite::read(ty, buf, &mut |field, raw| {
                     match field.name() {
                         #(#names => {
                             #vars = Some(postgres_types::FromSql::from_sql_nullable(field.type_(), raw)?);
@@ -187,7 +187,7 @@ fn composite_to_sql_impl(
                 ty: &postgres_types::Type,
                 out: &mut postgres_types::private::BytesMut,
             ) -> std::result::Result<postgres_types::IsNull, Box<dyn std::error::Error + std::marker::Sync + std::marker::Send>> {
-                super::composite::write(ty, out, |field, out| match field.name() {
+                super::composite::write(ty, out, &mut |field, out| match field.name() {
                     #(#names => Some(postgres_types::ToSql::to_sql(&self.#rs_fields, field.type_(), out)),)*
                     _ => None,
                 })
@@ -288,13 +288,15 @@ fn composite_struct_attrs(
 
 /// A struct with one field per attribute of a composite, with its by-name
 /// codec and `TryFrom<Row>` (used when a function returns rows of the type).
-/// `pg_names` are the type names the codec accepts.
+/// `pg_names` are the type names the codec accepts. The write half of the
+/// codec is only emitted with `to_sql`.
 fn flat_composite(
     rs_name: &TokenStream,
     pg_names: &[&str],
     struct_attrs: &TokenStream,
     fields: &[PgField],
     types: &BTreeMap<OID, PgType>,
+    to_sql: bool,
 ) -> TokenStream {
     // Two attributes can fold to one Rust name (`foo-bar`, `foo_bar`); the
     // shape makes them unique and every emitter below uses its list.
@@ -303,7 +305,11 @@ fn flat_composite(
 
     let struct_def = shape.emit_structs(struct_attrs, &quote! {});
     let from_sql_impl = composite_from_sql_impl(rs_name, pg_names, &sql_fields);
-    let to_sql_impl = composite_to_sql_impl(rs_name, &quote! {}, pg_names, &sql_fields);
+    let to_sql_impl = if to_sql {
+        composite_to_sql_impl(rs_name, &quote! {}, pg_names, &sql_fields)
+    } else {
+        quote! {}
+    };
     let try_from_impl = shape.emit_decoder(Decode::Name { locals: false });
 
     quote! {
@@ -528,6 +534,7 @@ impl PgType {
         fields: &[PgField],
         types: &BTreeMap<OID, PgType>,
         config: &Config,
+        to_sql: bool,
     ) -> TokenStream {
         let nested_prefix = sql_to_rs_string(pg_name, CaseType::Pascal);
         let shape = composite_shape(rs_name, &nested_prefix, fields, true, types);
@@ -778,28 +785,54 @@ impl PgType {
             }
         }
 
+        // The write half, only for a type that is sent to Postgres.
+        let to_sql_impls = if to_sql {
+            quote! {
+                /// Borrowed twin of `#inner_struct_name`, used as a zero-clone
+                /// destination for `ToSql`. Built directly from `&self` in
+                /// `impl ToSql for #rs_name` without copying any field.
+                #[derive(Debug)]
+                struct #inner_ref_struct_name<'a> {
+                    #(#inner_ref_field_tokens),*
+                }
+
+                #inner_ref_to_sql_impl
+
+                impl postgres_types::ToSql for #rs_name {
+                    fn to_sql(
+                        &self,
+                        ty: &postgres_types::Type,
+                        out: &mut postgres_types::private::BytesMut,
+                    ) -> Result<postgres_types::IsNull, Box<dyn std::error::Error + Sync + Send>> {
+                        let inner = #inner_ref_struct_name {
+                            #(#to_inner_ref_assignments),*
+                        };
+                        inner.to_sql(ty, out)
+                    }
+
+                    fn accepts(ty: &postgres_types::Type) -> bool {
+                        <#inner_ref_struct_name<'_> as postgres_types::ToSql>::accepts(ty)
+                    }
+
+                    postgres_types::to_sql_checked!();
+                }
+            }
+        } else {
+            quote! {}
+        };
+
         quote! {
             #struct_defs
 
             /// Internal flat struct matching the Postgres wire format.
-            /// Used only as a `FromSql` destination — `ToSql` is implemented via
-            /// the borrowed `Ref` twin below to avoid per-field clones.
+            /// Used only as a `FromSql` destination: `ToSql`, where the type
+            /// has it, goes through a borrowed twin to avoid per-field clones.
             #[derive(Debug, Clone)]
             struct #inner_struct_name {
                 #(#inner_field_tokens),*
             }
 
             #inner_from_sql_impl
-
-            /// Borrowed twin of `#inner_struct_name`, used as a zero-clone
-            /// destination for `ToSql`. Built directly from `&self` in
-            /// `impl ToSql for #rs_name` without copying any field.
-            #[derive(Debug)]
-            struct #inner_ref_struct_name<'a> {
-                #(#inner_ref_field_tokens),*
-            }
-
-            #inner_ref_to_sql_impl
 
             impl<'a> postgres_types::FromSql<'a> for #rs_name {
                 fn from_sql(
@@ -817,24 +850,7 @@ impl PgType {
                 }
             }
 
-            impl postgres_types::ToSql for #rs_name {
-                fn to_sql(
-                    &self,
-                    ty: &postgres_types::Type,
-                    out: &mut postgres_types::private::BytesMut,
-                ) -> Result<postgres_types::IsNull, Box<dyn std::error::Error + Sync + Send>> {
-                    let inner = #inner_ref_struct_name {
-                        #(#to_inner_ref_assignments),*
-                    };
-                    inner.to_sql(ty, out)
-                }
-
-                fn accepts(ty: &postgres_types::Type) -> bool {
-                    <#inner_ref_struct_name<'_> as postgres_types::ToSql>::accepts(ty)
-                }
-
-                postgres_types::to_sql_checked!();
-            }
+            #to_sql_impls
 
             #try_from_impl
         }
@@ -1129,7 +1145,7 @@ fn determine_domain_traits(
 }
 
 impl ToRust for PgType {
-    fn to_rust(&self, types: &BTreeMap<OID, PgType>, config: &Config) -> TokenStream {
+    fn to_rust(&self, types: &BTreeMap<OID, PgType>, config: &Config, to_sql: bool) -> TokenStream {
         match self {
             PgType::Composite {
                 name,
@@ -1148,7 +1164,7 @@ impl ToRust for PgType {
 
                 if has_grouped_fields {
                     return Self::to_rust_grouped_composite(
-                        &rs_name, name, schema, comment, fields, types, config,
+                        &rs_name, name, schema, comment, fields, types, config, to_sql,
                     );
                 }
 
@@ -1158,6 +1174,7 @@ impl ToRust for PgType {
                     &composite_struct_attrs(schema, name, comment, config),
                     fields,
                     types,
+                    to_sql,
                 )
             }
             PgType::Domain {
@@ -1198,6 +1215,7 @@ impl ToRust for PgType {
                         pg_inner_name,
                         types,
                         config,
+                        to_sql,
                     ),
                     pg_type => wrapper_domain(&rs_name, schema, name, pg_type, types, config),
                 }
@@ -1260,6 +1278,7 @@ fn domain_over_composite(
     pg_inner_name: &str,
     types: &BTreeMap<OID, PgType>,
     config: &Config,
+    to_sql: bool,
 ) -> TokenStream {
     if config.is_strict_domain(schema, name) {
         log::warn!(
@@ -1302,8 +1321,8 @@ fn domain_over_composite(
         &composite_struct_attrs(schema, name, comment, config),
         &fields,
         types,
+        to_sql,
     )
-
 }
 
 /// A domain over anything but a composite: a newtype around the base type.
@@ -1535,7 +1554,7 @@ mod tests {
             comment: None,
         };
 
-        let generated = int_domain.to_rust(&types, &Config::default());
+        let generated = int_domain.to_rust(&types, &Config::default(), false);
         let code_str = generated.to_string();
 
         // Should have Copy trait for int types
@@ -1561,7 +1580,7 @@ mod tests {
             comment: None,
         };
 
-        let generated = text_domain.to_rust(&types, &Config::default());
+        let generated = text_domain.to_rust(&types, &Config::default(), false);
         let code_str = generated.to_string();
 
         // Should NOT have Copy trait for String types
@@ -1585,7 +1604,7 @@ mod tests {
             comment: None,
         };
 
-        let generated = numeric_domain.to_rust(&types, &Config::default());
+        let generated = numeric_domain.to_rust(&types, &Config::default(), false);
         let code_str = generated.to_string();
 
         // Should NOT have Copy trait for Decimal types
@@ -1620,7 +1639,7 @@ mod tests {
             strict_domains: vec!["public.zip".to_string()],
             ..Default::default()
         };
-        let code_str = domain.to_rust(&types, &config).to_string();
+        let code_str = domain.to_rust(&types, &config, false).to_string();
 
         // Inner field is private
         assert!(code_str.contains("pub struct Zip (String)"));
@@ -1642,7 +1661,7 @@ mod tests {
             disable_deserialize: vec!["public.zip".to_string()],
             ..Default::default()
         };
-        let code_str = domain.to_rust(&types, &config).to_string();
+        let code_str = domain.to_rust(&types, &config, false).to_string();
 
         // No Deserialize at all, so no try_from routing either
         assert!(!code_str.contains("Deserialize"));
@@ -1668,7 +1687,7 @@ mod tests {
             strict_domains: vec!["public.price".to_string()],
             ..Default::default()
         };
-        let code_str = domain.to_rust(&types, &config).to_string();
+        let code_str = domain.to_rust(&types, &config, false).to_string();
 
         // Path-qualified inner types must render without spaces in the serde attr
         assert!(code_str.contains(r#"try_from = "rust_decimal::Decimal""#));

@@ -16,8 +16,10 @@ fn test_miniswap_view_nullability_inference() {
         let temp_dir = TempDir::new().expect("Should create temp directory");
         let output_path = temp_dir.path();
 
+        let (_views_dir, views) = crate::integration::run_helpers::view_values(conn_string);
         pgrpc::PgrpcBuilder::new()
             .connection_string(conn_string)
+            .queries_config(views)
             .output_path(output_path)
             .build()
             .expect("Should generate code");
@@ -317,8 +319,10 @@ fn test_composite_type_nullability() {
         let temp_dir = TempDir::new().expect("Should create temp directory");
         let output_path = temp_dir.path();
 
+        let (_views_dir, views) = crate::integration::run_helpers::view_values(conn_string);
         pgrpc::PgrpcBuilder::new()
             .connection_string(conn_string)
+            .queries_config(views)
             .output_path(output_path)
             .build()
             .expect("Should generate code");
@@ -394,8 +398,10 @@ fn test_inner_join_table_reference() {
         let temp_dir = TempDir::new().expect("Should create temp directory");
         let output_path = temp_dir.path();
 
+        let (_views_dir, views) = crate::integration::run_helpers::view_values(conn_string);
         pgrpc::PgrpcBuilder::new()
             .connection_string(conn_string)
+            .queries_config(views)
             .output_path(output_path)
             .build()
             .expect("Should generate code");
@@ -457,8 +463,10 @@ fn test_left_join_table_reference() {
         let temp_dir = TempDir::new().expect("Should create temp directory");
         let output_path = temp_dir.path();
 
+        let (_views_dir, views) = crate::integration::run_helpers::view_values(conn_string);
         pgrpc::PgrpcBuilder::new()
             .connection_string(conn_string)
+            .queries_config(views)
             .output_path(output_path)
             .build()
             .expect("Should generate code");
@@ -538,8 +546,10 @@ fn test_null_comparison_behavior() {
         let temp_dir = TempDir::new().expect("Should create temp directory");
         let output_path = temp_dir.path();
 
+        let (_views_dir, views) = crate::integration::run_helpers::view_values(conn_string);
         pgrpc::PgrpcBuilder::new()
             .connection_string(conn_string)
+            .queries_config(views)
             .output_path(output_path)
             .build()
             .expect("Should generate code");
@@ -651,8 +661,10 @@ fn test_star_expansion_nullability() {
         let temp_dir = TempDir::new().expect("Should create temp directory");
         let output_path = temp_dir.path();
 
+        let (_views_dir, views) = crate::integration::run_helpers::view_values(conn_string);
         pgrpc::PgrpcBuilder::new()
             .connection_string(conn_string)
+            .queries_config(views)
             .output_path(output_path)
             .build()
             .expect("Should generate code");
@@ -800,8 +812,10 @@ fn test_view_referencing_other_views() {
         let temp_dir = TempDir::new().expect("Should create temp directory");
         let output_path = temp_dir.path();
 
+        let (_views_dir, views) = crate::integration::run_helpers::view_values(conn_string);
         pgrpc::PgrpcBuilder::new()
             .connection_string(conn_string)
+            .queries_config(views)
             .output_path(output_path)
             .build()
             .expect("Should generate code");

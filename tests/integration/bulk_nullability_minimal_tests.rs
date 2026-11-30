@@ -33,8 +33,10 @@ fn test_composite_type_bulk_not_null() {
         let temp_dir = TempDir::new().expect("Should create temp directory");
         let output_path = temp_dir.path();
 
+        let (_views_dir, views) = crate::integration::run_helpers::view_values(conn_string);
         pgrpc::PgrpcBuilder::new()
             .connection_string(conn_string)
+            .queries_config(views)
             .output_path(output_path)
             .build()
             .expect("Should generate code");
@@ -86,8 +88,10 @@ fn test_column_annotation_precedence() {
         let temp_dir = TempDir::new().expect("Should create temp directory");
         let output_path = temp_dir.path();
 
+        let (_views_dir, views) = crate::integration::run_helpers::view_values(conn_string);
         pgrpc::PgrpcBuilder::new()
             .connection_string(conn_string)
+            .queries_config(views)
             .output_path(output_path)
             .build()
             .expect("Should generate code");

@@ -55,7 +55,6 @@ fn timestamp_oid_and_char_round_trip() {
         let project = generate_project(conn_string, |b| {
             b
                 .queries_config(queries)
-                .query_builders([query_file])
         });
         run_binary(
             &project,
@@ -64,16 +63,16 @@ fn timestamp_oid_and_char_round_trip() {
             "use time::macros::datetime;",
             r#"
     let at: time::PrimitiveDateTime = datetime!(2024-01-02 03:04:05.25);
-    let echoed: Option<time::PrimitiveDateTime> = queries::echo_ts().at(&at).exec(&client).await.expect("timestamp");
+    let echoed: Option<time::PrimitiveDateTime> = queries::echo_ts(&client, &at).await.expect("timestamp");
     assert_eq!(echoed, Some(at));
 
-    let echoed: Option<u32> = queries::echo_oid().oid(4_000_000_000).exec(&client).await.expect("oid");
+    let echoed: Option<u32> = queries::echo_oid(&client, 4_000_000_000).await.expect("oid");
     assert_eq!(echoed, Some(4_000_000_000));
 
-    let echoed: Option<i8> = queries::echo_char().c(b'q' as i8).exec(&client).await.expect("char");
+    let echoed: Option<i8> = queries::echo_char(&client, b'q' as i8).await.expect("char");
     assert_eq!(echoed, Some(b'q' as i8));
 
-    let events = queries::events().exec(&client).await.expect("events");
+    let events = queries::events(&client).await.expect("events");
     assert_eq!(events.len(), 1);
     let event = &events[0];
     assert_eq!(event.at, at);
@@ -254,7 +253,8 @@ fn domain_derives_follow_the_inner_type() {
         )
         .expect("schema");
 
-        let project = generate_project(conn_string, |b| b);
+        let (_views_dir, views) = crate::integration::run_helpers::view_values(conn_string);
+        let project = generate_project(conn_string, |b| b.queries_config(views));
         add_derive_checks(project.path());
         assert_compilation_success(compile_project(project.path()));
     });

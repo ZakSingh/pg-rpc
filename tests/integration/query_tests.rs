@@ -354,34 +354,31 @@ DELETE FROM users WHERE id = :user_id;
 
         // Verify prepared-statement caching: every generated query must funnel
         // through deadpool's per-connection StatementCache. Without this the hot
-        // path re-prepares on every call (parse/bind/describe round-trip).
-        assert!(
-            generated_code.contains("prepare_typed_cached"),
-            "Generated code should use prepare_typed_cached for builtin-typed params"
+        // path re-prepares on every call (parse/bind/describe round-trip). The
+        // preparing is done by the shared `runtime` module, which every query
+        // function calls, passing the types of builtin-typed parameters.
+        let runtime = prettify(
+            &crate::integration::read_generated(output_dir.join("runtime.rs")).expect("Should read runtime.rs"),
         );
-        // Each of the six fn bodies must hand a &Statement to the query/execute call
-        // rather than the raw SQL string.
-        let stmt_uses = generated_code.matches("(&stmt,").count();
-        assert!(
-            stmt_uses >= 6,
-            "Expected ≥6 uses of &stmt in query/execute calls, got {}",
-            stmt_uses
+        assert_eq!(
+            runtime.matches("client.prepare_typed_cached(sql, types)").count(),
+            3,
+            "query, query_opt and execute each prepare through the cache: {runtime}"
         );
-        // No call site should still be passing the raw `query` &str to the client.
-        // (`prepare_typed_cached(query, ...)` is the only legitimate use of the bare
-        // `query` identifier — check the patterns that would indicate a regression.)
+        assert_eq!(runtime.matches("(&stmt, params)").count(), 3, "{runtime}");
+        let runtime_calls = generated_code.matches("super::runtime::").count();
+        assert!(runtime_calls >= 6, "Expected ≥6 calls of the runtime module, got {runtime_calls}");
         assert!(
-            !generated_code.contains("query_opt(query,"),
-            "Found query_opt(query, ...) — should be prepared and use &stmt"
+            generated_code.contains("postgres_types::Type::from_oid("),
+            "Builtin-typed params should be passed as types to the prepare"
         );
-        assert!(
-            !generated_code.contains(".query(query,"),
-            "Found .query(query, ...) — should be prepared and use &stmt"
-        );
-        assert!(
-            !generated_code.contains("execute(query,"),
-            "Found execute(query, ...) — should be prepared and use &stmt"
-        );
+        // No query function talks to the client itself.
+        for direct in ["client.query", "client.execute", "client.prepare"] {
+            assert!(!generated_code.contains(direct), "Found {direct} in a query function");
+        }
+        // Not asked for: no span.
+        assert!(!generated_code.contains("tracing"), "{generated_code}");
+        assert!(!runtime.contains("tracing"), "{runtime}");
     });
 }
 
