@@ -44,7 +44,6 @@ fn a_query_calls_a_function_with_its_types_nullability_and_errors() {
 
         let (_queries_dir, queries) = queries_config(indoc! {"
             -- name: restock :one
-            -- @pgrpc_nullable(note)
             select o_sku as sku, o_qty as qty, o_note as note
             from shop.restock(p_sku => :sku, p_by => coalesce(:by::int, 1), p_note => :note);
 
@@ -84,7 +83,8 @@ fn a_query_calls_a_function_with_its_types_nullability_and_errors() {
     let sku = Sku("AB-1".to_string());
 
     // OUT columns: the declared (domain) type, NOT NULL where the function's
-    // comment says so. An argument left out takes its fallback.
+    // comment says so. An argument left out takes its fallback; `note` is
+    // optional because `p_note` defaults to NULL.
     let row = queries::restock().sku(&sku).exec(&client).await.expect("restock");
     let (got, qty, note): (Sku, i32, Option<String>) = (row.sku, row.qty, row.note);
     assert_eq!((got.0.as_str(), qty, note), ("AB-1", 4, None));

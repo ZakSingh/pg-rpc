@@ -524,7 +524,7 @@ impl PgrpcBuilder {
         let redundant = annotations::redundant_count();
         if redundant > 0 {
             let note = format!(
-                "pgrpc: {redundant} @pgrpc_not_null annotation(s) are redundant \
+                "pgrpc: {redundant} @pgrpc annotation(s) are redundant \
                  (already inferred); run with RUST_LOG=pgrpc=warn to list them"
             );
             // `OUT_DIR` is set for build scripts, where stderr is hidden.

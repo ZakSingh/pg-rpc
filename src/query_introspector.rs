@@ -234,6 +234,7 @@ impl<'a> QueryIntrospector<'a> {
         // Determine parameter names, nullable flags, and inferred column types
         // The inferred types preserve domain types by looking up the actual column type
         let param_info = self.determine_parameter_info(
+            &parsed.name,
             &parsed.parameters,
             ast,
             analysis,
@@ -622,6 +623,7 @@ impl<'a> QueryIntrospector<'a> {
     /// which preserves domain types that PostgreSQL's type inference resolves to base types.
     fn determine_parameter_info(
         &self,
+        query_name: &str,
         param_specs: &[ParameterSpec],
         parse_result: Option<&pg_query::ParseResult>,
         analysis: Option<&StatementAnalysis>,
@@ -639,6 +641,11 @@ impl<'a> QueryIntrospector<'a> {
         // Columns each parameter is written to (INSERT or UPDATE), for
         // column-based nullability/default inference
         let targets = parse_result.map(extract_param_targets).unwrap_or_default();
+
+        // Parameters passed straight to function arguments that default to NULL
+        let null_default_args = parse_result
+            .map(|parsed| self.params_for_null_default_args(parsed))
+            .unwrap_or_default();
 
         let mut param_info = Vec::new();
         // Whether each name was written by the author (`:name`) or inferred.
@@ -687,7 +694,8 @@ impl<'a> QueryIntrospector<'a> {
                 })
             });
 
-            let nullable = context_nullable || column_nullable;
+            let nullable =
+                context_nullable || column_nullable || null_default_args.contains(&position);
 
             // Priority 1: an explicit spec (`:name`, `$N`)
             let spec = param_specs.iter().find(|s| match s {
@@ -709,6 +717,10 @@ impl<'a> QueryIntrospector<'a> {
             // (Kept from the original behavior: with neither a spec nor a
             // compared column, a parameter gets no default handling.)
             let has_default = has_default && (spec.is_some() || has_column);
+
+            if explicit_nullable && nullable {
+                crate::annotations::warn_redundant_nullable(&format!("query {query_name}"), &name);
+            }
 
             param_info.push((name, explicit_nullable || nullable, inferred_type, has_default));
             inferred_name.push(inferred);
@@ -738,6 +750,59 @@ impl<'a> QueryIntrospector<'a> {
         }
 
         param_info
+    }
+
+    /// The parameters that are passed, everywhere they appear, straight to an
+    /// argument of a known function whose default is NULL: `f(p_note => $1)`
+    /// with `p_note text default null`. The function's author has said the
+    /// argument may be NULL, and passing NULL is the same as leaving it out.
+    ///
+    /// Not for an overloaded name, which does not say whose arguments these
+    /// are; nor for a parameter inside an expression (`f(lower($1))`).
+    fn params_for_null_default_args(
+        &self,
+        parse_result: &pg_query::ParseResult,
+    ) -> std::collections::HashSet<usize> {
+        let Some(fn_index) = self.fn_index else {
+            return Default::default();
+        };
+        // How often each parameter appears at all, and as such an argument.
+        let mut occurrences: HashMap<usize, usize> = HashMap::new();
+        let mut accepted: HashMap<usize, usize> = HashMap::new();
+
+        walk_statements(parse_result, &mut |node| match node {
+            N::ParamRef(p) => *occurrences.entry(p.number as usize).or_default() += 1,
+            N::FuncCall(call) => {
+                let Some(function) = call_graph::call_target(&call.funcname)
+                    .and_then(|target| fn_index.resolve_unique(&target))
+                else {
+                    return;
+                };
+                for (i, arg) in call.args.iter().enumerate() {
+                    // `name => value`, or by position.
+                    let (declared, value) = match &arg.node {
+                        Some(N::NamedArgExpr(named)) => (
+                            function.args.iter().find(|a| a.name == named.name),
+                            named.arg.as_deref(),
+                        ),
+                        _ => (function.args.get(i), Some(arg)),
+                    };
+                    let position = value.and_then(extract_param_position);
+                    if let (Some(declared), Some(position)) = (declared, position) {
+                        if declared.default_is_null {
+                            *accepted.entry(position).or_default() += 1;
+                        }
+                    }
+                }
+            }
+            _ => {}
+        });
+
+        accepted
+            .into_iter()
+            .filter(|(position, count)| occurrences.get(position) == Some(count))
+            .map(|(position, _)| position)
+            .collect()
     }
 
     /// The relation a written-to column belongs to.
@@ -1745,7 +1810,7 @@ mod tests {
         let ast = parse(sql);
         let introspector = fixture.introspector();
         let analysis = introspector.analyze_statement("test", &ast);
-        introspector.determine_parameter_info(specs, Some(&ast), analysis.as_ref(), count)
+        introspector.determine_parameter_info("test", specs, Some(&ast), analysis.as_ref(), count)
     }
 
     /// The type each parameter takes from the column it is compared with.
@@ -2258,9 +2323,63 @@ mod tests {
             name: name.to_string(),
             type_oid,
             has_default: false,
+            default_is_null: false,
             nullable,
             nullable_due_to_join: false,
         }
+    }
+
+    /// An input argument, with a default when `default_is_null` is given.
+    fn in_arg(name: &str, default_is_null: Option<bool>) -> crate::pg_fn::PgArg {
+        crate::pg_fn::PgArg {
+            has_default: default_is_null.is_some(),
+            default_is_null: default_is_null == Some(true),
+            ..out_arg(name, TEXT, false)
+        }
+    }
+
+    #[test]
+    fn a_parameter_passed_to_an_argument_defaulting_to_null_is_nullable() {
+        let args = || vec![in_arg("p_sku", None), in_arg("p_by", Some(false)), in_arg("p_note", Some(true))];
+        let fixture = Fixture::new().with_functions([
+            crate::pg_fn::PgFn { args: args(), ..function(1, "restock", INT) },
+            crate::pg_fn::PgFn { args: args(), overloaded: true, ..function(2, "twice", INT) },
+            crate::pg_fn::PgFn { args: args(), is_procedure: true, ..function(3, "tally", 2278) },
+        ]);
+        let nullable = |sql: &str, count: usize| -> Vec<bool> {
+            param_info_in(&fixture, sql, &[], count).into_iter().map(|i| i.1).collect()
+        };
+
+        // By name, in any order; only the argument whose default is NULL.
+        assert_eq!(
+            nullable("SELECT public.restock(p_note => $1, p_by => $2, p_sku => $3)", 3),
+            vec![true, false, false]
+        );
+        // By position, mixed with names, cast, unqualified, in FROM, in CALL.
+        assert_eq!(nullable("SELECT restock($1, $2, $3)", 3), vec![false, false, true]);
+        assert_eq!(nullable("SELECT restock($1, p_note => $2::text)", 2), vec![false, true]);
+        assert_eq!(nullable("SELECT * FROM restock($1, 1, $2)", 2), vec![false, true]);
+        assert_eq!(nullable("CALL tally($1, 1, $2)", 2), vec![false, true]);
+        assert_eq!(
+            nullable("WITH r AS (SELECT restock('a', 1, $1) AS n) SELECT n FROM r", 1),
+            vec![true]
+        );
+
+        // Inside an expression the argument is not the parameter.
+        assert_eq!(nullable("SELECT restock('a', 1, lower($1))", 1), vec![false]);
+        // Used somewhere else as well, where NULL is not known to be fine.
+        assert_eq!(
+            nullable("SELECT restock('a', 1, $1) FROM widget WHERE name = $1", 1),
+            vec![false]
+        );
+        assert_eq!(nullable("SELECT restock($1, 1, $1)", 1), vec![false]);
+        // Twice, both times to such an argument.
+        assert_eq!(nullable("SELECT restock('a', 1, $1), restock('b', 1, $1)", 1), vec![true]);
+        // An overloaded name, an unknown function, no such argument.
+        assert_eq!(nullable("SELECT twice('a', 1, $1)", 1), vec![false]);
+        assert_eq!(nullable("SELECT nope('a', 1, $1)", 1), vec![false]);
+        assert_eq!(nullable("SELECT restock('a', 1, 'n', $1)", 1), vec![false]);
+        assert_eq!(nullable("SELECT restock('a', p_nope => $1)", 1), vec![false]);
     }
 
     fn function_fixture() -> Fixture {

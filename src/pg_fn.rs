@@ -66,6 +66,9 @@ pub struct PgArg {
     pub type_oid: OID,
     /// Declared with a DEFAULT, so a call may leave it out.
     pub has_default: bool,
+    /// That default is the literal NULL, so passing NULL for the argument is
+    /// the same as leaving it out.
+    pub default_is_null: bool,
     pub nullable: bool,
     /// For an OUT parameter of a SQL function: NULL only because it comes
     /// from the nullable side of an outer join. A `prefix__` group whose
@@ -274,6 +277,11 @@ impl PgFn {
         // argument, and is NULL when no argument has a name.
         let input_types: Vec<OID> = row.try_get("arg_oids")?;
         let arg_defaults: Vec<bool> = row.try_get("has_defaults")?;
+        let null_defaults: Vec<bool> = row
+            .try_get::<_, Vec<Option<String>>>("arg_defaults")?
+            .iter()
+            .map(|default| default.as_deref().is_some_and(is_null_literal))
+            .collect();
         let all_types: Vec<OID> = row
             .try_get::<_, Option<Vec<OID>>>("all_arg_types")?
             .unwrap_or(input_types);
@@ -288,7 +296,7 @@ impl PgFn {
         let not_null_params = parse_out_param_not_null_annotations(&comment);
 
         let (args, out_args) =
-            parse_args(&all_types, &modes, &names, &arg_defaults, &not_null_params);
+            parse_args(&all_types, &modes, &names, &arg_defaults, &null_defaults, &not_null_params);
 
         let definition = row.try_get::<_, String>("function_definition")?;
         let name: String = row.try_get("function_name")?;
@@ -406,12 +414,14 @@ fn analyze_body(
 /// VARIADIC) and its result columns (OUT, INOUT, TABLE).
 ///
 /// `types`, `modes` and `names` are parallel, one entry per declared argument
-/// (`names` may be shorter, or empty); `defaults` is per input argument.
+/// (`names` may be shorter, or empty), and so is `null_defaults`: whether the
+/// argument's default is the literal NULL. `defaults` is per input argument.
 fn parse_args(
     types: &[OID],
     modes: &[i8],
     names: &[String],
     defaults: &[bool],
+    null_defaults: &[bool],
     not_null_params: &BTreeSet<String>,
 ) -> (Vec<PgArg>, Vec<PgArg>) {
     let mut args: Vec<PgArg> = Vec::new();
@@ -429,6 +439,7 @@ fn parse_args(
                     .unwrap_or_else(|| format!("arg{position}")),
                 type_oid,
                 has_default: defaults.get(position - 1).copied().unwrap_or(false),
+                default_is_null: null_defaults.get(i).copied().unwrap_or(false),
                 nullable: false, // IN parameters are never nullable in function signatures
                 nullable_due_to_join: false,
             });
@@ -444,12 +455,40 @@ fn parse_args(
                 name,
                 type_oid,
                 has_default: false,
+                default_is_null: false,
                 nullable_due_to_join: false,
             });
         }
     }
 
     (args, out_args)
+}
+
+/// Whether a default expression, as `pg_get_function_arg_default` prints it,
+/// is the literal NULL: `NULL`, or NULL cast to the argument's type
+/// (`NULL::text`, `NULL::text::public.url`).
+fn is_null_literal(expr: &str) -> bool {
+    use pg_query::protobuf::node::Node as N;
+    let Ok(parsed) = pg_query::parse(&format!("SELECT {expr}")) else {
+        return false;
+    };
+    let [stmt] = parsed.protobuf.stmts.as_slice() else {
+        return false;
+    };
+    let Some(N::SelectStmt(select)) = stmt.stmt.as_ref().and_then(|s| s.node.as_ref()) else {
+        return false;
+    };
+    let [target] = select.target_list.as_slice() else {
+        return false;
+    };
+    let Some(N::ResTarget(target)) = &target.node else {
+        return false;
+    };
+    let mut value = target.val.as_deref();
+    while let Some(N::TypeCast(cast)) = value.and_then(|v| v.node.as_ref()) {
+        value = cast.arg.as_deref();
+    }
+    matches!(value.and_then(|v| v.node.as_ref()), Some(N::AConst(c)) if c.isnull)
 }
 
 /// The body of a function from its `pg_get_functiondef` definition, as SQL
@@ -558,7 +597,7 @@ mod test {
 
         // f(int, text): proargnames is NULL, no modes.
         let (args, out_args) =
-            parse_args(&[23, 25], &[b'i' as i8; 2], &[], &[false, false], &none);
+            parse_args(&[23, 25], &[b'i' as i8; 2], &[], &[false, false], &[], &none);
         let names: Vec<&str> = args.iter().map(|a| a.name.as_str()).collect();
         assert_eq!(names, ["arg1", "arg2"]);
         assert!(args.iter().all(|a| !a.has_default));
@@ -568,7 +607,7 @@ mod test {
         let modes = [b'i', b'i', b'o', b'o'].map(|m| m as i8);
         let arg_names = ["p_a", "", "", "o_b"].map(String::from);
         let (args, out_args) =
-            parse_args(&[23, 23, 23, 25], &modes, &arg_names, &[false, false], &none);
+            parse_args(&[23, 23, 23, 25], &modes, &arg_names, &[false, false], &[], &none);
         let names: Vec<&str> = args.iter().map(|a| a.name.as_str()).collect();
         assert_eq!(names, ["p_a", "arg2"]);
         let out_names: Vec<&str> = out_args.iter().map(|a| a.name.as_str()).collect();
@@ -583,9 +622,42 @@ mod test {
         // f(p_a int, VARIADIC p_rest int[] DEFAULT '{}')
         let modes = [b'i', b'v'].map(|m| m as i8);
         let arg_names = ["p_a", "p_rest"].map(String::from);
-        let (args, _) = parse_args(&[23, 1007], &modes, &arg_names, &[false, true], &none);
+        let (args, _) = parse_args(&[23, 1007], &modes, &arg_names, &[false, true], &[], &none);
         let defaults: Vec<bool> = args.iter().map(|a| a.has_default).collect();
         assert_eq!(defaults, [false, true]);
+    }
+
+    #[test]
+    fn null_defaults_are_matched_to_arguments_across_out_parameters() {
+        use super::parse_args;
+        let none = Default::default();
+
+        // f(p_a int, OUT o_x int, p_b text DEFAULT NULL, p_c int DEFAULT 1)
+        let modes = [b'i', b'o', b'i', b'i'].map(|m| m as i8);
+        let arg_names = ["p_a", "o_x", "p_b", "p_c"].map(String::from);
+        let (args, out_args) = parse_args(
+            &[23, 23, 25, 23],
+            &modes,
+            &arg_names,
+            &[false, true, true],
+            &[false, false, true, false],
+            &none,
+        );
+        let flags: Vec<(bool, bool)> = args.iter().map(|a| (a.has_default, a.default_is_null)).collect();
+        assert_eq!(flags, [(false, false), (true, true), (true, false)]);
+        assert!(!out_args[0].default_is_null);
+    }
+
+    #[test]
+    fn a_null_default_is_the_literal_possibly_cast() {
+        use super::is_null_literal;
+
+        for expr in ["NULL", "NULL::text", "NULL::timestamp with time zone", "NULL::text::public.url", "NULL::integer[]"] {
+            assert!(is_null_literal(expr), "{expr}");
+        }
+        for expr in ["1", "'NULL'::text", "''::text", "now()", "(NULL::text || 'a'::text)", "NULLIF(1, 1)", "ARRAY[NULL::integer]"] {
+            assert!(!is_null_literal(expr), "{expr}");
+        }
     }
 
     #[test]

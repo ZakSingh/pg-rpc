@@ -165,7 +165,6 @@ function's signature recompiles its callers and nothing else:
 
 ```sql
 -- name: create_offer :one
--- @pgrpc_nullable(note)
 select api.create_offer(
     p_account_id => :account_id,
     p_price      => :price,
@@ -208,9 +207,10 @@ then stays fixed when a column is added to the function (see
 alias is where an `o_` prefix comes off.
 
 **Arguments with defaults.** Leave an argument out of the query and the function's
-default applies. To let the caller decide, pass a parameter: `@pgrpc_nullable(note)`
-makes it an `Option`, and for an argument whose default is NULL, passing NULL is the
-same as leaving it out. For any other default, write the fallback in the query,
+default applies. To let the caller decide, pass a parameter. For an argument whose
+default is NULL (`p_note text default null`), passing NULL is the same as leaving it
+out, so a parameter passed straight to it, `p_note => :note`, is an `Option` without
+being told. For any other default, write the fallback in the query,
 `coalesce(:quantity::integer, 1)`; the cast keeps the parameter the argument's type.
 
 **Parameters by name.** A function with a dozen arguments is not something to call by
@@ -263,7 +263,8 @@ error at runtime. pgrpc warns at generation time in the one case it can prove wr
 column that comes from the nullable side of an outer join.
 
 It also warns when an annotation is redundant, that is, when the analysis already
-proves the view column, SQL-function `OUT` column or query column NOT NULL. A
+proves the view column, SQL-function `OUT` column or query column NOT NULL, or
+already makes the query parameter an `Option`. A
 redundant annotation changes nothing today and would hide a later schema change
 that makes it wrong, so delete it. The run prints the number of redundant
 annotations; `RUST_LOG=pgrpc=warn` lists each one.
@@ -567,7 +568,10 @@ error listing every definition.
   logged if the column provably comes from the nullable side of an outer join, or if
   the analysis already proves it NOT NULL (the annotation is redundant).
 - `-- @pgrpc_nullable(param1, param2)` - make parameters `Option<T>`. Naming something
-  that is not a `:parameter` of the query is an error.
+  that is not a `:parameter` of the query is an error. Not needed, and warned about as
+  redundant, for a parameter that is already inferred nullable: one written to a
+  nullable column, tested with `IS NULL`, given a fallback with `coalesce`, or passed
+  straight to a function argument whose default is NULL.
 
 ### Parameter Syntax
 
