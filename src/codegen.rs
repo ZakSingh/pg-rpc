@@ -403,8 +403,8 @@ fn shared_modules(
     config: &Config,
 ) -> Vec<(&'static str, TokenStream)> {
     vec![
-        // Prepares and runs a statement. Every query function goes through
-        // it, as `super::runtime::*`.
+        // The `Query` trait, and what prepares and runs a statement: every
+        // query's `exec` goes through it, as `super::runtime::*`.
         ("runtime", generate_runtime_module(config)),
         // The unified error types.
         ("errors", error_types_code),
@@ -427,14 +427,14 @@ fn shared_modules(
     ]
 }
 
-/// Codegen for the shared `runtime` module: what every query function does
-/// with the database, so that it is compiled once per client type instead of
-/// once per query.
+/// Codegen for the shared `runtime` module: the `Query` trait every query
+/// struct implements, and what every query's `exec` does with the database,
+/// so that it is compiled once per client type instead of once per query.
 ///
 /// Each function prepares `sql` through the connection's statement cache and
 /// runs it. `types` are the parameter types, or empty to let Postgres infer
 /// them. With tracing, both round trips happen inside the caller's span; the
-/// span is created by the query function, because a span's name is fixed
+/// span is created by the query's `exec`, because a span's name is fixed
 /// where the macro is written.
 fn generate_runtime_module(config: &Config) -> TokenStream {
     let (span_param, instrument, instrument_use) = if config.tracing {
@@ -452,6 +452,33 @@ fn generate_runtime_module(config: &Config) -> TokenStream {
         use postgres_types::{ToSql, Type};
         use tokio_postgres::{Error, Row};
         #instrument_use
+
+        /// A query: its parameters, as a value that knows how to run.
+        ///
+        /// Every generated query struct implements this, next to an inherent
+        /// `exec` that does the same, so calling a query needs no import.
+        /// The trait is for code that is generic over queries: a wrapper
+        /// that picks the connection, retries, or caches.
+        pub trait Query {
+            /// What the query returns: a row, an `Option` or `Vec` of them,
+            /// `()` or a row count.
+            type Output;
+            /// The query's own error enum.
+            type Error: std::error::Error + Into<super::errors::PgRpcError> + Send + Sync + 'static;
+            /// The query's name in its SQL file.
+            const NAME: &'static str;
+            /// The query only reads, so it can run in a read-only
+            /// transaction, on a read replica for one: it is a `SELECT`
+            /// that takes no row locks and calls no `VOLATILE` function,
+            /// directly or through a view. `false` when that is not known.
+            const READ_ONLY: bool;
+
+            /// Run the query on `client`.
+            fn exec<C: GenericClient>(
+                &self,
+                client: &C,
+            ) -> impl std::future::Future<Output = Result<Self::Output, Self::Error>> + Send;
+        }
 
         /// Every row `sql` returns.
         pub async fn query<C: GenericClient>(
@@ -512,7 +539,7 @@ fn generate_runtime_module(config: &Config) -> TokenStream {
 /// composite is encoded from the cached attribute list, so writing one fails
 /// until the connection forgets it.
 ///
-/// Generated functions only get a `GenericClient`, which exposes neither
+/// Generated queries only get a `GenericClient`, which exposes neither
 /// cache, so this is driven from the pool: the application calls
 /// `invalidate()` when it learns the schema changed, and the `hook()` it
 /// installed on each pool clears a connection's caches the next time that
@@ -1098,7 +1125,7 @@ fn generate_unified_errors(
 
 /// The most parameters of one query that may fall back to the column
 /// DEFAULT. Each combination of given/omitted needs its own SQL text, so the
-/// generated function carries `2^n` of them.
+/// generated `exec` carries `2^n` of them.
 const MAX_DEFAULT_PARAMS: usize = 8;
 
 /// Given a set of param positions to replace with DEFAULT,
@@ -1182,14 +1209,13 @@ fn build_prepared_types_slice(
     })
 }
 
-/// Generate code for SQL query files. The functions of the queries defined
-/// in `named_files` (canonical paths) take their parameters by name.
+/// Generate code for SQL query files: per query, a struct of its parameters
+/// that runs it, by unit name.
 pub fn codegen_queries(
     queries: &[&crate::query_introspector::IntrospectedQuery],
     type_index: &TypeIndex,
     rel_index: &RelIndex,
     config: &Config,
-    named_files: &std::collections::HashSet<std::path::PathBuf>,
 ) -> anyhow::Result<Vec<(String, TokenStream)>> {
     // Collect table constraints for error generation
     let table_constraints = unified_error::collect_table_constraints(rel_index);
@@ -1197,13 +1223,7 @@ pub fn codegen_queries(
     queries
         .iter()
         .map(|query| {
-            let file = crate::sql_parser::canonical(std::path::Path::new(&query.file_path));
-            let style = if named_files.contains(&file) {
-                CallStyle::Named
-            } else {
-                CallStyle::Positional
-            };
-            let code = generate_query_code(query, type_index, &table_constraints, config, style)?;
+            let code = generate_query_code(query, type_index, &table_constraints, config)?;
             Ok((query.name.clone(), code))
         })
         .collect()
@@ -1249,16 +1269,6 @@ fn query_uses_unsupported_type(
     skip
 }
 
-/// How a generated query function takes its parameters.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum CallStyle {
-    /// `f(client, a, b)`. A nullable parameter is `impl Into<Option<T>>`.
-    Positional,
-    /// `f(client, FParams { a, b })`: the parameters are the fields of a
-    /// struct. A nullable parameter is `Option<T>`.
-    Named,
-}
-
 /// `ty` with every reference in it given the lifetime `'a`, as a struct
 /// field needs. Sets `borrows` if there was one.
 fn with_lifetime(ty: TokenStream, borrows: &mut bool) -> TokenStream {
@@ -1288,7 +1298,6 @@ fn generate_query_code(
     type_index: &TypeIndex,
     table_constraints: &BTreeMap<crate::pg_id::PgId, Vec<crate::pg_constraint::Constraint>>,
     config: &Config,
-    style: CallStyle,
 ) -> anyhow::Result<TokenStream> {
     use crate::ident::{sql_to_rs_ident, CaseType};
     use crate::sql_parser::QueryType;
@@ -1297,24 +1306,13 @@ fn generate_query_code(
         return Ok(TokenStream::new());
     }
 
-    let fn_name = sql_to_rs_ident(&query.name, CaseType::Snake);
+    let struct_name = sql_to_rs_ident(&query.name, CaseType::Pascal);
     let sql = &query.sql;
     let item = query.name.as_str();
 
     // Generate error enum for this query
     let error_enum = generate_query_error_enum(query, table_constraints, config);
     let error_enum_name = query_error_enum_ident(query);
-
-    // Generate parameter list
-    let params: Vec<TokenStream> = query
-        .params
-        .iter()
-        .map(|param| {
-            let param_name = sql_to_rs_ident(&param.name, CaseType::Snake);
-            let param_type = get_param_type(param.type_oid, type_index, param.nullable, style);
-            quote! { #param_name: #param_type }
-        })
-        .collect();
 
     // Identify default-eligible params: nullable params where the column is NOT NULL but has DEFAULT
     // These should emit DEFAULT instead of NULL when None is passed
@@ -1351,7 +1349,7 @@ fn generate_query_code(
     let run_args = quote! { client, #span_arg query, #prepared_types, params };
 
     // Generate return type and query execution code
-    let (return_type, query_execution, row_struct) = match (&query.query_type, &query.return_columns) {
+    let (output_type, query_execution, row_struct) = match (&query.query_type, &query.return_columns) {
         (QueryType::One | QueryType::Opt | QueryType::Many, Some(columns)) => {
             // What one row is, how `row` is read, and how all `rows` are: a
             // single column is returned bare, several as a generated struct.
@@ -1380,9 +1378,9 @@ fn generate_query_code(
                 )
             };
 
-            let (return_type, execution) = match query.query_type {
+            let (output_type, execution) = match query.query_type {
                 QueryType::One => (
-                    quote! { Result<#row_type, #error_enum_name> },
+                    quote! { #row_type },
                     quote! {
                         let row = #run::query_opt(#run_args).await
                             .map_err(#error_enum_name::from)?
@@ -1391,7 +1389,7 @@ fn generate_query_code(
                     },
                 ),
                 QueryType::Opt => (
-                    quote! { Result<Option<#row_type>, #error_enum_name> },
+                    quote! { Option<#row_type> },
                     quote! {
                         #run::query_opt(#run_args).await
                             .map_err(#error_enum_name::from)?
@@ -1400,7 +1398,7 @@ fn generate_query_code(
                     },
                 ),
                 _ => (
-                    quote! { Result<Vec<#row_type>, #error_enum_name> },
+                    quote! { Vec<#row_type> },
                     quote! {
                         let rows = #run::query(#run_args).await
                             .map_err(#error_enum_name::from)?;
@@ -1408,7 +1406,7 @@ fn generate_query_code(
                     },
                 ),
             };
-            (return_type, execution, row_struct)
+            (output_type, execution, row_struct)
         }
         (QueryType::One | QueryType::Opt | QueryType::Many, None) => anyhow::bail!(
             "query `{}` ({}:{}) is declared to return rows but its statement returns none; \
@@ -1418,7 +1416,7 @@ fn generate_query_code(
             query.line_number
         ),
         (QueryType::Exec, _) => (
-            quote! { Result<(), #error_enum_name> },
+            quote! { () },
             quote! {
                 #run::execute(#run_args).await.map_err(#error_enum_name::from)?;
                 Ok(())
@@ -1426,13 +1424,15 @@ fn generate_query_code(
             quote! {},
         ),
         (QueryType::ExecRows, _) => (
-            quote! { Result<u64, #error_enum_name> },
+            quote! { u64 },
             quote! {
                 #run::execute(#run_args).await.map_err(#error_enum_name::from)
             },
             quote! {},
         ),
     };
+
+    let return_type = quote! { Result<#output_type, #error_enum_name> };
 
     if default_eligible_params.len() > MAX_DEFAULT_PARAMS {
         anyhow::bail!(
@@ -1448,20 +1448,6 @@ fn generate_query_code(
             MAX_DEFAULT_PARAMS,
         );
     }
-
-    // Generate doc comment with SQL
-    let doc_comment = format!("Query: {}\n\nSQL:\n```sql\n{}\n```", query.name, sql);
-
-    // Generate .into() conversions for nullable parameters (impl Into<Option<T>> -> Option<T>)
-    let param_conversions: Vec<TokenStream> = query
-        .params
-        .iter()
-        .filter(|p| p.nullable && style == CallStyle::Positional)
-        .map(|p| {
-            let name = sql_to_rs_ident(&p.name, CaseType::Snake);
-            quote! { let #name = #name.into(); }
-        })
-        .collect();
 
     // Generate query and params setup based on whether we have default-eligible params
     let query_and_params_setup = if default_eligible_params.is_empty() {
@@ -1492,66 +1478,76 @@ fn generate_query_code(
         }
     };
 
-    // By name, the parameters are the fields of a struct, unpacked into the
-    // locals the body uses. A query without parameters has nothing to name.
-    let (params_struct, params_decl, params_unpack) = match style {
-        CallStyle::Named if !query.params.is_empty() => {
-            let struct_name = quote::format_ident!(
-                "{}Params",
-                crate::ident::sql_to_rs_string(&query.name, CaseType::Pascal)
-                    .trim_start_matches("r#")
-            );
-            let names: Vec<TokenStream> = query
-                .params
-                .iter()
-                .map(|param| sql_to_rs_ident(&param.name, CaseType::Snake))
-                .collect();
-            let mut borrows = false;
-            let types: Vec<TokenStream> = query
-                .params
-                .iter()
-                .map(|param| {
-                    let ty = get_param_type(param.type_oid, type_index, param.nullable, style);
-                    with_lifetime(ty, &mut borrows)
-                })
-                .collect();
-            let (decl_lifetime, use_lifetime) = if borrows {
-                (quote! { <'a> }, quote! { <'_> })
-            } else {
-                (quote! {}, quote! {})
-            };
-            let doc = format!("The parameters of [`{}`].", fn_name);
-            (
-                quote! {
-                    #[doc = #doc]
-                    pub struct #struct_name #decl_lifetime {
-                        #(pub #names: #types),*
-                    }
-                },
-                vec![quote! { args: #struct_name #use_lifetime }],
-                quote! { let #struct_name { #(#names),* } = args; },
-            )
-        }
-        _ => (quote! {}, params, quote! {}),
+    // The query is a struct with one field per parameter, a unit struct
+    // when it has none. `exec` borrows it, so a query can be run again, and
+    // unpacks the fields into the locals the body uses: references to them.
+    let names: Vec<TokenStream> = query
+        .params
+        .iter()
+        .map(|param| sql_to_rs_ident(&param.name, CaseType::Snake))
+        .collect();
+    let mut borrows = false;
+    let types: Vec<TokenStream> = query
+        .params
+        .iter()
+        .map(|param| {
+            let ty = get_param_type(param.type_oid, type_index, param.nullable);
+            with_lifetime(ty, &mut borrows)
+        })
+        .collect();
+    let (decl_lifetime, use_lifetime) = if borrows {
+        (quote! { <'a> }, quote! { <'_> })
+    } else {
+        (quote! {}, quote! {})
     };
+    let (fields, unpack) = if names.is_empty() {
+        (quote! { ; }, quote! {})
+    } else {
+        (
+            quote! { { #(pub #names: #types),* } },
+            quote! { let Self { #(#names),* } = self; },
+        )
+    };
+
+    let doc_comment = format!(
+        "The query `{}`, run with [`exec`](Self::exec).\n\n```sql\n{}\n```",
+        query.name, sql
+    );
+    let read_only = query.read_only;
 
     Ok(quote! {
         #row_struct
 
         #error_enum
 
-        #params_struct
-
         #[doc = #doc_comment]
-        pub async fn #fn_name(
-            client: &impl deadpool_postgres::GenericClient,
-            #(#params_decl),*
-        ) -> #return_type {
-            #params_unpack
-            #(#param_conversions)*
-            #query_and_params_setup
+        pub struct #struct_name #decl_lifetime #fields
 
-            #query_execution
+        impl #struct_name #use_lifetime {
+            /// Run the query on `client`.
+            pub async fn exec(
+                &self,
+                client: &impl deadpool_postgres::GenericClient,
+            ) -> #return_type {
+                #unpack
+                #query_and_params_setup
+
+                #query_execution
+            }
+        }
+
+        impl super::runtime::Query for #struct_name #use_lifetime {
+            type Output = #output_type;
+            type Error = #error_enum_name;
+            const NAME: &'static str = #item;
+            const READ_ONLY: bool = #read_only;
+
+            fn exec<C: deadpool_postgres::GenericClient>(
+                &self,
+                client: &C,
+            ) -> impl std::future::Future<Output = #return_type> + Send {
+                Self::exec(self, client)
+            }
         }
     })
 }
@@ -1802,7 +1798,6 @@ fn get_param_type(
     type_oid: OID,
     type_index: &TypeIndex,
     nullable: bool,
-    style: CallStyle,
 ) -> TokenStream {
     let base_type = match type_index.get(&type_oid) {
         // Query parameters take floats by value; function arguments have
@@ -1814,10 +1809,10 @@ fn get_param_type(
         None => quote! { &(dyn postgres_types::ToSql + Sync) },
     };
 
-    match (nullable, style) {
-        (false, _) => base_type,
-        (true, CallStyle::Positional) => quote! { impl Into<Option<#base_type>> },
-        (true, CallStyle::Named) => quote! { Option<#base_type> },
+    if nullable {
+        quote! { Option<#base_type> }
+    } else {
+        base_type
     }
 }
 
@@ -2012,6 +2007,7 @@ mod tests {
             return_columns: None,
             file_path: "queries.sql".to_string(),
             line_number: 1,
+            read_only: false,
             exceptions: vec![],
             table_dependencies: BTreeMap::new(),
         }
@@ -2024,7 +2020,7 @@ mod tests {
     #[test]
     fn default_params_up_to_the_cap_generate_every_combination() {
         let query = query_with_default_params(MAX_DEFAULT_PARAMS);
-        let code = generate_query_code(&query, &int_types(), &BTreeMap::new(), &Config::default(), CallStyle::Positional)
+        let code = generate_query_code(&query, &int_types(), &BTreeMap::new(), &Config::default())
             .expect("the cap itself is allowed")
             .to_string();
         assert_eq!(
@@ -2037,7 +2033,7 @@ mod tests {
     #[test]
     fn too_many_default_params_is_an_error_not_an_explosion() {
         let query = query_with_default_params(MAX_DEFAULT_PARAMS + 1);
-        let err = generate_query_code(&query, &int_types(), &BTreeMap::new(), &Config::default(), CallStyle::Positional)
+        let err = generate_query_code(&query, &int_types(), &BTreeMap::new(), &Config::default())
             .expect_err("more than the cap must fail");
         let message = format!("{err:#}");
         assert!(message.contains("insert_wide"), "{message}");

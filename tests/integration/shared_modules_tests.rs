@@ -41,8 +41,8 @@ fn tsvector_is_one_type_across_schemas_and_queries() {
             "",
             r#"
     // A value read through one schema is accepted by another.
-    let made = queries::make(&client, "fat:1 cat:2").await.expect("make").expect("vector");
-    let shown = queries::shown(&client, &made).await.expect("shown").expect("text");
+    let made = queries::Make { text: "fat:1 cat:2" }.exec(&client).await.expect("make").expect("vector");
+    let shown = queries::Shown { vector: &made }.exec(&client).await.expect("shown").expect("text");
     assert_eq!(shown, "'cat':2 'fat':1");
 
     // The paths that existed when each schema had its own copy still resolve,
@@ -54,13 +54,13 @@ fn tsvector_is_one_type_across_schemas_and_queries() {
 
     // Query rows and composite rows carry it too, and serialize their dates
     // through the shared codecs.
-    let rows = queries::docs(&client).await.expect("docs");
+    let rows = queries::Docs.exec(&client).await.expect("docs");
     assert_eq!(rows[0].body.as_ref(), Some(&made));
     let json = serde_json::to_value(&rows[0]).expect("json");
     assert_eq!(json["day"], "2024-05-06");
     assert_eq!(json["at"], "2024-05-06T07:08:09.0");
 
-    let docs = queries::doc_rows(&client).await.expect("docs");
+    let docs = queries::DocRows.exec(&client).await.expect("docs");
     assert_eq!(docs[0].body.as_ref(), Some(&made));
     let json = serde_json::to_value(&docs[0]).expect("json");
     assert_eq!(json["day"], "2024-05-06");

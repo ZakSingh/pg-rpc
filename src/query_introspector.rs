@@ -56,6 +56,9 @@ pub struct IntrospectedQuery {
     pub exceptions: Vec<PgException>,
     /// Map of table ID to constraints that apply to this query
     pub table_dependencies: BTreeMap<PgId, Vec<Constraint>>,
+    /// The query only reads, so a read replica can run it: the `READ_ONLY`
+    /// constant of its `Query` impl. See [`crate::read_only`].
+    pub read_only: bool,
 }
 
 pub struct QueryIntrospector<'a> {
@@ -70,6 +73,8 @@ pub struct QueryIntrospector<'a> {
     /// Typed-error configuration, so direct calls to the raise helper in a
     /// query are detected.
     errors_config: Option<&'a crate::config::ErrorsConfig>,
+    /// Needs the function index: without one no query is called read-only.
+    read_only: Option<crate::read_only::ReadOnlyAnalyzer<'a>>,
 }
 
 impl<'a> QueryIntrospector<'a> {
@@ -90,6 +95,8 @@ impl<'a> QueryIntrospector<'a> {
             composite_index,
             fn_index,
             errors_config,
+            read_only: fn_index
+                .map(|fn_index| crate::read_only::ReadOnlyAnalyzer::new(rel_index, fn_index)),
         }
     }
 
@@ -318,6 +325,18 @@ impl<'a> QueryIntrospector<'a> {
         let (exceptions, table_dependencies) =
             self.analyze_errors(&parsed.name, ast);
 
+        // Whether a read replica can run it. Unknown counts as no.
+        let read_only = match (ast, &self.read_only) {
+            (Some(ast), Some(analyzer)) => match analyzer.blocker(ast) {
+                Some(why) => {
+                    log::debug!("Query '{}' is not read-only: {}", parsed.name, why);
+                    false
+                }
+                None => true,
+            },
+            _ => false,
+        };
+
         // No need to DEALLOCATE - Statement is dropped automatically
 
         Ok(IntrospectedQuery {
@@ -330,6 +349,7 @@ impl<'a> QueryIntrospector<'a> {
             line_number: parsed.line_number,
             exceptions,
             table_dependencies,
+            read_only,
         })
     }
 
@@ -1237,7 +1257,7 @@ fn mark_params_nullable_in_expr(node: &pb::Node, nullable: &mut [bool]) {
 /// query-shaped part of the tree is walked here by hand. Node kinds not listed
 /// fall back to `nodes()`, which is better than not looking at all.
 /// Visit every node of every statement, at any depth.
-fn walk_statements(parse_result: &pg_query::ParseResult, visit: &mut dyn FnMut(&N)) {
+pub(crate) fn walk_statements(parse_result: &pg_query::ParseResult, visit: &mut dyn FnMut(&N)) {
     for raw_stmt in &parse_result.protobuf.stmts {
         if let Some(inner) = raw_stmt.stmt.as_deref().and_then(|n| n.node.as_ref()) {
             visit(inner);

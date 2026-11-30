@@ -103,14 +103,14 @@ fn test_procedure_out_param_nullability() {
 
         // Test single INOUT parameter - default nullable
         assert!(
-            content.contains("pub async fn get_user_email")
+            content.contains("pub struct GetUserEmail")
                 && content.contains("-> Result<Option<String>, GetUserEmailError>"),
             "Single INOUT parameter should be wrapped in Option by default:\n{content}"
         );
 
         // Test single INOUT parameter - marked as not null
         // Find the get_user_name function and check its return type specifically
-        let get_user_name_start = content.find("pub async fn get_user_name").expect("Should find get_user_name");
+        let get_user_name_start = content.find("impl GetUserName").expect("Should find get_user_name");
         let get_user_name_end = get_user_name_start + content[get_user_name_start..].find("\n}").expect("Should find function end") + 2;
         let get_user_name_fn = &content[get_user_name_start..get_user_name_end];
         

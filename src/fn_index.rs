@@ -29,7 +29,18 @@ pub struct FunctionIndex {
     /// The connection's effective search path (`current_schemas(true)`), used
     /// to resolve unqualified calls the way Postgres would.
     search_path: Vec<String>,
+    /// `(schema, name)` -> whether any function of that name is `VOLATILE`,
+    /// for every function in the database, built-ins and extensions
+    /// included. See [`Self::volatile`].
+    volatility: HashMap<(String, String), bool>,
 }
+
+/// Whether any overload is volatile: a call is resolved by name only.
+const VOLATILITY_QUERY: &str = "
+    select n.nspname::text, p.proname::text, bool_or(p.provolatile = 'v')
+    from pg_proc p
+    join pg_namespace n on n.oid = p.pronamespace
+    group by 1, 2";
 
 impl Deref for FunctionIndex {
     type Target = BTreeMap<OID, PgFn>;
@@ -92,11 +103,19 @@ impl FunctionIndex {
             })
             .collect::<anyhow::Result<BTreeMap<_, _>>>()?;
 
+        let volatility = db
+            .query(VOLATILITY_QUERY, &[])
+            .context("Function volatility query failed")?
+            .into_iter()
+            .map(|row| ((row.get(0), row.get(1)), row.get(2)))
+            .collect();
+
         let by_name = name_map(&fns);
         let mut index = Self {
             fns,
             by_name,
             search_path,
+            volatility,
         };
         index.follow_calls();
         Ok(index)
@@ -110,7 +129,33 @@ impl FunctionIndex {
         Self {
             fns,
             by_name,
-            search_path: vec!["public".to_string()],
+            search_path: vec!["pg_catalog".to_string(), "public".to_string()],
+            volatility: HashMap::new(),
+        }
+    }
+
+    /// Declare the volatility of a function by name (tests).
+    #[cfg(test)]
+    pub fn with_volatility(mut self, schema: &str, name: &str, volatile: bool) -> Self {
+        self.volatility.insert((schema.to_string(), name.to_string()), volatile);
+        self
+    }
+
+    /// Whether the function a call names is declared `VOLATILE`, and the
+    /// schema it was found in. Any function in the database resolves, not
+    /// only the indexed ones: an unqualified name along the search path,
+    /// `pg_catalog` included. Overloads are not told apart: one volatile
+    /// overload makes the name volatile. `None` for a name that is no
+    /// function's.
+    pub fn volatile(&self, target: &CallTarget) -> Option<(&str, bool)> {
+        let lookup = |schema: &str| {
+            self.volatility
+                .get_key_value(&(schema.to_string(), target.name.clone()))
+                .map(|((schema, _), volatile)| (schema.as_str(), *volatile))
+        };
+        match &target.schema {
+            Some(schema) => lookup(schema),
+            None => self.search_path.iter().find_map(|schema| lookup(schema)),
         }
     }
 

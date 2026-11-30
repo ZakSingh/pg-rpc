@@ -63,7 +63,7 @@ fn each_object_gets_a_file_and_removed_ones_lose_theirs() {
         assert!(module.contains("include!(\"queries/rename_gadget.rs\");"), "{module}");
         assert!(!module.contains("pub async fn"), "functions belong in the unit files: {module}");
         let unit = std::fs::read_to_string(generated.join("queries/gadget_name.rs")).unwrap();
-        assert!(unit.contains("pub async fn gadget_name"), "{unit}");
+        assert!(unit.contains("pub struct GadgetName"), "{unit}");
         assert!(!unit.contains("rename_gadget"), "{unit}");
         assert!(generated.join("public/gadget_kind.rs").exists());
 
@@ -99,13 +99,13 @@ fn query_target_is_generated_apart_and_compiles_against_the_main_output() {
         let src = project.path().join("src");
 
         let main = crate::integration::read_generated(src.join("generated/queries.rs")).unwrap();
-        assert!(main.contains("pub async fn gadget_name"), "{main}");
+        assert!(main.contains("pub struct GadgetName"), "{main}");
         assert!(!main.contains("gadget_kind_of"), "{main}");
 
         let target =
             crate::integration::read_generated(src.join("owned/queries.rs")).unwrap();
-        assert!(target.contains("pub async fn gadget_kind_of"), "{target}");
-        assert!(!target.contains("pub async fn gadget_name"), "{target}");
+        assert!(target.contains("pub struct GadgetKindOf"), "{target}");
+        assert!(!target.contains("pub struct GadgetName"), "{target}");
 
         let mod_file = std::fs::read_to_string(src.join("owned/mod.rs")).unwrap();
         assert!(mod_file.contains("use crate::generated::errors;"), "{mod_file}");

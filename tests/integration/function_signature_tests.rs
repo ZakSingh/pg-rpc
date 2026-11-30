@@ -47,7 +47,7 @@ fn grouped_out_params_from_an_outer_join_are_optional() {
             "grouped_out",
             "",
             r#"
-    let pets = queries::pets(&client).await.expect("pets");
+    let pets = queries::Pets.exec(&client).await.expect("pets");
     assert_eq!(pets.len(), 2);
     let owner: &Option<queries::PetsRowOwner> = &pets[0].owner;
     let owner = owner.as_ref().expect("rex has an owner");
@@ -353,36 +353,36 @@ fn unnamed_variadic_and_sql_standard_functions() {
             "signatures",
             "",
             r#"
-    assert_eq!(queries::add_unnamed(&client, 2, 3).await.expect("unnamed"), Some(5));
+    assert_eq!(queries::AddUnnamed { a: 2, b: 3 }.exec(&client).await.expect("unnamed"), Some(5));
 
-    assert_eq!(queries::partly_named(&client, 1, 5).await.expect("partly named"), Some(6));
+    assert_eq!(queries::PartlyNamed { base: 1, arg2: 5 }.exec(&client).await.expect("partly named"), Some(6));
 
-    let out = queries::unnamed_out(&client, 4).await.expect("unnamed out");
+    let out = queries::UnnamedOut { n: 4 }.exec(&client).await.expect("unnamed out");
     assert_eq!(Option::<i32>::from(out.column1), Some(8));
     assert_eq!(Option::<String>::from(out.column2).as_deref(), Some("4"));
 
     let nums = vec![1, 2, 3];
-    assert_eq!(queries::total(&client, 2, &nums).await.expect("variadic"), Some(12));
+    assert_eq!(queries::Total { scale: 2, nums: &nums }.exec(&client).await.expect("variadic"), Some(12));
     assert_eq!(
-        queries::total_or_default(&client, 2, &nums).await.expect("variadic given"),
+        queries::TotalOrDefault { scale: 2, nums: &nums }.exec(&client).await.expect("variadic given"),
         Some(12)
     );
     assert_eq!(
-        queries::total_or_default_omitted(&client, 2).await.expect("variadic defaulted"),
+        queries::TotalOrDefaultOmitted { scale: 2 }.exec(&client).await.expect("variadic defaulted"),
         Some(6)
     );
 
     // An overloaded function's result is as reported, and nullable.
-    let kept: Option<i32> = queries::over(&client, 7).await.expect("overload");
+    let kept: Option<i32> = queries::Over { a: 7 }.exec(&client).await.expect("overload");
     assert_eq!(kept, Some(7));
 
-    assert_eq!(queries::insert_item(&client, 1, "a").await.expect("insert"), Some(1));
-    match queries::insert_item(&client, 2, "a").await {
+    assert_eq!(queries::InsertItem { id: 1, label: "a" }.exec(&client).await.expect("insert"), Some(1));
+    match (queries::InsertItem { id: 2, label: "a" }).exec(&client).await {
         Err(queries::InsertItemError::ItemConstraint(errors::ItemConstraint::ItemLabelKey, _)) => {}
         other => panic!("expected the unique violation as a typed variant, got {other:?}"),
     }
 
-    let next: i32 = queries::plus_one(&client, 41).await.expect("return body");
+    let next: i32 = queries::PlusOne { n: 41 }.exec(&client).await.expect("return body");
     assert_eq!(next, 42);
 "#,
         );

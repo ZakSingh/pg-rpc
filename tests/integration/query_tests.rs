@@ -316,7 +316,7 @@ DELETE FROM users WHERE id = :user_id;
         let generated_code = prettify(&crate::integration::read_generated(&queries_file).expect("Should read queries.rs"));
 
         // Verify GetUser function - :one returns Result<T, Error> (not Option)
-        assert!(generated_code.contains("pub async fn get_user"), "Should generate get_user function");
+        assert!(generated_code.contains("pub struct GetUser"), "Should generate get_user function");
         assert!(generated_code.contains("user_id:"), "Should have user_id parameter");
         // Now uses typed error enum instead of tokio_postgres::Error
         assert!(generated_code.contains("Result<GetUserRow, GetUserError>"), "Should return Result<GetUserRow, GetUserError> for :one");
@@ -325,26 +325,26 @@ DELETE FROM users WHERE id = :user_id;
         assert!(generated_code.contains("PgRpcError::NoRows"), ":one should return a NoRows error when there is no row");
 
         // Verify FindUserByEmail function - :opt returns Result<Option<T>, Error>
-        assert!(generated_code.contains("pub async fn find_user_by_email"), "Should generate find_user_by_email function");
+        assert!(generated_code.contains("pub struct FindUserByEmail"), "Should generate find_user_by_email function");
         assert!(generated_code.contains("Result<Option<FindUserByEmailRow>, FindUserByEmailError>"), "Should return Result<Option<T>, FindUserByEmailError> for :opt");
         assert!(generated_code.contains("struct FindUserByEmailRow"), "Should generate FindUserByEmailRow struct");
 
         // Verify ListUsers function
-        assert!(generated_code.contains("pub async fn list_users"), "Should generate list_users function");
+        assert!(generated_code.contains("pub struct ListUsers"), "Should generate list_users function");
         assert!(generated_code.contains("Result<Vec<ListUsersRow>, ListUsersError>"), "Should return Vec<ListUsersRow>");
 
         // Verify CreateUser function - :one returns Result<T, Error>
-        assert!(generated_code.contains("pub async fn create_user"), "Should generate create_user function");
+        assert!(generated_code.contains("pub struct CreateUser"), "Should generate create_user function");
         assert!(generated_code.contains("username:"), "Should have username parameter");
         assert!(generated_code.contains("email:"), "Should have email parameter");
         assert!(generated_code.contains("Result<CreateUserRow, CreateUserError>"), "Should return Result<T, CreateUserError> for :one");
 
         // Verify UpdateUser function
-        assert!(generated_code.contains("pub async fn update_user"), "Should generate update_user function");
+        assert!(generated_code.contains("pub struct UpdateUser"), "Should generate update_user function");
         assert!(generated_code.contains("Result<(), UpdateUserError>"), "Should return Result<(), UpdateUserError> for exec");
 
         // Verify DeleteUser function
-        assert!(generated_code.contains("pub async fn delete_user"), "Should generate delete_user function");
+        assert!(generated_code.contains("pub struct DeleteUser"), "Should generate delete_user function");
         assert!(generated_code.contains("Result<u64, DeleteUserError>"), "Should return Result<u64, DeleteUserError> for execrows");
 
         // Verify row structs have proper types
@@ -539,8 +539,8 @@ fn test_multiple_query_files() {
         let generated_code = prettify(&crate::integration::read_generated(&queries_file).expect("Should read queries.rs"));
 
         // Both queries should be generated
-        assert!(generated_code.contains("pub async fn get_user"));
-        assert!(generated_code.contains("pub async fn get_post"));
+        assert!(generated_code.contains("pub struct GetUser"));
+        assert!(generated_code.contains("pub struct GetPost"));
     });
 }
 
@@ -849,12 +849,12 @@ WHERE (email = :email OR :email IS NULL)
 
         println!("=== GENERATED CODE ===\n{}\n======================", generated_code);
 
-        // Verify nullable parameters use impl Into<Option<T>> pattern
-        assert!(generated_code.contains("email: impl Into<Option<&str>>"), "email parameter should be impl Into<Option<&str>>");
-        assert!(generated_code.contains("age: impl Into<Option<i32>>"), "age parameter should be impl Into<Option<i32>>");
+        // Verify nullable parameters use Option<T> pattern
+        assert!(generated_code.contains("email: Option<&'a str>"), "email parameter should be Option<&'a str>");
+        assert!(generated_code.contains("age: Option<i32>"), "age parameter should be Option<i32>");
 
         // Verify function signature
-        assert!(generated_code.contains("pub async fn find_users"), "Should generate find_users function");
+        assert!(generated_code.contains("pub struct FindUsers"), "Should generate find_users function");
         assert!(generated_code.contains("Result<Vec<FindUsersRow>"), "Should return Vec<FindUsersRow>");
 
         // Verify row struct
@@ -1214,24 +1214,24 @@ SELECT * FROM users WHERE status = $1;
         println!("=== GENERATED CODE (INFERENCE) ===\n{}\n======================", generated_code);
 
         // UpdateUser - UPDATE without RETURNING should infer :exec
-        assert!(generated_code.contains("pub async fn update_user"), "Should generate update_user function");
+        assert!(generated_code.contains("pub struct UpdateUser"), "Should generate update_user function");
         assert!(generated_code.contains("Result<(), UpdateUserError>"), "UPDATE without RETURNING should return Result<()>");
 
         // CreateUser - INSERT with RETURNING should infer :one
-        assert!(generated_code.contains("pub async fn create_user"), "Should generate create_user function");
+        assert!(generated_code.contains("pub struct CreateUser"), "Should generate create_user function");
         assert!(generated_code.contains("Result<CreateUserRow, CreateUserError>"), "INSERT RETURNING should return Result<T>");
         assert!(generated_code.contains("PgRpcError::NoRows"), ":one should return a NoRows error when there is no row");
 
         // GetFirstUser - SELECT with LIMIT 1 should infer :opt
-        assert!(generated_code.contains("pub async fn get_first_user"), "Should generate get_first_user function");
+        assert!(generated_code.contains("pub struct GetFirstUser"), "Should generate get_first_user function");
         assert!(generated_code.contains("Result<Option<GetFirstUserRow>, GetFirstUserError>"), "LIMIT 1 should return Result<Option<T>>");
 
         // CountUsers - Aggregate without GROUP BY should infer :one, single-column returns scalar
-        assert!(generated_code.contains("pub async fn count_users"), "Should generate count_users function");
+        assert!(generated_code.contains("pub struct CountUsers"), "Should generate count_users function");
         assert!(generated_code.contains("Result<i64, CountUsersError>"), "COUNT(*) single-column should return Result<i64> scalar");
 
         // GetUsersByStatus - Regular SELECT should infer :many
-        assert!(generated_code.contains("pub async fn get_users_by_status"), "Should generate get_users_by_status function");
+        assert!(generated_code.contains("pub struct GetUsersByStatus"), "Should generate get_users_by_status function");
         assert!(generated_code.contains("Result<Vec<GetUsersByStatusRow>, GetUsersByStatusError>"), "Regular SELECT should return Result<Vec<T>>");
     });
 }
@@ -1330,14 +1330,14 @@ RETURNING *;
         println!("=== GENERATED CODE (UPSERT) ===\n{}\n======================", generated_code);
 
         // UpsertUser - ON CONFLICT DO UPDATE RETURNING should infer :one
-        assert!(generated_code.contains("pub async fn upsert_user"), "Should generate upsert_user function");
+        assert!(generated_code.contains("pub struct UpsertUser"), "Should generate upsert_user function");
         assert!(generated_code.contains("Result<UpsertUserRow, UpsertUserError>"),
             "ON CONFLICT DO UPDATE RETURNING should return Result<T> (one)");
         assert!(generated_code.contains("PgRpcError::NoRows"),
             "Upsert is :one, so no row is a NoRows error");
 
         // InsertOrIgnore - ON CONFLICT DO NOTHING RETURNING should infer :opt
-        assert!(generated_code.contains("pub async fn insert_or_ignore"), "Should generate insert_or_ignore function");
+        assert!(generated_code.contains("pub struct InsertOrIgnore"), "Should generate insert_or_ignore function");
         assert!(generated_code.contains("Result<Option<InsertOrIgnoreRow>, InsertOrIgnoreError>"),
             "ON CONFLICT DO NOTHING RETURNING should return Result<Option<T>> (opt)");
     });
@@ -1384,7 +1384,7 @@ SELECT * FROM users WHERE id = $1;
         println!("=== GENERATED CODE (PK LOOKUP) ===\n{}\n======================", generated_code);
 
         // GetUserById - WHERE id = $1 (primary key) should infer :opt
-        assert!(generated_code.contains("pub async fn get_user_by_id"), "Should generate get_user_by_id function");
+        assert!(generated_code.contains("pub struct GetUserById"), "Should generate get_user_by_id function");
         assert!(generated_code.contains("Result<Option<GetUserByIdRow>, GetUserByIdError>"),
             "Primary key lookup should return Result<Option<T>> (opt, may not exist)");
     });
@@ -1431,12 +1431,12 @@ DELETE FROM users WHERE id = $1 RETURNING *;
         let generated_code = prettify(&crate::integration::read_generated(&queries_file).expect("Should read queries.rs"));
 
         // DeleteUser - DELETE without RETURNING should infer :exec
-        assert!(generated_code.contains("pub async fn delete_user"), "Should generate delete_user function");
+        assert!(generated_code.contains("pub struct DeleteUser"), "Should generate delete_user function");
         assert!(generated_code.contains("Result<(), DeleteUserError>"),
             "DELETE without RETURNING should return Result<()>");
 
         // DeleteAndReturnUser - DELETE with RETURNING on PK should infer :opt
-        assert!(generated_code.contains("pub async fn delete_and_return_user"), "Should generate delete_and_return_user function");
+        assert!(generated_code.contains("pub struct DeleteAndReturnUser"), "Should generate delete_and_return_user function");
         assert!(generated_code.contains("Result<Option<DeleteAndReturnUserRow>, DeleteAndReturnUserError>"),
             "DELETE RETURNING with PK should return Result<Option<T>>");
     });
@@ -1483,16 +1483,16 @@ RETURNING id;
         let queries_file = output_dir.join("queries.rs");
         let generated_code = prettify(&crate::integration::read_generated(&queries_file).expect("Should read queries.rs"));
 
-        // param_2 (sort_order) should be impl Into<Option<i32>> because it's wrapped in COALESCE
+        // param_2 (sort_order) should be Option<i32> because it's wrapped in COALESCE
         assert!(
-            generated_code.contains("param_2: impl Into<Option<i32>>"),
-            "sort_order param should be impl Into<Option<i32>> due to COALESCE, got:\n{}",
+            generated_code.contains("param_2: Option<i32>"),
+            "sort_order param should be Option<i32> due to COALESCE, got:\n{}",
             generated_code
         );
 
         // title (param_1) should NOT be nullable
         assert!(
-            generated_code.contains("param_1: &str") || generated_code.contains("title: &str"),
+            generated_code.contains("param_1: &'a str") || generated_code.contains("title: &'a str"),
             "title param should not be Option"
         );
     });
@@ -1537,12 +1537,12 @@ SELECT * FROM users WHERE ($1::text IS NULL OR email = $1);
         let queries_file = output_dir.join("queries.rs");
         let generated_code = prettify(&crate::integration::read_generated(&queries_file).expect("Should read queries.rs"));
 
-        // param should be impl Into<Option<...>> because it's used in IS NULL check.
+        // param should be Option<...> because it's used in IS NULL check.
         // It is named after the column it is compared with (`email = $1`),
         // even though that is not the parameter's first appearance.
         assert!(
-            generated_code.contains("email: impl Into<Option<"),
-            "param used in IS NULL should be impl Into<Option<...>>, got:\n{}",
+            generated_code.contains("email: Option<"),
+            "param used in IS NULL should be Option<...>, got:\n{}",
             generated_code
         );
     });
@@ -1611,37 +1611,37 @@ RETURNING *;
 
         // NOT NULL columns without DEFAULT should be non-optional parameters
         assert!(
-            generated_code.contains("account_id: i32") || generated_code.contains("account_id: &i32"),
+            generated_code.contains("account_id: i32") || generated_code.contains("account_id: &'a i32"),
             "account_id should NOT be Option (NOT NULL, no default), got:\n{}",
             generated_code
         );
         assert!(
-            generated_code.contains("name: &str"),
+            generated_code.contains("name: &'a str"),
             "name should NOT be Option (NOT NULL, no default), got:\n{}",
             generated_code
         );
 
         // NOT NULL column WITH DEFAULT should be optional (can omit to use default)
         assert!(
-            generated_code.contains("weight: impl Into<Option<"),
-            "weight should be impl Into<Option<...>> (has DEFAULT), got:\n{}",
+            generated_code.contains("weight: Option<"),
+            "weight should be Option<...> (has DEFAULT), got:\n{}",
             generated_code
         );
 
         // Nullable columns should be optional parameters
         assert!(
-            generated_code.contains("weight_unit: impl Into<Option<"),
-            "weight_unit should be impl Into<Option<...>> (nullable column), got:\n{}",
+            generated_code.contains("weight_unit: Option<"),
+            "weight_unit should be Option<...> (nullable column), got:\n{}",
             generated_code
         );
         assert!(
-            generated_code.contains("weight_limit: impl Into<Option<"),
-            "weight_limit should be impl Into<Option<...>> (nullable column), got:\n{}",
+            generated_code.contains("weight_limit: Option<"),
+            "weight_limit should be Option<...> (nullable column), got:\n{}",
             generated_code
         );
         assert!(
-            generated_code.contains("weight_limit_unit: impl Into<Option<"),
-            "weight_limit_unit should be impl Into<Option<...>> (nullable column), got:\n{}",
+            generated_code.contains("weight_limit_unit: Option<"),
+            "weight_limit_unit should be Option<...> (nullable column), got:\n{}",
             generated_code
         );
     });
@@ -1694,20 +1694,20 @@ RETURNING *;
 
         // name should NOT be optional (NOT NULL, no DEFAULT)
         assert!(
-            generated_code.contains("name: &str"),
+            generated_code.contains("name: &'a str"),
             "name should NOT be Option (NOT NULL, no default), got:\n{}",
             generated_code
         );
 
         // created_at and updated_at should be optional (NOT NULL with DEFAULT)
         assert!(
-            generated_code.contains("created_at: impl Into<Option<"),
-            "created_at should be impl Into<Option<...>> (has DEFAULT), got:\n{}",
+            generated_code.contains("created_at: Option<"),
+            "created_at should be Option<...> (has DEFAULT), got:\n{}",
             generated_code
         );
         assert!(
-            generated_code.contains("updated_at: impl Into<Option<"),
-            "updated_at should be impl Into<Option<...>> (has DEFAULT), got:\n{}",
+            generated_code.contains("updated_at: Option<"),
+            "updated_at should be Option<...> (has DEFAULT), got:\n{}",
             generated_code
         );
 
@@ -1780,13 +1780,13 @@ RETURNING *;
 
         // away_until and updated_at should be optional (NOT NULL with DEFAULT)
         assert!(
-            generated_code.contains("away_until: impl Into<Option<"),
-            "away_until should be impl Into<Option<...>> (has DEFAULT), got:\n{}",
+            generated_code.contains("away_until: Option<"),
+            "away_until should be Option<...> (has DEFAULT), got:\n{}",
             generated_code
         );
         assert!(
-            generated_code.contains("updated_at: impl Into<Option<"),
-            "updated_at should be impl Into<Option<...>> (has DEFAULT), got:\n{}",
+            generated_code.contains("updated_at: Option<"),
+            "updated_at should be Option<...> (has DEFAULT), got:\n{}",
             generated_code
         );
 
@@ -1863,7 +1863,7 @@ SELECT * FROM inserted;
 
         // content should NOT be optional (NOT NULL, no DEFAULT)
         assert!(
-            generated_code.contains("content: &str"),
+            generated_code.contains("content: &'a str"),
             "content should NOT be Option (NOT NULL, no default), got:\n{}",
             generated_code
         );
@@ -1871,8 +1871,8 @@ SELECT * FROM inserted;
         // created_at should be optional (NOT NULL with DEFAULT) - this is the key assertion
         // that proves the CTE INSERT handling works correctly
         assert!(
-            generated_code.contains("created_at: impl Into<Option<"),
-            "created_at should be impl Into<Option<...>> (has DEFAULT) even in CTE, got:\n{}",
+            generated_code.contains("created_at: Option<"),
+            "created_at should be Option<...> (has DEFAULT) even in CTE, got:\n{}",
             generated_code
         );
 

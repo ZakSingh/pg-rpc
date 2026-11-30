@@ -12,13 +12,9 @@ pub struct Config {
     /// Composite types and views (as "schema.name") that also derive `bon::Builder`
     pub builders: Vec<String>,
     pub queries: Option<QueriesConfig>,
-    /// Query files whose generated functions go to another crate.
+    /// Query files whose generated code goes to another crate.
     pub query_targets: Vec<QueryTarget>,
-    /// Query files (paths or globs) whose generated functions take their
-    /// parameters by name, as the fields of a struct:
-    /// `f(client, FParams { account_id: 1 })`.
-    pub named_params: Vec<String>,
-    /// Wrap generated functions in tracing spans
+    /// Run generated queries inside tracing spans
     pub tracing: bool,
 }
 

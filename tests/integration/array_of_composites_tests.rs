@@ -90,11 +90,9 @@ fn test_array_of_composites_codegen_and_runtime() {
         );
 
         // Parameter type: should also be Vec<public::Contact> (possibly behind a borrow).
-        // The bon builder pattern wraps args; we just confirm the type name appears
-        // in the count_contacts signature region.
+        // The parameter is a field of the query's struct.
         let count_contacts_idx = api_content
-            .find("fn count_contacts")
-            .or_else(|| api_content.find("count_contacts"))
+            .find("pub struct CountContacts")
             .expect("count_contacts should be generated");
         let snippet = &api_content[count_contacts_idx..count_contacts_idx.saturating_add(800).min(api_content.len())];
         assert!(
@@ -121,7 +119,7 @@ fn test_array_of_composites_codegen_and_runtime() {
                 let client = pool.get().await.expect("Failed to get client");
 
                 // 1. Function returning composite[]
-                let contacts = get_contacts(&client)
+                let contacts = GetContacts.exec(&client)
                     .await
                     .expect("get_contacts call should succeed")
                     .expect("get_contacts should return non-null array");
@@ -137,14 +135,14 @@ fn test_array_of_composites_codegen_and_runtime() {
                     Contact { phone: Some("222".into()), email: Some("p@q.r".into()) },
                     Contact { phone: Some("333".into()), email: Some("m@n.o".into()) },
                 ];
-                let n = count_contacts(&client, &payload)
+                let n = CountContacts { cs: &payload }.exec(&client)
                     .await
                     .expect("count_contacts call should succeed")
                     .expect("count_contacts should return a value");
                 assert_eq!(n, 3, "expected count 3, got {}", n);
 
                 // 3. SETOF row containing composite[]
-                let rows = contacts_with_label(&client)
+                let rows = ContactsWithLabel.exec(&client)
                     .await
                     .expect("contacts_with_label call should succeed");
                 assert_eq!(rows.len(), 1);

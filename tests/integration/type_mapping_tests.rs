@@ -50,7 +50,6 @@ fn timestamp_oid_and_char_round_trip() {
             -- name: events :many
             select tm.events();
         "});
-        let query_file = queries.paths[0].clone();
 
         let project = generate_project(conn_string, |b| {
             b
@@ -63,16 +62,16 @@ fn timestamp_oid_and_char_round_trip() {
             "use time::macros::datetime;",
             r#"
     let at: time::PrimitiveDateTime = datetime!(2024-01-02 03:04:05.25);
-    let echoed: Option<time::PrimitiveDateTime> = queries::echo_ts(&client, &at).await.expect("timestamp");
+    let echoed: Option<time::PrimitiveDateTime> = queries::EchoTs { at: &at }.exec(&client).await.expect("timestamp");
     assert_eq!(echoed, Some(at));
 
-    let echoed: Option<u32> = queries::echo_oid(&client, 4_000_000_000).await.expect("oid");
+    let echoed: Option<u32> = queries::EchoOid { oid: 4_000_000_000 }.exec(&client).await.expect("oid");
     assert_eq!(echoed, Some(4_000_000_000));
 
-    let echoed: Option<i8> = queries::echo_char(&client, b'q' as i8).await.expect("char");
+    let echoed: Option<i8> = queries::EchoChar { c: b'q' as i8 }.exec(&client).await.expect("char");
     assert_eq!(echoed, Some(b'q' as i8));
 
-    let events = queries::events(&client).await.expect("events");
+    let events = queries::Events.exec(&client).await.expect("events");
     assert_eq!(events.len(), 1);
     let event = &events[0];
     assert_eq!(event.at, at);
@@ -187,17 +186,17 @@ fn unsupported_types_are_skipped() {
 
         assert!(!un_rs.contains("struct Span"), "`struct Span` should be skipped:\n{un_rs}");
         for skipped in [
-            "fn takes_range",
-            "fn returns_interval",
-            "fn returns_span",
-            "fn returns_intervals",
-            "fn out_money",
-            "fn booking_took",
-            "fn booking_by_range",
+            "struct TakesRange",
+            "struct ReturnsInterval",
+            "struct ReturnsSpan",
+            "struct ReturnsIntervals",
+            "struct OutMoney",
+            "struct BookingTook",
+            "struct BookingByRange",
         ] {
             assert!(!queries_rs.contains(skipped), "`{skipped}` should be skipped:\n{queries_rs}");
         }
-        for kept in ["fn booking_label", "fn bookings", "fn mixed", "fn label"] {
+        for kept in ["struct BookingLabel", "struct Bookings", "struct Mixed", "struct Label"] {
             assert!(queries_rs.contains(kept), "`{kept}` should be generated:\n{queries_rs}");
         }
         assert!(!un_rs.contains("compile_error"), "nothing should fall through:\n{un_rs}");
@@ -210,15 +209,15 @@ fn unsupported_types_are_skipped() {
             "unsupported",
             "",
             r#"
-    let rows = queries::bookings(&client).await.expect("view rows");
+    let rows = queries::Bookings.exec(&client).await.expect("view rows");
     assert_eq!(rows.len(), 1);
     assert_eq!((rows[0].id, rows[0].label.as_str()), (1, "first"));
 
-    let mixed = queries::mixed(&client, 5).await.expect("composite");
+    let mixed = queries::Mixed { id: 5 }.exec(&client).await.expect("composite");
     assert_eq!((mixed.id, mixed.label.as_deref()), (Some(5), Some("m")));
 
-    assert_eq!(queries::label(&client, 1).await.expect("label").as_deref(), Some("first"));
-    assert_eq!(queries::booking_label(&client, 1).await.expect("query"), "first");
+    assert_eq!(queries::Label { id: 1 }.exec(&client).await.expect("label").as_deref(), Some("first"));
+    assert_eq!(queries::BookingLabel { id: 1 }.exec(&client).await.expect("query"), "first");
 "#,
         );
     });
@@ -326,17 +325,17 @@ fn configured_type_mapping_is_used() {
 
         // Unmapped: both queries use unsupported types and are left out.
         let unmapped = generate(|b| b);
-        assert!(!unmapped.contains("fn echo_mac"), "{unmapped}");
-        assert!(!unmapped.contains("fn echo_span"), "{unmapped}");
+        assert!(!unmapped.contains("struct EchoMac"), "{unmapped}");
+        assert!(!unmapped.contains("struct EchoSpan"), "{unmapped}");
 
         // Mapped by bare name and by schema-qualified name.
         let mapped = generate(|b| {
             b.type_mapping("macaddr", "crate::net::Mac")
                 .type_mapping("pg_catalog.interval", "String")
         });
-        assert!(mapped.contains("fn echo_mac"), "{mapped}");
+        assert!(mapped.contains("struct EchoMac"), "{mapped}");
         assert!(mapped.contains("crate::net::Mac"), "{mapped}");
-        assert!(mapped.contains("fn echo_span"), "{mapped}");
+        assert!(mapped.contains("struct EchoSpan"), "{mapped}");
 
         // A mapping that is not a Rust type fails generation.
         let out = tempfile::TempDir::new().expect("temp dir");

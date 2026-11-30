@@ -71,14 +71,17 @@ fn struct_of<'a>(code: &'a str, name: &str) -> &'a str {
     &rest[..rest.find("\n}").expect("struct end")]
 }
 
-/// The signature of the generated query function `name`, up to its body.
+/// The generated query `name`: its struct (the parameters) and the
+/// signature of its `exec`, up to the body.
 fn signature_of<'a>(code: &'a str, name: &str) -> &'a str {
-    let marker = format!("pub async fn {name}(");
+    use heck::ToPascalCase;
+    let marker = format!("pub struct {}", name.to_pascal_case());
     let start = code
         .find(&marker)
         .unwrap_or_else(|| panic!("`{marker}` not found in generated code:\n{code}"));
     let rest = &code[start..];
-    &rest[..rest.find(" {\n").expect("fn body")]
+    let exec = rest.find("pub async fn exec(").expect("exec");
+    &rest[..exec + rest[exec..].find(" {\n").expect("fn body")]
 }
 
 fn assert_contains(haystack: &str, needle: &str) {
@@ -231,7 +234,7 @@ fn test_parameter_compared_inside_a_subquery_binds_to_the_inner_table() {
                 !signature.contains("SpEmail"),
                 "{name}: parameter bound to the outer table's column:\n{signature}"
             );
-            assert_contains(signature, "email: &str");
+            assert_contains(signature, "email: &'a str");
         }
         // Compared with `sp_member.email` itself — directly or through a CTE
         // that passes the column on — it has the domain type.

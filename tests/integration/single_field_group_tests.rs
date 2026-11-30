@@ -174,7 +174,7 @@ fn single_field_group_decodes_at_runtime() {
                     .expect("pool");
                 let client = pool.get().await.expect("client");
 
-                match repro(&client).await {
+                match Repro.exec(&client).await {
                     Ok(Some(row)) => {
                         let foo = row.foo.expect("foo group should be Some — the join matched");
                         let bar = foo.bar.expect("bar should be present — the join matched");
