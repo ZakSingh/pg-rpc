@@ -100,11 +100,22 @@ pub enum InferenceReason {
         columns: Vec<String>,
         joins: Vec<String>,
     },
+    /// `SELECT f(...)` of a function returning `void`
+    VoidFunctionCall,
+    /// `CALL` of a known procedure
+    ProcedureCall,
+    /// Everything in FROM yields at most one row: a function that does not
+    /// return a set, a subquery or CTE that returns at most one row
+    SingleRowSource,
+    /// Every GROUP BY key has one value
+    GroupByPinned,
     /// Default fallback for SELECT statements
     DefaultSelect,
     /// Complex query (CTEs, UNIONs, subqueries)
     ComplexQuery,
 }
+
+const VOID_TYPE_OID: u32 = 2278;
 
 /// Internal type to track which uniqueness constraint matched
 #[derive(Debug, Clone)]
@@ -139,34 +150,66 @@ impl TableRef {
     }
 }
 
-/// `a.x = b.y` in a join condition: (qualifier, column) on each side.
-type JoinEquality = ((String, String), (String, String));
-
-/// Information about a JOIN in the query
-#[derive(Debug, Clone)]
-struct JoinInfo {
-    /// The table being joined to
-    table: TableRef,
-    /// `a.x = b.y` pairs from the AND-ed join condition, as (qualifier, column)
-    /// on each side. Unqualified columns are not recorded.
-    equalities: Vec<JoinEquality>,
+/// One item of a FROM clause: a table, a subquery, a function or a reference
+/// to a CTE.
+struct FromItem<'r> {
+    /// The name its columns are qualified with (the alias if it has one).
+    name: String,
+    /// The table, when the item is a known one.
+    rel: Option<&'r PgRel>,
+    /// Contributes at most one row for each row of what it is joined to.
+    single: bool,
+    /// ...and never none: a function that does not return a set, a subquery
+    /// that returns exactly one row.
+    exact: bool,
+    /// On the right of a LEFT JOIN, so having no row removes none.
+    optional: bool,
 }
 
-/// Extracted FROM clause information including base table and joins
-#[derive(Debug)]
-struct FromClauseInfo {
-    /// The base (leftmost) table
-    base_table: TableRef,
-    /// All joins in order
-    joins: Vec<JoinInfo>,
+/// A FROM clause and the conditions that restrict it.
+#[derive(Default)]
+struct FromScan<'r> {
+    items: Vec<FromItem<'r>>,
+    /// `(item, column)` is compared for equality with a value that is fixed
+    /// while the statement runs: a parameter, a literal, or a column of an
+    /// enclosing query.
+    pinned: Vec<(usize, String)>,
+    /// `(item, column)` equals a column of another item, and so is pinned
+    /// once that item is down to one row.
+    links: Vec<((usize, String), (usize, String))>,
+    /// An inner join has a condition, which can remove rows.
+    filtered: bool,
 }
 
-impl FromClauseInfo {
-    /// The table a column qualifier refers to.
-    fn table_for_qualifier(&self, qualifier: &str) -> Option<&TableRef> {
-        std::iter::once(&self.base_table)
-            .chain(self.joins.iter().map(|j| &j.table))
-            .find(|t| t.query_name() == qualifier)
+impl<'r> FromScan<'r> {
+    /// The item a column reference means among `scope`: by qualifier, or for
+    /// an unqualified column the one table that has it.
+    fn resolve(&self, qualifier: &str, column: &str, scope: &std::ops::Range<usize>) -> Option<usize> {
+        if qualifier.is_empty() {
+            let mut having = scope.clone().filter(|&i| {
+                self.items[i].rel.is_some_and(|rel| rel.columns.iter().any(|c| c.as_str() == column))
+            });
+            let first = having.next()?;
+            having.next().is_none().then_some(first)
+        } else {
+            (0..self.items.len()).find(|&i| self.items[i].name == qualifier)
+        }
+    }
+
+    /// The pinned columns of one item, counting those equal to a column of
+    /// an item already known to be a single row.
+    fn pinned_columns(&self, item: usize) -> HashSet<String> {
+        let direct = self.pinned.iter().filter(|(i, _)| *i == item).map(|(_, c)| c.clone());
+        let linked = self
+            .links
+            .iter()
+            .filter(|((i, _), (by, _))| *i == item && self.items[*by].single)
+            .map(|((_, c), _)| c.clone());
+        direct.chain(linked).collect()
+    }
+
+    fn all_single(&self) -> bool {
+        !self.items.is_empty() && self.items.iter().all(|item| item.single)
     }
 }
 
@@ -420,32 +463,95 @@ impl<'a> CardinalityAnalyzer<'a> {
             .stmts
             .first()
             .and_then(|s| s.stmt.as_ref())
+            .and_then(|s| s.node.as_ref())
             .ok_or_else(|| anyhow!("No statement found in SQL"))?;
+        Ok(self.analyze_stmt(stmt, &[]))
+    }
 
-        Ok(match &stmt.node {
-            Some(N::SelectStmt(select)) => self.analyze_select(select),
-            Some(N::InsertStmt(insert)) => self.analyze_insert(insert),
-            Some(N::UpdateStmt(update)) => self.analyze_dml_returning(
+    /// Analyze one statement: the query itself, or the body of a CTE.
+    /// `ctes` are the CTEs of enclosing queries that it can refer to.
+    fn analyze_stmt(&self, stmt: &N, ctes: &[&pb::CommonTableExpr]) -> CardinalityInference {
+        match stmt {
+            N::SelectStmt(select) => self.analyze_select(select, ctes),
+            N::InsertStmt(insert) => self.analyze_insert(insert, ctes),
+            N::UpdateStmt(update) => self.analyze_dml_returning(
                 update.relation.as_ref(),
                 update.where_clause.as_deref(),
                 !update.from_clause.is_empty(),
                 &update.returning_list,
             ),
-            Some(N::DeleteStmt(delete)) => self.analyze_dml_returning(
+            N::DeleteStmt(delete) => self.analyze_dml_returning(
                 delete.relation.as_ref(),
                 delete.where_clause.as_deref(),
                 !delete.using_clause.is_empty(),
                 &delete.returning_list,
             ),
+            N::CallStmt(call) => self.analyze_call(call),
             _ => low(InferenceReason::ComplexQuery),
-        })
+        }
+    }
+
+    /// `CALL p(...)` returns nothing, or one row of the procedure's OUT
+    /// parameters. Not for an unknown or overloaded procedure.
+    fn analyze_call(&self, call: &pb::CallStmt) -> CardinalityInference {
+        let procedure = call
+            .funccall
+            .as_ref()
+            .and_then(|f| crate::call_graph::call_target(&f.funcname))
+            .and_then(|target| self.fn_index?.resolve_unique(&target))
+            .filter(|f| f.is_procedure);
+        match procedure {
+            Some(p) if p.out_args.is_empty() => {
+                high(InferredCardinality::Exec, InferenceReason::ProcedureCall)
+            }
+            Some(_) => high(InferredCardinality::One, InferenceReason::ProcedureCall),
+            None => low(InferenceReason::ComplexQuery),
+        }
+    }
+
+    /// `SELECT f(...)` and nothing else, where `f` returns `void`: there is
+    /// a row, but nothing in it.
+    fn is_void_call(&self, select: &pb::SelectStmt) -> bool {
+        let [target] = select.target_list.as_slice() else {
+            return false;
+        };
+        let Some(N::ResTarget(target)) = &target.node else {
+            return false;
+        };
+        let Some(N::FuncCall(call)) = target.val.as_deref().and_then(|v| v.node.as_ref()) else {
+            return false;
+        };
+        select.from_clause.is_empty()
+            && crate::call_graph::call_target(&call.funcname)
+                .and_then(|target| self.fn_index?.resolve_unique(&target))
+                .is_some_and(|f| !f.is_procedure && !f.returns_set && f.return_type_oid == VOID_TYPE_OID)
     }
 
     /// Analyze a SELECT statement.
-    fn analyze_select(&self, select: &pb::SelectStmt) -> CardinalityInference {
+    fn analyze_select(
+        &self,
+        select: &pb::SelectStmt,
+        outer_ctes: &[&pb::CommonTableExpr],
+    ) -> CardinalityInference {
+        self.analyze_select_pinned(select, outer_ctes, &HashSet::new())
+    }
+
+    /// Analyze a SELECT statement some of whose output columns
+    /// (`pinned_outputs`) whoever reads it compares with fixed values: the
+    /// definition of a view, read with `WHERE view.id = $1`.
+    fn analyze_select_pinned(
+        &self,
+        select: &pb::SelectStmt,
+        outer_ctes: &[&pb::CommonTableExpr],
+        pinned_outputs: &HashSet<String>,
+    ) -> CardinalityInference {
         // UNION/INTERSECT/EXCEPT and bare VALUES lists are not analyzed.
         if select.op() != pb::SetOperation::SetopNone || !select.values_lists.is_empty() {
             return low(InferenceReason::ComplexQuery);
+        }
+
+        if self.is_void_call(select) {
+            return high(InferredCardinality::Exec, InferenceReason::VoidFunctionCall);
         }
 
         // LIMIT 1 caps the result at one row -- unless it is `FETCH FIRST 1
@@ -493,17 +599,87 @@ impl<'a> CardinalityAnalyzer<'a> {
             return high(cardinality, InferenceReason::SelectWithoutFrom);
         }
 
-        // A unique-key match bounds the rows read from the table, not the rows
-        // returned: a set-returning function or GROUPING SETS can emit several
-        // rows for the one that matched.
+        // What follows bounds the rows read, not the rows returned: a
+        // set-returning function or GROUPING SETS can emit several rows for
+        // the one that matched.
         let has_grouping_sets = select
             .group_clause
             .iter()
             .any(|g| matches!(g.node, Some(N::GroupingSet(_))));
-        if !targets.set_returning && !has_grouping_sets {
-            if let Some(inference) = self.analyze_where_for_uniqueness(select) {
-                return inference;
+        if targets.set_returning || has_grouping_sets {
+            return low(InferenceReason::DefaultSelect);
+        }
+
+        // This query's CTEs shadow the enclosing ones.
+        let mut ctes = outer_ctes.to_vec();
+        ctes.extend(select.with_clause.iter().flat_map(|w| &w.ctes).filter_map(|cte| {
+            match &cte.node {
+                Some(N::CommonTableExpr(cte)) => Some(&**cte),
+                _ => None,
             }
+        }));
+
+        let Some(scan) = self.scan_from(select, &ctes, pinned_outputs) else {
+            return low(InferenceReason::DefaultSelect);
+        };
+
+        if scan.all_single() {
+            // Exactly one row needs sources that always have one (or are
+            // only LEFT JOINed to those), and nothing that could discard it.
+            if scan.items.iter().all(|item| item.exact || item.optional)
+                && !scan.filtered
+                && select.where_clause.is_none()
+                && select.group_clause.is_empty()
+                && select.having_clause.is_none()
+            {
+                return high(exactly_one, InferenceReason::SingleRowSource);
+            }
+            if let [only] = scan.items.as_slice() {
+                if let Some(rel) = only.rel {
+                    if let Some(constraint) =
+                        Self::find_matching_uniqueness_constraint(rel, &scan.pinned_columns(0))
+                    {
+                        return Self::create_uniqueness_inference(rel.id.name(), constraint);
+                    }
+                }
+                return CardinalityInference {
+                    cardinality: InferredCardinality::Opt,
+                    confidence: InferenceConfidence::Medium,
+                    reason: InferenceReason::SingleRowSource,
+                };
+            }
+            let mut columns: Vec<String> = scan.pinned.iter().map(|(_, c)| c.clone()).collect();
+            columns.sort();
+            columns.dedup();
+            return CardinalityInference {
+                cardinality: InferredCardinality::Opt,
+                confidence: InferenceConfidence::Medium,
+                reason: InferenceReason::UniqueMatchWithJoins {
+                    base_table: scan.items[0].name.clone(),
+                    columns,
+                    joins: scan.items[1..].iter().map(|item| item.name.clone()).collect(),
+                },
+            };
+        }
+
+        // Rows that are not one row may still be one group: every GROUP BY
+        // key is a column with a fixed value, or of a table down to one row.
+        let everything = 0..scan.items.len();
+        let one_group = !select.group_clause.is_empty()
+            && select.group_clause.iter().all(|key| {
+                column_ref(key)
+                    .and_then(|(qualifier, column)| {
+                        let item = scan.resolve(&qualifier, &column, &everything)?;
+                        Some(scan.items[item].single || scan.pinned.contains(&(item, column)))
+                    })
+                    .unwrap_or(false)
+            });
+        if one_group {
+            return CardinalityInference {
+                cardinality: InferredCardinality::Opt,
+                confidence: InferenceConfidence::Medium,
+                reason: InferenceReason::GroupByPinned,
+            };
         }
 
         low(InferenceReason::DefaultSelect)
@@ -630,76 +806,336 @@ impl<'a> CardinalityAnalyzer<'a> {
         FunctionKind::Unknown
     }
 
-    /// Analyze WHERE clause for unique constraint matches, including through joins.
-    fn analyze_where_for_uniqueness(
+    /// Work out which items of a FROM clause are down to one row.
+    ///
+    /// A table is, when the columns of one of its primary or unique keys are
+    /// all pinned: compared for equality with a fixed value, or with a column
+    /// of an item that is itself down to one row. So is a table reached by a
+    /// foreign key from such an item. A function that does not return a set,
+    /// and a subquery or CTE that returns at most one row, are from the
+    /// start. When every item is, so is their join.
+    ///
+    /// `None` for a FROM clause with something this does not understand (a
+    /// RIGHT, FULL or NATURAL join, `ROWS FROM`, ...), and for no FROM at all.
+    fn scan_from(
         &self,
         select: &pb::SelectStmt,
-    ) -> Option<CardinalityInference> {
-        let from_info = Self::extract_from_clause_info(select)?;
-
-        // A CTE shadows a table of the same name.
-        let cte_names: HashSet<&str> = select
-            .with_clause
-            .iter()
-            .flat_map(|w| &w.ctes)
-            .filter_map(|cte| match &cte.node {
-                Some(N::CommonTableExpr(cte)) => Some(cte.ctename.as_str()),
-                _ => None,
-            })
-            .collect();
-        let find_rel = |table: &TableRef| {
-            if table.schema.is_none() && cte_names.contains(table.name.as_str()) {
-                return None;
-            }
-            self.find_table_rel(table)
-        };
-
-        let base_table_rel = find_rel(&from_info.base_table)?;
-        let where_clause = select.where_clause.as_deref()?;
-
-        let equalities = Self::collect_equalities(where_clause);
-        let base_equality_columns =
-            Self::columns_for(&equalities, &["", from_info.base_table.query_name()]);
-        if base_equality_columns.is_empty() {
+        ctes: &[&pb::CommonTableExpr],
+        pinned_outputs: &HashSet<String>,
+    ) -> Option<FromScan<'a>> {
+        let mut scan = FromScan::default();
+        for item in &select.from_clause {
+            self.scan_from_item(item, ctes, &mut scan)?;
+        }
+        if scan.items.is_empty() {
             return None;
         }
-
-        let matched_constraint =
-            Self::find_matching_uniqueness_constraint(base_table_rel, &base_equality_columns)?;
-
-        if from_info.joins.is_empty() {
-            return Some(Self::create_uniqueness_inference(
-                &from_info.base_table.name,
-                matched_constraint,
-            ));
+        let everything = 0..scan.items.len();
+        if let Some(where_clause) = &select.where_clause {
+            Self::scan_condition(where_clause, &everything, &everything, &mut scan);
+        }
+        if !pinned_outputs.is_empty() {
+            Self::pin_outputs(&select.target_list, pinned_outputs, &mut scan);
         }
 
-        // Every join must be "to-one" (joining to unique/primary key columns),
-        // otherwise it could produce several rows for the one base row.
-        let mut join_descriptions = Vec::new();
-        for join in &from_info.joins {
-            let joined_rel = find_rel(&join.table)?;
-            if !self.is_to_one_join(join, joined_rel, &from_info, &find_rel) {
-                return None;
+        loop {
+            let mut changed = false;
+            for i in everything.clone() {
+                let Some(rel) = scan.items[i].rel.filter(|_| !scan.items[i].single) else {
+                    continue;
+                };
+                let pinned = scan.pinned_columns(i);
+                let by_key = Self::find_matching_uniqueness_constraint(rel, &pinned).is_some();
+                if by_key
+                    || self.reached_by_foreign_key(&scan, i, rel)
+                    || self.view_is_single(rel, &pinned)
+                {
+                    scan.items[i].single = true;
+                    changed = true;
+                }
             }
-            join_descriptions.push(format!(
-                "{} -> {}",
-                join.table.query_name(),
-                join.table.name
-            ));
+            if !changed {
+                break;
+            }
+        }
+        Some(scan)
+    }
+
+    /// Whether a view returns at most one row when the given columns of it
+    /// are pinned, by its definition.
+    fn view_is_single(&self, rel: &PgRel, pinned: &HashSet<String>) -> bool {
+        let crate::pg_rel::PgRelKind::View { definition } = &rel.kind else {
+            return false;
+        };
+        if pinned.is_empty() {
+            return false;
+        }
+        let Ok(parsed) = pg_query::parse(definition) else {
+            return false;
+        };
+        let Some(N::SelectStmt(select)) = parsed
+            .protobuf
+            .stmts
+            .first()
+            .and_then(|s| s.stmt.as_ref())
+            .and_then(|s| s.node.as_ref())
+        else {
+            return false;
+        };
+        matches!(
+            self.analyze_select_pinned(select, &[], pinned).cardinality,
+            InferredCardinality::One | InferredCardinality::Opt
+        )
+    }
+
+    /// Pin the columns behind the output columns named in `outputs`: those
+    /// selected as a plain column (`t.id`, `t.id AS key`) or through `*`.
+    /// An expression of a column has one value too, but says nothing about
+    /// the column.
+    fn pin_outputs(target_list: &[pb::Node], outputs: &HashSet<String>, scan: &mut FromScan<'_>) {
+        let everything = 0..scan.items.len();
+        for target in target_list {
+            let Some(N::ResTarget(target)) = &target.node else {
+                continue;
+            };
+            let Some(N::ColumnRef(col_ref)) = target.val.as_deref().and_then(|v| v.node.as_ref()) else {
+                continue;
+            };
+            let is_star = matches!(col_ref.fields.last().and_then(|f| f.node.as_ref()), Some(N::AStar(_)));
+            if is_star {
+                // `*` or `t.*`: an output column is the table column of that name.
+                let qualifier = match col_ref.fields.as_slice() {
+                    [_] => "",
+                    [qualifier, _] => match &qualifier.node {
+                        Some(N::String(s)) => s.sval.as_str(),
+                        _ => continue,
+                    },
+                    _ => continue,
+                };
+                for output in outputs {
+                    let Some(item) = scan.resolve(qualifier, output, &everything) else {
+                        continue;
+                    };
+                    let has_column = scan.items[item]
+                        .rel
+                        .is_some_and(|rel| rel.columns.iter().any(|c| c.as_str() == output));
+                    if has_column {
+                        scan.pinned.push((item, output.clone()));
+                    }
+                }
+            } else if let Some((qualifier, column)) = target.val.as_deref().and_then(column_ref) {
+                let output = if target.name.is_empty() { &column } else { &target.name };
+                if outputs.contains(output) {
+                    if let Some(item) = scan.resolve(&qualifier, &column, &everything) {
+                        scan.pinned.push((item, column));
+                    }
+                }
+            }
+        }
+    }
+
+    /// Whether a single-row item has a foreign key to table `item` whose
+    /// columns the query equates, pair for pair.
+    fn reached_by_foreign_key(&self, scan: &FromScan<'a>, item: usize, rel: &PgRel) -> bool {
+        let mut by_source: HashMap<usize, (Vec<&str>, HashSet<String>)> = HashMap::new();
+        for ((i, column), (by, by_column)) in &scan.links {
+            if *i == item && scan.items[*by].single {
+                let entry = by_source.entry(*by).or_default();
+                entry.0.push(by_column);
+                entry.1.insert(column.clone());
+            }
+        }
+        by_source.iter().any(|(source, (source_columns, target_columns))| {
+            scan.items[*source].rel.is_some_and(|source_rel| {
+                Self::has_matching_fk(source_rel, source_columns, rel, target_columns)
+            })
+        })
+    }
+
+    /// Add one FROM item (a join adds all of its) to `scan`, with the
+    /// conditions of any join in it. Returns the positions it added.
+    fn scan_from_item(
+        &self,
+        node: &pb::Node,
+        ctes: &[&pb::CommonTableExpr],
+        scan: &mut FromScan<'a>,
+    ) -> Option<std::ops::Range<usize>> {
+        let start = scan.items.len();
+        let of = |inference: CardinalityInference| {
+            (
+                matches!(inference.cardinality, InferredCardinality::One | InferredCardinality::Opt),
+                inference.cardinality == InferredCardinality::One,
+            )
+        };
+        match node.node.as_ref()? {
+            N::RangeVar(range_var) => {
+                let table = TableRef::from_range_var(range_var);
+                // A CTE shadows a table of the same name. Its own query does
+                // not see it (a recursive one is a set operation, and Many).
+                let cte = ctes
+                    .iter()
+                    .rev()
+                    .find(|cte| table.schema.is_none() && cte.ctename == table.name);
+                let (rel, (single, exact)) = match cte {
+                    Some(cte) => {
+                        let visible: Vec<&pb::CommonTableExpr> = ctes
+                            .iter()
+                            .copied()
+                            .filter(|other| !std::ptr::eq(*other, *cte))
+                            .collect();
+                        let query = cte.ctequery.as_deref().and_then(|q| q.node.as_ref())?;
+                        (None, of(self.analyze_stmt(query, &visible)))
+                    }
+                    None => (self.find_table_rel(&table), (false, false)),
+                };
+                scan.items.push(FromItem { name: table.query_name().to_string(), rel, single, exact, optional: false });
+            }
+            N::RangeSubselect(subselect) => {
+                let Some(N::SelectStmt(query)) =
+                    subselect.subquery.as_deref().and_then(|q| q.node.as_ref())
+                else {
+                    return None;
+                };
+                let (single, exact) = of(self.analyze_select(query, ctes));
+                let name = subselect.alias.as_ref().map(|a| a.aliasname.clone()).unwrap_or_default();
+                scan.items.push(FromItem { name, rel: None, single, exact, optional: false });
+            }
+            N::RangeFunction(function) => {
+                // One function, which `functions` holds as [call, column definitions].
+                let [entry] = function.functions.as_slice() else {
+                    return None;
+                };
+                let Some(N::List(entry)) = &entry.node else {
+                    return None;
+                };
+                let Some(N::FuncCall(call)) = entry.items.first().and_then(|n| n.node.as_ref()) else {
+                    return None;
+                };
+                let single = !function.is_rowsfrom && self.classify_function(call) == FunctionKind::Scalar;
+                // Without an alias the function's name qualifies its columns.
+                let name = match &function.alias {
+                    Some(alias) => alias.aliasname.clone(),
+                    None => name_parts(&call.funcname)?.last()?.to_string(),
+                };
+                scan.items.push(FromItem { name, rel: None, single, exact: single, optional: false });
+            }
+            N::JoinExpr(join) => {
+                // An aliased join hides the names of the tables in it.
+                if join.is_natural || join.alias.is_some() {
+                    return None;
+                }
+                let left = self.scan_from_item(join.larg.as_deref()?, ctes, scan)?;
+                let right = self.scan_from_item(join.rarg.as_deref()?, ctes, scan)?;
+                let scope = left.start..right.end;
+                // The condition of a LEFT JOIN restricts only its right side:
+                // every left row is kept whatever it says.
+                let restricts = match join.jointype() {
+                    pb::JoinType::JoinInner => {
+                        scan.filtered |= join.quals.is_some() || !join.using_clause.is_empty();
+                        scope.clone()
+                    }
+                    pb::JoinType::JoinLeft => {
+                        for item in &mut scan.items[right.clone()] {
+                            item.optional = true;
+                        }
+                        right.clone()
+                    }
+                    _ => return None,
+                };
+                for column in name_parts(&join.using_clause)? {
+                    // USING takes the column from the first table on each
+                    // side that has it: after `a JOIN b USING (x)`, `x` is
+                    // `a.x`.
+                    let first_with = |side: &std::ops::Range<usize>| {
+                        side.clone().find(|&i| {
+                            scan.items[i].rel.is_some_and(|rel| rel.columns.iter().any(|c| c.as_str() == column))
+                        })
+                    };
+                    let (Some(l), Some(r)) = (first_with(&left), first_with(&right)) else {
+                        continue;
+                    };
+                    scan.links.push(((r, column.to_string()), (l, column.to_string())));
+                    if restricts.contains(&l) {
+                        scan.links.push(((l, column.to_string()), (r, column.to_string())));
+                    }
+                }
+                if let Some(quals) = &join.quals {
+                    Self::scan_condition(quals, &scope, &restricts, scan);
+                }
+            }
+            _ => return None,
+        }
+        Some(start..scan.items.len())
+    }
+
+    /// Record what a WHERE or ON condition pins. Columns are resolved among
+    /// the items in `scope`; only items in `restricts` are restricted by it.
+    fn scan_condition(
+        node: &pb::Node,
+        scope: &std::ops::Range<usize>,
+        restricts: &std::ops::Range<usize>,
+        scan: &mut FromScan<'_>,
+    ) {
+        for (qualifier, columns) in Self::collect_equalities(node) {
+            for column in columns.into_keys() {
+                if let Some(item) = scan.resolve(&qualifier, &column, scope) {
+                    if restricts.contains(&item) {
+                        scan.pinned.push((item, column));
+                    }
+                }
+            }
         }
 
-        let mut columns: Vec<String> = base_equality_columns.into_iter().collect();
-        columns.sort();
-        Some(CardinalityInference {
-            cardinality: InferredCardinality::Opt,
-            confidence: InferenceConfidence::Medium,
-            reason: InferenceReason::UniqueMatchWithJoins {
-                base_table: from_info.base_table.name.clone(),
-                columns,
-                joins: join_descriptions,
-            },
-        })
+        let mut pairs = Vec::new();
+        Self::collect_column_equalities(node, &mut pairs);
+        for ((left_qualifier, left_column), (right_qualifier, right_column)) in pairs {
+            let left = scan.resolve(&left_qualifier, &left_column, scope);
+            let right = scan.resolve(&right_qualifier, &right_column, scope);
+            // A qualified column of nothing in this FROM clause belongs to
+            // an enclosing query, and is fixed while this one runs.
+            let outer = |qualifier: &str, item: Option<usize>| !qualifier.is_empty() && item.is_none();
+            match (left, right) {
+                (Some(l), Some(r)) if l != r => {
+                    if restricts.contains(&l) {
+                        scan.links.push(((l, left_column.clone()), (r, right_column.clone())));
+                    }
+                    if restricts.contains(&r) {
+                        scan.links.push(((r, right_column), (l, left_column)));
+                    }
+                }
+                (Some(l), None) if outer(&right_qualifier, right) && restricts.contains(&l) => {
+                    scan.pinned.push((l, left_column));
+                }
+                (None, Some(r)) if outer(&left_qualifier, left) && restricts.contains(&r) => {
+                    scan.pinned.push((r, right_column));
+                }
+                _ => {}
+            }
+        }
+    }
+
+    /// Collect `x = y` pairs of columns from an AND-ed condition, each as
+    /// (qualifier, column) with an empty qualifier when it has none.
+    fn collect_column_equalities(
+        node: &pb::Node,
+        equalities: &mut Vec<((String, String), (String, String))>,
+    ) {
+        match &node.node {
+            Some(N::BoolExpr(bool_expr)) if bool_expr.boolop() == pb::BoolExprType::AndExpr => {
+                for arg in &bool_expr.args {
+                    Self::collect_column_equalities(arg, equalities);
+                }
+            }
+            Some(N::AExpr(a_expr)) if is_plain_equality(a_expr) => {
+                if let (Some(left), Some(right)) = (
+                    a_expr.lexpr.as_deref().and_then(column_ref),
+                    a_expr.rexpr.as_deref().and_then(column_ref),
+                ) {
+                    equalities.push((left, right));
+                }
+            }
+            _ => {}
+        }
     }
 
     /// The primary key or unique constraint whose columns are all pinned by
@@ -757,60 +1193,6 @@ impl<'a> CardinalityAnalyzer<'a> {
         }
     }
 
-    /// Check if a join is "to-one" - i.e., the join will produce at most one row
-    /// from the joined table for each row in the source table.
-    ///
-    /// This can happen in two ways:
-    /// 1. The joined table's columns in the condition form a unique/primary key
-    /// 2. The join follows a foreign key relationship (FK always points to unique/PK)
-    fn is_to_one_join<'r>(
-        &self,
-        join: &JoinInfo,
-        joined_rel: &PgRel,
-        from_info: &FromClauseInfo,
-        find_rel: &dyn Fn(&TableRef) -> Option<&'r PgRel>,
-    ) -> bool {
-        let joined = join.table.query_name();
-        let mut joined_columns: HashSet<String> = HashSet::new();
-        let mut source_columns: Vec<(&str, &str)> = Vec::new(); // (qualifier, column)
-
-        // Pair each joined-table column with the column of *another* table it
-        // is equated to. `c.id = c.other` says nothing about the join.
-        for ((left_table, left_col), (right_table, right_col)) in &join.equalities {
-            if right_table == joined && left_table != joined {
-                joined_columns.insert(right_col.clone());
-                source_columns.push((left_table, left_col));
-            } else if left_table == joined && right_table != joined {
-                joined_columns.insert(left_col.clone());
-                source_columns.push((right_table, right_col));
-            }
-        }
-
-        if joined_columns.is_empty() {
-            return false;
-        }
-
-        // Method 1: the joined columns form a unique key on the joined table
-        if Self::find_matching_uniqueness_constraint(joined_rel, &joined_columns).is_some() {
-            return true;
-        }
-
-        // Method 2: the join follows a foreign key from a source table to the
-        // joined table (whose target must be unique).
-        let mut columns_by_source: HashMap<&str, Vec<&str>> = HashMap::new();
-        for (qualifier, column) in source_columns {
-            columns_by_source.entry(qualifier).or_default().push(column);
-        }
-        columns_by_source.iter().any(|(qualifier, source_cols)| {
-            from_info
-                .table_for_qualifier(qualifier)
-                .and_then(find_rel)
-                .is_some_and(|source_rel| {
-                    Self::has_matching_fk(source_rel, source_cols, joined_rel, &joined_columns)
-                })
-        })
-    }
-
     /// Check if a table has a foreign key that matches the join condition.
     ///
     /// Returns true if there's an FK where:
@@ -857,69 +1239,6 @@ impl<'a> CardinalityAnalyzer<'a> {
     /// (see [`RelIndex::resolve`]).
     fn find_table_rel(&self, table: &TableRef) -> Option<&'a PgRel> {
         self.rel_index.resolve(table.schema.as_deref(), &table.name)
-    }
-
-    /// Extract FROM clause information including base table and all joins
-    fn extract_from_clause_info(select: &pb::SelectStmt) -> Option<FromClauseInfo> {
-        let [from_node] = select.from_clause.as_slice() else {
-            return None;
-        };
-        let (base_table, joins) = Self::parse_join_arg(from_node)?;
-        Some(FromClauseInfo { base_table, joins })
-    }
-
-    /// Parse the left side of a join (or the sole FROM item): a table, or
-    /// another join.
-    fn parse_join_arg(node: &pb::Node) -> Option<(TableRef, Vec<JoinInfo>)> {
-        match &node.node {
-            Some(N::RangeVar(range_var)) => Some((TableRef::from_range_var(range_var), Vec::new())),
-            Some(N::JoinExpr(join_expr)) => {
-                let (base_table, mut joins) = Self::parse_join_arg(join_expr.larg.as_deref()?)?;
-
-                // The right side must be a plain table.
-                let Some(N::RangeVar(right)) = &join_expr.rarg.as_deref()?.node else {
-                    return None;
-                };
-
-                let mut equalities = Vec::new();
-                if let Some(quals) = &join_expr.quals {
-                    Self::collect_join_equalities(quals, &mut equalities);
-                }
-                joins.push(JoinInfo {
-                    table: TableRef::from_range_var(right),
-                    equalities,
-                });
-                Some((base_table, joins))
-            }
-            _ => None,
-        }
-    }
-
-    /// Collect `a.x = b.y` pairs from an AND-ed join condition. Only qualified
-    /// columns are recorded: an unqualified one cannot be attributed to either
-    /// side without resolving it.
-    fn collect_join_equalities(
-        node: &pb::Node,
-        equalities: &mut Vec<JoinEquality>,
-    ) {
-        match &node.node {
-            Some(N::BoolExpr(bool_expr)) if bool_expr.boolop() == pb::BoolExprType::AndExpr => {
-                for arg in &bool_expr.args {
-                    Self::collect_join_equalities(arg, equalities);
-                }
-            }
-            Some(N::AExpr(a_expr)) if is_plain_equality(a_expr) => {
-                if let (Some(left), Some(right)) = (
-                    a_expr.lexpr.as_deref().and_then(column_ref),
-                    a_expr.rexpr.as_deref().and_then(column_ref),
-                ) {
-                    if !left.0.is_empty() && !right.0.is_empty() {
-                        equalities.push((left, right));
-                    }
-                }
-            }
-            _ => {}
-        }
     }
 
     /// Collect the columns a WHERE clause pins to a value.
@@ -999,63 +1318,71 @@ impl<'a> CardinalityAnalyzer<'a> {
     }
 
     /// Analyze an INSERT statement.
-    fn analyze_insert(&self, insert: &pb::InsertStmt) -> CardinalityInference {
+    fn analyze_insert(
+        &self,
+        insert: &pb::InsertStmt,
+        outer_ctes: &[&pb::CommonTableExpr],
+    ) -> CardinalityInference {
         if insert.returning_list.is_empty() {
             return high(InferredCardinality::Exec, InferenceReason::DmlWithoutReturning);
         }
 
-        // INSERT ... SELECT or multi-row VALUES (could return multiple rows)
-        if insert.select_stmt.is_some() && !Self::is_single_row_values(insert) {
+        // How many rows are offered for insertion: one VALUES row, or what
+        // an INSERT ... SELECT selects. (No source at all is DEFAULT VALUES.)
+        let offered = match insert.select_stmt.as_deref().and_then(|s| s.node.as_ref()) {
+            Some(N::SelectStmt(select)) if select.values_lists.len() == 1 => InferredCardinality::One,
+            Some(N::SelectStmt(select)) if select.values_lists.is_empty() => {
+                let mut ctes = outer_ctes.to_vec();
+                ctes.extend(insert.with_clause.iter().flat_map(|w| &w.ctes).filter_map(|cte| {
+                    match &cte.node {
+                        Some(N::CommonTableExpr(cte)) => Some(&**cte),
+                        _ => None,
+                    }
+                }));
+                self.analyze_select(select, &ctes).cardinality
+            }
+            None => InferredCardinality::One,
+            _ => InferredCardinality::Many,
+        };
+        if !matches!(offered, InferredCardinality::One | InferredCardinality::Opt) {
             return high(
                 InferredCardinality::Many,
                 InferenceReason::InsertMultipleRowsReturning,
             );
         }
 
-        if let Some(on_conflict) = &insert.on_conflict_clause {
-            match on_conflict.action() {
-                // The row may not be inserted at all.
-                pb::OnConflictAction::OnconflictNothing => {
-                    return high(
-                        InferredCardinality::Opt,
-                        InferenceReason::InsertOnConflictDoNothingReturning,
-                    );
-                }
-                // `DO UPDATE ... WHERE cond`: a conflicting row that fails the
-                // condition is neither updated nor returned.
-                pb::OnConflictAction::OnconflictUpdate if on_conflict.where_clause.is_some() => {
-                    return high(
-                        InferredCardinality::Opt,
-                        InferenceReason::ConditionalUpsertReturning,
-                    );
-                }
-                pb::OnConflictAction::OnconflictUpdate => {
-                    return high(InferredCardinality::One, InferenceReason::UpsertReturning);
-                }
-                _ => {}
+        let (kept, reason) = match insert.on_conflict_clause.as_ref().map(|c| (c.action(), c)) {
+            // The row may not be inserted at all.
+            Some((pb::OnConflictAction::OnconflictNothing, _)) => (
+                InferredCardinality::Opt,
+                InferenceReason::InsertOnConflictDoNothingReturning,
+            ),
+            // `DO UPDATE ... WHERE cond`: a conflicting row that fails the
+            // condition is neither updated nor returned.
+            Some((pb::OnConflictAction::OnconflictUpdate, on_conflict))
+                if on_conflict.where_clause.is_some() =>
+            {
+                (InferredCardinality::Opt, InferenceReason::ConditionalUpsertReturning)
             }
-        }
-
-        // Single-row INSERT with RETURNING
-        high(InferredCardinality::One, InferenceReason::InsertReturning)
-    }
-
-    /// Check if INSERT has a single-row VALUES clause.
-    fn is_single_row_values(insert: &pb::InsertStmt) -> bool {
-        match insert.select_stmt.as_deref().and_then(|s| s.node.as_ref()) {
-            // An empty `values_lists` means INSERT ... SELECT.
-            Some(N::SelectStmt(select)) => select.values_lists.len() == 1,
-            _ => false,
-        }
+            Some((pb::OnConflictAction::OnconflictUpdate, _)) => {
+                (InferredCardinality::One, InferenceReason::UpsertReturning)
+            }
+            _ => (InferredCardinality::One, InferenceReason::InsertReturning),
+        };
+        // Every offered row is returned only if both say so.
+        let cardinality = if offered == InferredCardinality::One { kept } else { InferredCardinality::Opt };
+        high(cardinality, reason)
     }
 
     /// Analyze an UPDATE or DELETE.
     ///
     /// With RETURNING, the statement returns at most one row when its WHERE
     /// clause pins a primary key or unique constraint of the target table.
-    /// `has_extra_tables` is UPDATE's FROM / DELETE's USING: the target row
-    /// is then joined against other tables, and a column in the WHERE clause
-    /// may belong to one of those, so nothing is inferred.
+    /// `has_extra_tables` is UPDATE's FROM / DELETE's USING. Joining those
+    /// cannot multiply the result, since a target row is updated or deleted
+    /// once however many rows it joins; but an unqualified column in the
+    /// WHERE clause may then belong to one of them, so only columns
+    /// qualified with the target's name count.
     fn analyze_dml_returning(
         &self,
         relation: Option<&pb::RangeVar>,
@@ -1068,15 +1395,13 @@ impl<'a> CardinalityAnalyzer<'a> {
         }
 
         let matched = || {
-            if has_extra_tables {
-                return None;
-            }
             let target = TableRef::from_range_var(relation?);
             let table_rel = self.find_table_rel(&target)?;
-            // Only columns that are unqualified or qualified with the target's
-            // own name (its alias, when it has one) are the target's.
             let equalities = Self::collect_equalities(where_clause?);
-            let columns = Self::columns_for(&equalities, &["", target.query_name()]);
+            let mut columns = Self::columns_for(&equalities, &[target.query_name()]);
+            if !has_extra_tables {
+                columns.extend(Self::columns_for(&equalities, &[""]));
+            }
             let constraint = Self::find_matching_uniqueness_constraint(table_rel, &columns)?;
             Some(Self::create_uniqueness_inference(&target.name, constraint))
         };
@@ -2133,5 +2458,353 @@ mod tests {
         // - customers.customer_id is in WHERE (but customers has no PK constraint)
         // - The join to orders is "to-many" (one customer can have many orders)
         assert_eq!(inference.cardinality, InferredCardinality::Many);
+    }
+    fn test_function(oid: u32, name: &str) -> crate::pg_fn::PgFn {
+        crate::pg_fn::PgFn {
+            oid,
+            schema: "public".to_string(),
+            name: name.to_string(),
+            args: vec![],
+            out_args: vec![],
+            return_type_oid: 23,
+            returns_set: false,
+            is_strict: false,
+            return_not_null: false,
+            is_procedure: false,
+            overloaded: false,
+            definition: String::new(),
+            language: "plpgsql".to_string(),
+            comment: None,
+            exceptions: vec![],
+            rel_deps: vec![],
+            callees: Default::default(),
+        }
+    }
+
+    fn test_functions() -> FunctionIndex {
+        use crate::pg_fn::{PgArg, PgFn};
+        let out = |name: &str| PgArg {
+            name: name.to_string(),
+            type_oid: 23,
+            has_default: false,
+            default_is_null: false,
+            nullable: true,
+            nullable_due_to_join: false,
+        };
+        FunctionIndex::from_fns([
+            PgFn { return_type_oid: VOID_TYPE_OID, ..test_function(1, "notify") },
+            PgFn { return_type_oid: VOID_TYPE_OID, overloaded: true, ..test_function(2, "notify_any") },
+            PgFn { out_args: vec![out("o_a"), out("o_b")], ..test_function(3, "totals") },
+            PgFn { returns_set: true, ..test_function(4, "explode") },
+            PgFn { is_procedure: true, ..test_function(5, "archive") },
+            PgFn { is_procedure: true, out_args: vec![out("p_n")], ..test_function(6, "tally") },
+        ])
+    }
+
+    #[test]
+    fn test_void_functions_and_procedures_return_nothing() {
+        let rel_index = rel_index_with_users_pk();
+        let fn_index = test_functions();
+        let analyzer = CardinalityAnalyzer::new(&rel_index).with_fn_index(Some(&fn_index));
+
+        for sql in [
+            "SELECT public.notify(p_id => $1)",
+            "SELECT notify($1)",
+            "CALL public.archive($1)",
+        ] {
+            assert_eq!(cardinality_of(&analyzer, sql), InferredCardinality::Exec, "{sql}");
+        }
+        // A procedure with OUT parameters returns them, as one row.
+        assert_eq!(cardinality_of(&analyzer, "CALL tally($1, NULL)"), InferredCardinality::One);
+
+        for sql in [
+            // Something is selected besides the call, or from a table.
+            "SELECT notify($1), 1",
+            "SELECT notify(email) FROM users",
+            // Which function, or procedure, is not known.
+            "SELECT notify_any($1)",
+            "CALL nope($1)",
+        ] {
+            assert_ne!(cardinality_of(&analyzer, sql), InferredCardinality::Exec, "{sql}");
+        }
+    }
+
+    #[test]
+    fn test_a_function_in_from_that_returns_no_set_is_one_row() {
+        let rel_index = rel_index_with_users_pk();
+        let fn_index = test_functions();
+        let analyzer = CardinalityAnalyzer::new(&rel_index).with_fn_index(Some(&fn_index));
+
+        for sql in [
+            "SELECT o_a, o_b FROM public.totals($1)",
+            "SELECT t.o_a FROM totals($1) AS t",
+            "SELECT * FROM now()",
+        ] {
+            assert_eq!(cardinality_of(&analyzer, sql), InferredCardinality::One, "{sql}");
+        }
+        // The row can be filtered out, or cut off.
+        for sql in [
+            "SELECT o_a FROM totals($1) WHERE o_a > 0",
+            "SELECT o_a FROM totals($1) OFFSET $2",
+            "SELECT u.email FROM users u, totals($1) t WHERE u.user_id = t.o_a",
+        ] {
+            assert_eq!(cardinality_of(&analyzer, sql), InferredCardinality::Opt, "{sql}");
+        }
+        for sql in [
+            "SELECT * FROM explode($1)",
+            "SELECT * FROM nope($1)",
+            "SELECT * FROM ROWS FROM (totals($1), explode($2))",
+            "SELECT u.email FROM users u, totals($1) t",
+        ] {
+            assert_eq!(cardinality_of(&analyzer, sql), InferredCardinality::Many, "{sql}");
+        }
+    }
+
+    #[test]
+    fn test_a_key_pinned_on_any_joined_table_bounds_the_join() {
+        let rel_index = rel_index_with_orders_and_customers();
+        let analyzer = CardinalityAnalyzer::new(&rel_index);
+
+        for sql in [
+            // The pinned table is not the first one.
+            "SELECT c.name FROM customers c JOIN orders o ON o.customer_id = c.customer_id \
+             WHERE o.order_id = $1",
+            "SELECT c.name FROM customers c JOIN orders o USING (customer_id) WHERE o.order_id = $1",
+            "SELECT c.name FROM customers c, orders o \
+             WHERE o.order_id = $1 AND c.customer_id = o.customer_id",
+            // The key is pinned in an inner join's condition.
+            "SELECT c.name FROM customers c JOIN orders o \
+             ON o.customer_id = c.customer_id AND o.order_id = $1",
+            // A LEFT JOIN's condition restricts its right side.
+            "SELECT c.name, o.total FROM customers c LEFT JOIN orders o ON o.order_id = $2 \
+             WHERE c.customer_id = $1",
+            "SELECT o.total, c.name FROM orders o LEFT JOIN customers c USING (customer_id) \
+             WHERE o.order_id = $1",
+            // A second USING of the same column means the first table's.
+            "SELECT o.total FROM orders o JOIN customers c USING (customer_id) \
+             LEFT JOIN customers d USING (customer_id) WHERE o.order_id = $1",
+            // Single-row subqueries, also ones that read the row beside them.
+            "SELECT o.total, s.x FROM orders o CROSS JOIN LATERAL (SELECT o.total * 2 AS x) s \
+             WHERE o.order_id = $1",
+            "SELECT o.total, s.name FROM orders o \
+             JOIN LATERAL (SELECT c.name FROM customers c WHERE c.customer_id = o.customer_id) s ON true \
+             WHERE o.order_id = $1",
+            "SELECT s.n FROM (SELECT count(*) AS n FROM orders) s",
+        ] {
+            assert_ne!(cardinality_of(&analyzer, sql), InferredCardinality::Many, "{sql}");
+        }
+
+        for sql in [
+            // ...but not its left side: every order is kept.
+            "SELECT o.total FROM orders o LEFT JOIN customers c \
+             ON c.customer_id = o.customer_id AND o.order_id = $1",
+            "SELECT o.total FROM customers c LEFT JOIN orders o USING (customer_id) \
+             WHERE c.customer_id = $1",
+            // The one customer has many orders.
+            "SELECT o.total FROM customers c JOIN orders o ON o.customer_id = c.customer_id \
+             WHERE c.customer_id = $1",
+            "SELECT o.total FROM customers c \
+             JOIN LATERAL (SELECT o.total FROM orders o WHERE o.customer_id = c.customer_id) o ON true \
+             WHERE c.customer_id = $1",
+            // Joins this does not reason about.
+            "SELECT c.name FROM customers c FULL JOIN orders o USING (customer_id) WHERE o.order_id = $1",
+            "SELECT c.name FROM customers c RIGHT JOIN orders o USING (customer_id) WHERE o.order_id = $1",
+            "SELECT c.name FROM customers c NATURAL JOIN orders o WHERE o.order_id = $1",
+            "SELECT j.name FROM (customers c JOIN orders o USING (customer_id)) j WHERE j.order_id = c.x",
+        ] {
+            assert_eq!(cardinality_of(&analyzer, sql), InferredCardinality::Many, "{sql}");
+        }
+    }
+
+    #[test]
+    fn test_ctes_are_single_rows_when_their_queries_are() {
+        let rel_index = rel_index_with_orders_and_customers();
+        let analyzer = CardinalityAnalyzer::new(&rel_index);
+
+        for sql in [
+            "WITH o AS (SELECT * FROM orders WHERE order_id = $1) SELECT total FROM o",
+            "WITH bump AS (UPDATE orders SET total = 0 WHERE order_id = $1 RETURNING customer_id) \
+             SELECT c.name FROM bump JOIN customers c ON c.customer_id = bump.customer_id",
+            "WITH bump AS (UPDATE customers SET name = '' WHERE customer_id = $2 RETURNING 1) \
+             SELECT o.total, EXISTS (SELECT 1 FROM bump) FROM orders o WHERE o.order_id = $1",
+            "WITH a AS (SELECT * FROM orders WHERE order_id = $1), b AS (SELECT total FROM a) \
+             SELECT total FROM b",
+        ] {
+            assert_eq!(cardinality_of(&analyzer, sql), InferredCardinality::Opt, "{sql}");
+        }
+        assert_eq!(
+            cardinality_of(&analyzer, "WITH n AS (SELECT count(*) AS n FROM orders) SELECT n FROM n"),
+            InferredCardinality::One
+        );
+        for sql in [
+            "WITH o AS (SELECT * FROM orders WHERE customer_id = $1) SELECT total FROM o",
+            // The CTE named like the table is what is read.
+            "WITH orders AS (SELECT * FROM customers) SELECT * FROM orders WHERE order_id = $1",
+            "WITH RECURSIVE r AS (SELECT 1 AS n UNION ALL SELECT n + 1 FROM r WHERE n < 3) SELECT n FROM r",
+        ] {
+            assert_eq!(cardinality_of(&analyzer, sql), InferredCardinality::Many, "{sql}");
+        }
+    }
+
+    #[test]
+    fn test_group_by_keys_with_one_value_make_one_group() {
+        let rel_index = rel_index_with_orders_and_customers();
+        let analyzer = CardinalityAnalyzer::new(&rel_index);
+
+        for sql in [
+            "SELECT c.customer_id, count(o.order_id) FROM customers c \
+             LEFT JOIN orders o ON o.customer_id = c.customer_id \
+             WHERE c.customer_id = $1 GROUP BY c.customer_id",
+            "SELECT c.name, sum(o.total) FROM customers c JOIN orders o USING (customer_id) \
+             WHERE c.customer_id = $1 GROUP BY c.customer_id, c.name",
+            "SELECT o.customer_id, sum(o.total) FROM orders o WHERE o.customer_id = $1 GROUP BY o.customer_id",
+        ] {
+            assert_eq!(cardinality_of(&analyzer, sql), InferredCardinality::Opt, "{sql}");
+        }
+        for sql in [
+            "SELECT o.total, count(*) FROM customers c JOIN orders o USING (customer_id) \
+             WHERE c.customer_id = $1 GROUP BY o.total",
+            "SELECT c.customer_id, count(*) FROM customers c JOIN orders o USING (customer_id) \
+             WHERE c.customer_id = $1 GROUP BY GROUPING SETS ((c.customer_id), ())",
+            "SELECT count(*) FROM orders o WHERE o.customer_id = $1 GROUP BY o.total / 10",
+        ] {
+            assert_eq!(cardinality_of(&analyzer, sql), InferredCardinality::Many, "{sql}");
+        }
+    }
+
+    #[test]
+    fn test_insert_select_and_dml_with_extra_tables() {
+        let rel_index = rel_index_with_orders_and_customers();
+        let analyzer = CardinalityAnalyzer::new(&rel_index);
+        let of = |sql: &str| cardinality_of(&analyzer, sql);
+
+        // INSERT ... SELECT inserts what the SELECT returns.
+        assert_eq!(
+            of("INSERT INTO orders (customer_id) SELECT c.customer_id FROM customers c \
+                WHERE c.customer_id = $1 RETURNING order_id"),
+            InferredCardinality::Opt
+        );
+        assert_eq!(
+            of("INSERT INTO orders (customer_id) SELECT c.customer_id FROM customers c \
+                WHERE c.customer_id = $1 ON CONFLICT (order_id) DO UPDATE SET total = 0 RETURNING order_id"),
+            InferredCardinality::Opt
+        );
+        assert_eq!(
+            of("INSERT INTO orders (total) SELECT count(*) FROM customers RETURNING order_id"),
+            InferredCardinality::One
+        );
+        assert_eq!(
+            of("INSERT INTO orders (total) SELECT count(*) FROM customers \
+                ON CONFLICT DO NOTHING RETURNING order_id"),
+            InferredCardinality::Opt
+        );
+        assert_eq!(
+            of("INSERT INTO orders (customer_id) SELECT customer_id FROM customers RETURNING order_id"),
+            InferredCardinality::Many
+        );
+
+        // A target row is updated once, however many rows it joins.
+        assert_eq!(
+            of("UPDATE orders o SET total = 0 FROM customers c \
+                WHERE c.name = $2 AND o.order_id = $1 RETURNING o.total"),
+            InferredCardinality::Opt
+        );
+        assert_eq!(
+            of("DELETE FROM orders o USING customers c \
+                WHERE c.customer_id = o.customer_id AND o.order_id = $1 RETURNING o.total"),
+            InferredCardinality::Opt
+        );
+    }
+    #[test]
+    fn test_single_rows_combined_without_conditions_are_exactly_one() {
+        let rel_index = rel_index_with_orders_and_customers();
+        let fn_index = test_functions();
+        let analyzer = CardinalityAnalyzer::new(&rel_index).with_fn_index(Some(&fn_index));
+
+        for sql in [
+            "SELECT t.o_a, u.o_a FROM totals($1) t, totals($2) u",
+            "SELECT t.o_a FROM totals($1) t CROSS JOIN (SELECT count(*) AS n FROM orders) s",
+            "WITH a AS (SELECT count(*) AS n FROM orders), b AS (SELECT count(*) AS n FROM customers) \
+             SELECT a.n, b.n FROM a, b",
+            // A LEFT JOIN keeps the row it is joined to.
+            "SELECT o.total, c.name FROM (SELECT 1) AS dummy \
+             LEFT JOIN orders o ON o.order_id = $1 LEFT JOIN customers c ON c.customer_id = $2",
+        ] {
+            assert_eq!(cardinality_of(&analyzer, sql), InferredCardinality::One, "{sql}");
+        }
+        for sql in [
+            "SELECT t.o_a FROM totals($1) t JOIN totals($2) u ON t.o_a = u.o_a",
+            "SELECT t.o_a FROM totals($1) t, totals($2) u WHERE t.o_a = u.o_a",
+            "SELECT o.total FROM orders o LEFT JOIN customers c USING (customer_id) WHERE o.order_id = $1",
+        ] {
+            assert_eq!(cardinality_of(&analyzer, sql), InferredCardinality::Opt, "{sql}");
+        }
+    }
+
+    #[test]
+    fn test_a_key_is_seen_through_a_view() {
+        let mut rel_index = rel_index_with_orders_and_customers();
+        let mut view = |oid: u32, name: &str, columns: &[&str], definition: &str| {
+            rel_index.insert(
+                oid,
+                PgRel {
+                    oid,
+                    id: PgId::new(Some(ustr("public")), ustr(name)),
+                    kind: PgRelKind::View { definition: definition.to_string() },
+                    constraints: vec![],
+                    columns: columns.iter().map(|c| ustr(c)).collect(),
+                    column_types: vec![23; columns.len()],
+                },
+            );
+        };
+        view(
+            30001,
+            "order_details",
+            &["id", "total", "customer_name", "half"],
+            "SELECT o.order_id AS id, o.total, c.name AS customer_name, o.order_id / 2 AS half \
+             FROM orders o LEFT JOIN customers c ON c.customer_id = o.customer_id",
+        );
+        view(
+            30002,
+            "customer_totals",
+            &["customer_id", "spent"],
+            "SELECT o.customer_id, sum(o.total) AS spent FROM orders o GROUP BY o.customer_id",
+        );
+        view(30003, "all_orders", &["order_id", "customer_id", "total"], "SELECT * FROM orders");
+        // A view over a view.
+        view(
+            30004,
+            "order_cards",
+            &["id", "spent"],
+            "SELECT od.id, ct.spent FROM order_details od \
+             JOIN orders o ON o.order_id = od.id \
+             LEFT JOIN customer_totals ct ON ct.customer_id = o.customer_id",
+        );
+        let analyzer = CardinalityAnalyzer::new(&rel_index);
+
+        for sql in [
+            "SELECT * FROM order_details WHERE id = $1",
+            "SELECT d.total FROM order_details d WHERE d.id = $1",
+            "SELECT spent FROM customer_totals WHERE customer_id = $1",
+            "SELECT total FROM all_orders WHERE order_id = $1",
+            "SELECT spent FROM order_cards WHERE id = $1",
+            // Joined to a row that is already the only one.
+            "SELECT c.name, t.spent FROM customers c \
+             LEFT JOIN customer_totals t ON t.customer_id = c.customer_id WHERE c.customer_id = $1",
+            "SELECT d.total, o.total FROM order_details d JOIN orders o ON o.order_id = d.id \
+             WHERE d.id = $1",
+        ] {
+            assert_eq!(cardinality_of(&analyzer, sql), InferredCardinality::Opt, "{sql}");
+        }
+        for sql in [
+            "SELECT * FROM order_details",
+            // Not a key of what the view reads, or not a column of it at all.
+            "SELECT * FROM order_details WHERE total = $1",
+            "SELECT * FROM order_details WHERE customer_name = $1",
+            "SELECT * FROM order_details WHERE half = $1",
+            "SELECT total FROM all_orders WHERE customer_id = $1",
+        ] {
+            assert_eq!(cardinality_of(&analyzer, sql), InferredCardinality::Many, "{sql}");
+        }
     }
 }
