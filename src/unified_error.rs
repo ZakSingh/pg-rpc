@@ -6,6 +6,7 @@ use crate::pg_id::PgId;
 use crate::pg_rel::PgRelKind;
 use crate::rel_index::RelIndex;
 use heck::ToPascalCase;
+use itertools::Itertools;
 use proc_macro2::TokenStream;
 use quote::quote;
 use std::collections::{BTreeMap, BTreeSet};
@@ -75,10 +76,10 @@ enum Violation {
 }
 
 /// The arms of `match db_error.code() { .. }` that turn a constraint
-/// violation into `#error_enum::{Table}Constraint(variant, db_error)`, for the
-/// constraints in `constraints`. Shared by the function and query error
-/// enums; anything unmatched falls through to
-/// `#error_enum::Other(PgRpcError::Database(e))`.
+/// violation into `Some(PgRpcError::{Table}Constraint(variant, db_error))`,
+/// for every constraint in `table_constraints`. They are part of the one
+/// classification in the `errors` module (see [`generate_unified_error`]);
+/// a violation of a constraint that is not known yields `None`.
 ///
 /// A violation is matched on everything Postgres reports about it: the
 /// schema and table (or domain) as well as the constraint name, since CHECK
@@ -86,20 +87,20 @@ enum Violation {
 ///
 /// A constraint inherited by a partition or child table is reported with the
 /// child's table name, which is not known here. So a constraint whose name
-/// only one of the tables in `constraints` uses is also matched by name
-/// alone, after the exact matches.
+/// only one table uses is also matched by name alone, after the exact
+/// matches.
 pub fn constraint_violation_arms(
-    error_enum: &TokenStream,
-    constraints: &BTreeMap<PgId, Vec<Constraint>>,
     table_constraints: &BTreeMap<PgId, Vec<Constraint>>,
 ) -> Vec<TokenStream> {
     // Per violation class: (constraint name, exact pattern, result).
     let mut found: BTreeMap<Violation, Vec<(String, TokenStream, TokenStream)>> = BTreeMap::new();
     // Two tables with a column of one domain share its CHECK; the violation
-    // does not say which table, so the first one gets the arm.
+    // does not say which table, so the first one gets the arm (and a query
+    // that writes another of them moves it to its own table's variant, see
+    // `generate_error_enum`).
     let mut seen: BTreeSet<(Violation, String, String, String)> = BTreeSet::new();
 
-    for (table_id, table) in constraints {
+    for (table_id, table) in table_constraints {
         let table_enum = constraint_enum_ident(table_id, table_constraints);
         for constraint in table {
             let Some(variant) = constraint_variant_ident(constraint) else {
@@ -155,11 +156,11 @@ pub fn constraint_violation_arms(
             found.entry(violation).or_default().push((
                 name.clone(),
                 quote! { (Some(#schema), Some(#relation), Some(#name)) },
+                // A function, not the error: built in each arm, the errors
+                // would make the frame of this very large `match` as big as
+                // all of them together in an unoptimized build.
                 quote! {
-                    #error_enum::#table_enum(
-                        super::errors::#table_enum::#variant,
-                        db_error.to_owned()
-                    )
+                    Some(|db_error| PgRpcError::#table_enum(#table_enum::#variant, db_error))
                 },
             ));
         }
@@ -184,7 +185,7 @@ pub fn constraint_violation_arms(
         })
         .collect();
 
-    let fallback = quote! { #error_enum::Other(super::errors::PgRpcError::Database(e)) };
+    let fallback = quote! { None };
     let by_constraint = quote! { (db_error.schema(), db_error.table(), db_error.constraint()) };
     let mut take = |violation: Violation| arms.remove(&violation).unwrap_or_default();
     let mut result = Vec::new();
@@ -270,9 +271,15 @@ pub fn constraint_violation_arms(
     result
 }
 
-/// The error enum of one function or query, with its conversions: from
-/// `tokio_postgres::Error` (classifying the failure), to and from
-/// `PgRpcError`, from `DecodeError`, and `AsDbError`.
+/// The error enum of one function or query, with its conversions: to and
+/// from `PgRpcError`, from `tokio_postgres::Error` and `DecodeError`, and
+/// `AsDbError`.
+///
+/// A failure is classified once, by `PgRpcError`'s own
+/// `From<tokio_postgres::Error>` in the `errors` module. The enum here only
+/// narrows that: a `PgRpcError` variant the item lists becomes the enum's
+/// variant of the same name, anything else is `Other`. So the code per item
+/// is one arm per variant rather than one per constraint.
 ///
 /// `constraints` are the tables whose constraints the item can violate, each
 /// a `{Table}Constraint` variant. `exceptions` are everything else it can
@@ -289,13 +296,60 @@ pub fn generate_error_enum(
 ) -> TokenStream {
     let mut error_variants = Vec::new();
     let mut to_pgrpc_arms = Vec::new();
+    let mut from_pgrpc_arms = Vec::new();
     let mut as_db_error_arms = Vec::new();
 
-    for table_id in constraints.keys() {
+    // A domain's CHECK is classified as the first table (of all tables) with
+    // a column of that domain. For an item that does not write that table,
+    // it belongs to the first of the item's own tables that has it.
+    let owners = domain_check_owners(table_constraints);
+    let mut moved = BTreeSet::new();
+    for (table_id, table) in constraints {
+        for constraint in table {
+            let Constraint::Domain(d) = constraint else { continue };
+            let (Some(domain), Some(schema)) = (&d.domain, &d.domain_schema) else { continue };
+            let key = (schema.clone(), domain.clone(), d.name.to_string());
+            let Some(owner) = owners.get(&key) else { continue };
+            if !moved.insert(key) || owner == table_id || constraints.contains_key(owner) {
+                continue;
+            }
+            let Some(variant) = constraint_variant_ident(constraint) else { continue };
+            let from_enum = constraint_enum_ident(owner, table_constraints);
+            let to_enum = constraint_enum_ident(table_id, table_constraints);
+            from_pgrpc_arms.push(quote! {
+                super::errors::PgRpcError::#from_enum(super::errors::#from_enum::#variant, db_error) => {
+                    #error_enum_name::#to_enum(super::errors::#to_enum::#variant, db_error)
+                }
+            });
+        }
+    }
+
+    for (table_id, reachable) in constraints {
         let table_name_str = table_id.name();
         let variant_name = constraint_enum_ident(table_id, table_constraints);
 
+        // Which of the table's constraints the item was found to reach. Any
+        // other constraint of the table is the same variant if it is ever
+        // violated; this is what the analysis expects.
+        let names: Vec<String> = reachable
+            .iter()
+            .filter(|constraint| constraint_variant_ident(constraint).is_some())
+            .map(|constraint| match constraint {
+                Constraint::NotNull(nn) => format!("`{}` not null", nn.column),
+                Constraint::Domain(d) => format!("`{}`", d.name),
+                other => format!("`{}`", other.name()),
+            })
+            .unique()
+            .collect();
+        let reaches = if names.is_empty() {
+            quote! {}
+        } else {
+            let doc = format!(" Can violate {}.", names.join(", "));
+            quote! { #[doc = #doc] }
+        };
+
         error_variants.push(quote! {
+            #reaches
             #[error("{} table constraint violation", #table_name_str)]
             #variant_name(super::errors::#variant_name, #[source] tokio_postgres::error::DbError)
         });
@@ -304,19 +358,17 @@ pub fn generate_error_enum(
                 super::errors::PgRpcError::#variant_name(constraint, db_error)
             }
         });
+        from_pgrpc_arms.push(quote! {
+            super::errors::PgRpcError::#variant_name(constraint, db_error) => {
+                #error_enum_name::#variant_name(constraint, db_error)
+            }
+        });
         as_db_error_arms.push(quote! {
             #error_enum_name::#variant_name(_, db_error) => Some(db_error)
         });
     }
 
-    // Arms of `match db_error.code()`: by SQLSTATE, and, inside the JSON-hint
-    // arm, by the name of a typed error (an errors-schema payload).
-    let mut sql_state_arms = Vec::new();
-    let mut typed_error_arms = Vec::new();
-
     let mut handled_variants = BTreeSet::new();
-    let mut sql_state_variants = BTreeSet::new();
-    let mut handled_codes = BTreeSet::new();
     for exception in exceptions {
         let variant_name = exception.rs_name(config);
         let is_new = handled_variants.insert(variant_name.to_string());
@@ -324,7 +376,6 @@ pub fn generate_error_enum(
             PgException::Explicit(sql_state) => {
                 let code = sql_state.code();
                 if is_new {
-                    sql_state_variants.insert(variant_name.to_string());
                     let message = match config.exceptions.get(code) {
                         Some(description) => quote! { #[error(#description)] },
                         None => quote! { #[error("SQL state {}", #code)] },
@@ -338,17 +389,13 @@ pub fn generate_error_enum(
                             super::errors::PgRpcError::#variant_name(db_error)
                         }
                     });
+                    from_pgrpc_arms.push(quote! {
+                        super::errors::PgRpcError::#variant_name(db_error) => {
+                            #error_enum_name::#variant_name(db_error)
+                        }
+                    });
                     as_db_error_arms.push(quote! {
                         #error_enum_name::#variant_name(db_error) => Some(db_error)
-                    });
-                }
-                if sql_state_variants.contains(&variant_name.to_string())
-                    && handled_codes.insert(code.to_string())
-                {
-                    sql_state_arms.push(quote! {
-                        code if code == &tokio_postgres::error::SqlState::from_code(#code) => {
-                            #error_enum_name::#variant_name(db_error.to_owned())
-                        }
                     });
                 }
             }
@@ -372,14 +419,11 @@ pub fn generate_error_enum(
                 as_db_error_arms.push(quote! {
                     #error_enum_name::#variant_name(_, db_error) => Some(db_error)
                 });
-                typed_error_arms.push(quote! {
-                    Some(#error_name_str) => {
-                        if let Ok(payload) = serde_json::from_value(json.clone()) {
-                            #error_enum_name::#variant_name(payload, db_error.to_owned())
-                        } else {
-                            #error_enum_name::Other(super::errors::PgRpcError::Database(e))
-                        }
-                    }
+                from_pgrpc_arms.push(quote! {
+                    super::errors::PgRpcError::CustomError(
+                        super::custom_errors::CustomError::#variant_name(payload),
+                        db_error,
+                    ) => #error_enum_name::#variant_name(payload, db_error)
                 });
             }
         }
@@ -391,31 +435,6 @@ pub fn generate_error_enum(
         Other(super::errors::PgRpcError)
     });
 
-    // Typed errors are identified by the JSON hint, not the SQLSTATE, so that
-    // arm leads: a typed error raised with a mapped SQLSTATE is still the
-    // typed error. Then constraint classes, then SQLSTATE codes.
-    let mut from_postgres_arms = Vec::new();
-    if !typed_error_arms.is_empty() {
-        from_postgres_arms.push(quote! {
-            _code if db_error.hint() == Some("application/json") => {
-                if let Ok(json) = serde_json::from_str::<serde_json::Value>(db_error.message()) {
-                    match json.get("type").and_then(|t| t.as_str()) {
-                        #(#typed_error_arms,)*
-                        _ => #error_enum_name::Other(super::errors::PgRpcError::Database(e))
-                    }
-                } else {
-                    #error_enum_name::Other(super::errors::PgRpcError::Database(e))
-                }
-            }
-        });
-    }
-    from_postgres_arms.extend(constraint_violation_arms(
-        error_enum_name,
-        constraints,
-        table_constraints,
-    ));
-    from_postgres_arms.extend(sql_state_arms);
-
     quote! {
         #[derive(Debug, thiserror::Error)]
         pub enum #error_enum_name {
@@ -424,13 +443,7 @@ pub fn generate_error_enum(
 
         impl From<tokio_postgres::Error> for #error_enum_name {
             fn from(e: tokio_postgres::Error) -> Self {
-                match e.as_db_error() {
-                    Some(db_error) => match db_error.code() {
-                        #(#from_postgres_arms)*
-                        _ => #error_enum_name::Other(super::errors::PgRpcError::Database(e))
-                    },
-                    None => #error_enum_name::Other(super::errors::PgRpcError::Database(e))
-                }
+                super::errors::PgRpcError::from(e).into()
             }
         }
 
@@ -445,7 +458,10 @@ pub fn generate_error_enum(
 
         impl From<super::errors::PgRpcError> for #error_enum_name {
             fn from(err: super::errors::PgRpcError) -> Self {
-                #error_enum_name::Other(err)
+                match err {
+                    #(#from_pgrpc_arms,)*
+                    other => #error_enum_name::Other(other),
+                }
             }
         }
 
@@ -464,6 +480,27 @@ pub fn generate_error_enum(
             }
         }
     }
+}
+
+/// The table a domain CHECK violation is classified as, keyed by (domain
+/// schema, domain, constraint): the first table with a column of the domain,
+/// as in [`constraint_violation_arms`].
+fn domain_check_owners(
+    table_constraints: &BTreeMap<PgId, Vec<Constraint>>,
+) -> BTreeMap<(String, String, String), PgId> {
+    let mut owners = BTreeMap::new();
+    for (table_id, table) in table_constraints {
+        for constraint in table {
+            if let Constraint::Domain(d) = constraint {
+                if let (Some(domain), Some(schema)) = (&d.domain, &d.domain_schema) {
+                    owners
+                        .entry((schema.clone(), domain.clone(), d.name.to_string()))
+                        .or_insert_with(|| table_id.clone());
+                }
+            }
+        }
+    }
+    owners
 }
 
 /// Collects all constraints from all tables and groups them by table
@@ -737,9 +774,79 @@ pub fn generate_unified_error(
 
     let as_db_error_impl = generate_as_db_error_impl(table_constraints, custom_exceptions, config);
 
+    // SQLSTATE -> variant, for every code that has one. Codes sharing a
+    // description share the variant.
+    let mut sql_state_arms = Vec::new();
+    for (code, description) in &config.exceptions {
+        let variant_name = sql_to_rs_ident(description, Pascal);
+        sql_state_arms.push(quote! { #code => PgRpcError::#variant_name });
+    }
+    let mut handled_codes = BTreeSet::new();
+    for exception in custom_exceptions {
+        if let PgException::Explicit(sql_state) = exception {
+            let code = sql_state.code();
+            if !config.exceptions.contains_key(code) && handled_codes.insert(code.to_string()) {
+                let variant_name = exception.rs_name(config);
+                sql_state_arms.push(quote! { #code => PgRpcError::#variant_name });
+            }
+        }
+    }
+    // Typed errors are identified by the JSON hint, not the SQLSTATE, so they
+    // lead: a typed error raised with a mapped SQLSTATE is still the typed
+    // error. Then constraints, then SQLSTATE codes (which also take an
+    // explicit `raise ... using errcode = 'check_violation'`).
+    let typed = if config.errors.is_some() {
+        quote! {
+            if db_error.hint() == Some("application/json") {
+                let custom = serde_json::from_str::<serde_json::Value>(db_error.message())
+                    .ok()
+                    .and_then(|json| super::custom_errors::CustomError::from_json(&json));
+                if let Some(custom) = custom {
+                    return Some(PgRpcError::CustomError(custom, db_error.to_owned()));
+                }
+            }
+        }
+    } else {
+        quote! {}
+    };
+    let constraint_arms = constraint_violation_arms(table_constraints);
+    let classify = quote! {
+        /// What a database error is, when it is one this schema names: a typed
+        /// error, a constraint violation, or a named SQLSTATE.
+        fn classify(db_error: &tokio_postgres::error::DbError) -> Option<PgRpcError> {
+            #typed
+            // Each arm names how to build the error rather than building it.
+            let constraint: Option<fn(tokio_postgres::error::DbError) -> PgRpcError> =
+                match db_error.code() {
+                    #(#constraint_arms)*
+                    _ => None,
+                };
+            let build: fn(tokio_postgres::error::DbError) -> PgRpcError = match constraint {
+                Some(build) => build,
+                None => match db_error.code().code() {
+                    #(#sql_state_arms,)*
+                    _ => return None,
+                },
+            };
+            Some(build(db_error.to_owned()))
+        }
+
+        /// Classifies a failed statement. Every query's error enum goes
+        /// through this, then keeps the variants it lists.
+        impl From<tokio_postgres::Error> for PgRpcError {
+            fn from(e: tokio_postgres::Error) -> Self {
+                match e.as_db_error().and_then(classify) {
+                    Some(err) => err,
+                    None => PgRpcError::Database(e),
+                }
+            }
+        }
+    };
+
     quote! {
         #error_enum_def
 
+        #classify
 
         #as_db_error_impl
     }
@@ -970,21 +1077,17 @@ mod tests {
             (a_other, vec![check("positive")]),
         ]);
 
-        let arms: String = constraint_violation_arms(
-            &quote! { FooError },
-            &table_constraints,
-            &table_constraints,
-        )
+        let arms: String = constraint_violation_arms(&table_constraints)
         .iter()
         .map(|arm| arm.to_string())
         .collect();
 
         assert!(arms.contains("db_error . schema () , db_error . table () , db_error . constraint ()"));
-        assert!(arms.contains(r#"(Some ("a") , Some ("item") , Some ("positive")) => FooError :: ItemConstraint"#));
-        assert!(arms.contains(r#"(Some ("a") , Some ("other") , Some ("positive")) => FooError :: OtherConstraint"#));
+        assert!(arms.contains(r#"(Some ("a") , Some ("item") , Some ("positive")) => Some (| db_error | PgRpcError :: ItemConstraint"#));
+        assert!(arms.contains(r#"(Some ("a") , Some ("other") , Some ("positive")) => Some (| db_error | PgRpcError :: OtherConstraint"#));
         // Only an unambiguous name is also matched on its own (for
         // partitions, which report their own table name).
-        assert!(arms.contains(r#"(_ , _ , Some ("only_item")) => FooError :: ItemConstraint"#));
+        assert!(arms.contains(r#"(_ , _ , Some ("only_item")) => Some (| db_error | PgRpcError :: ItemConstraint"#));
         assert!(!arms.contains(r#"(_ , _ , Some ("positive"))"#));
     }
 
@@ -1024,8 +1127,12 @@ mod tests {
         let at = |needle: &str| code.find(needle).unwrap_or_else(|| panic!("{needle} in {code}"));
         assert!(at("NoDataFound(#[source]") < at("OutOfStock(super::custom_errors::OutOfStock"));
         assert!(at("OutOfStock(super::custom_errors::OutOfStock") < at("M0001(#[source]"));
-        // The JSON-hint arm leads the SQLSTATE arms.
-        assert!(at(r#"db_error.hint()==Some("application/json")"#) < at(r#"from_code("P0002")"#));
+        // The enum classifies nothing itself: it narrows a `PgRpcError`.
+        assert!(!code.contains("db_error.code()"), "{code}");
+        at("super::errors::PgRpcError::from(e).into()");
+        at("super::errors::PgRpcError::NoDataFound(db_error)=>{DoItError::NoDataFound(db_error)}");
+        at("super::custom_errors::CustomError::OutOfStock(payload),db_error,)=>DoItError::OutOfStock(payload,db_error)");
+        at("other=>DoItError::Other(other)");
     }
 
     #[test]
@@ -1042,11 +1149,72 @@ mod tests {
         );
         assert_eq!(code.matches("AppError(#[source]").count(), 1, "{code}");
         assert_eq!(code.matches("DoItError::AppError(db_error)=>Some(db_error)").count(), 1);
-        assert_eq!(code.matches("PgRpcError::AppError(db_error)").count(), 1);
-        // Both SQLSTATEs are still classified as the shared variant, once each.
-        assert_eq!(code.matches(r#"from_code("P0001")"#).count(), 1);
-        assert_eq!(code.matches(r#"from_code("P0002")"#).count(), 1);
+        // Once towards `PgRpcError`, once back.
+        assert_eq!(code.matches("PgRpcError::AppError(db_error)").count(), 2);
         assert_eq!(code.matches("Denied(super::custom_errors::Denied").count(), 1);
-        assert_eq!(code.matches(r#"Some("denied")=>"#).count(), 1);
+        assert_eq!(code.matches("CustomError::Denied(payload)").count(), 2);
+    }
+
+    #[test]
+    fn classification_is_generated_once_for_every_code() {
+        let config = Config {
+            exceptions: [("P0001", "app error"), ("M0001", "app error")]
+                .iter()
+                .map(|(code, description)| (code.to_string(), description.to_string()))
+                .collect(),
+            ..Config::default()
+        };
+        let exceptions = BTreeSet::from([explicit("P0002"), explicit("P0001")]);
+        let a_item = PgId::new(Some(ustr("a")), ustr("item"));
+        let table_constraints = BTreeMap::from([(a_item, vec![check("positive")])]);
+        let code = generate_unified_error(&table_constraints, &exceptions, &config)
+            .to_string()
+            .replace(' ', "");
+        assert!(code.contains("implFrom<tokio_postgres::Error>forPgRpcError"), "{code}");
+        // Both codes sharing a description are classified as its variant.
+        assert!(code.contains(r#""P0001"=>PgRpcError::AppError,"#), "{code}");
+        assert!(code.contains(r#""M0001"=>PgRpcError::AppError,"#), "{code}");
+        assert!(code.contains(r#""P0002"=>PgRpcError::NoDataFound,"#), "{code}");
+        assert!(code.contains(r#"(Some("a"),Some("item"),Some("positive"))=>Some(|db_error|PgRpcError::ItemConstraint"#));
+    }
+
+    fn domain_check(name: &str, domain: &str) -> Constraint {
+        Constraint::Domain(crate::pg_constraint::DomainConstraint {
+            name: ustr(name),
+            domain: Some(domain.to_string()),
+            domain_schema: Some("public".to_string()),
+            column: ustr("id"),
+            comment: None,
+        })
+    }
+
+    #[test]
+    fn a_domain_check_moves_to_the_items_own_table() {
+        let first = PgId::new(Some(ustr("a")), ustr("account"));
+        let second = PgId::new(Some(ustr("a")), ustr("chat"));
+        let table_constraints = BTreeMap::from([
+            (first.clone(), vec![domain_check("valid_id", "id")]),
+            (second.clone(), vec![domain_check("valid_id", "id")]),
+        ]);
+        let narrow = |tables: &[&PgId]| {
+            let constraints: BTreeMap<PgId, Vec<Constraint>> = tables
+                .iter()
+                .map(|id| ((*id).clone(), table_constraints[*id].clone()))
+                .collect();
+            generate_error_enum(
+                &quote! { DoItError },
+                &constraints,
+                &table_constraints,
+                &[],
+                &Config::default(),
+            )
+            .to_string()
+            .replace(' ', "")
+        };
+        // Classified as `account`'s; an item that only writes `chat` gets it as `chat`'s.
+        let moved = "PgRpcError::AccountConstraint(super::errors::AccountConstraint::ValidId,db_error)=>{DoItError::ChatConstraint(super::errors::ChatConstraint::ValidId,db_error)}";
+        assert!(narrow(&[&second]).contains(moved));
+        assert!(!narrow(&[&first]).contains(moved));
+        assert!(!narrow(&[&first, &second]).contains(moved));
     }
 }

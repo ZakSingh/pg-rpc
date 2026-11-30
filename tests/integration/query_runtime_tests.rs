@@ -114,6 +114,24 @@ fn queries_are_values_behind_one_trait() {
                     insert into q.seen values (p_id);
                     return (select label from q.thing where id = p_id);
                 end $$;
+            -- VOLATILE by default, but they only read: reported, not trusted.
+            create function q.peek(p_id int) returns text
+                language plpgsql as $$
+                begin
+                    return lower(q.label_of(p_id));
+                end $$;
+            create function q.peek_deep(p_id int) returns text
+                language sql as $$ select q.peek(p_id) $$;
+            -- Not reported: calls a function that writes; runs dynamic SQL.
+            create function q.peek_then_look(p_id int) returns text
+                language sql as $$ select q.look_at(p_id) $$;
+            create function q.peek_dynamic(p_id int) returns text
+                language plpgsql as $$
+                declare v text;
+                begin
+                    execute 'select label from q.thing where id = $1' into v using p_id;
+                    return v;
+                end $$;
             create view q.labelled as select id, q.label_of(id) as label from q.thing;
             create view q.watched as select id, q.look_at(id) as label from q.thing;
             create view q.rewatched as select * from q.watched;
@@ -146,6 +164,18 @@ fn queries_are_values_behind_one_trait() {
             -- name: looked_at :one
             select q.look_at(:id);
 
+            -- name: peeked :one
+            select q.peek(:id);
+
+            -- name: peeked_deep :one
+            select q.peek_deep(:id);
+
+            -- name: peeked_then_looked :one
+            select q.peek_then_look(:id);
+
+            -- name: peeked_dynamic :one
+            select q.peek_dynamic(:id);
+
             -- name: watched :many
             select id, label from q.watched;
 
@@ -157,6 +187,13 @@ fn queries_are_values_behind_one_trait() {
         "});
 
         let project = generate_project(conn_string, |b| b.queries_config(queries));
+
+        let hints: Vec<String> = pgrpc::read_only::stable_hints()
+            .into_iter()
+            .filter(|name| name.starts_with("q.peek"))
+            .collect();
+        assert_eq!(hints, ["q.peek", "q.peek_deep"]);
+
         run_binary(
             &project,
             conn_string,
@@ -204,6 +241,9 @@ fn queries_are_values_behind_one_trait() {
     assert!(!queries::LockedThing::READ_ONLY);
     assert!(!queries::LookedAt::READ_ONLY);
     assert!(!queries::Watched::READ_ONLY);
+    // A body that only reads is reported, not believed.
+    assert!(!queries::Peeked::READ_ONLY);
+    assert!(!queries::PeekedDeep::READ_ONLY);
     assert!(!queries::Rewatched::READ_ONLY);
 
     // A query's struct takes its name whatever that name is.
@@ -221,6 +261,133 @@ fn queries_are_values_behind_one_trait() {
     client.batch_execute("begin read only").await.expect("begin");
     assert!(run(&queries::LookedAt { id: 1 }, &client).await.is_err());
     client.batch_execute("rollback").await.expect("rollback");
+"#,
+        );
+    });
+}
+
+/// A failed statement is classified once, in `errors`, and each query's enum
+/// keeps the variants it lists. Also here, to share the compile: the label
+/// helpers on enums, and which parameter casts are reported as redundant.
+#[test]
+fn errors_are_classified_once_and_narrowed_per_query() {
+    with_isolated_database_and_container(|client, _container, conn_string| {
+        execute_sql(
+            client,
+            r#"
+            create schema k;
+            create type k.mood as enum ('happy', 'so-so', 'sad');
+            create domain k.code as text check (value ~ '^[a-z]+$');
+            -- Sorts first: a violation of the domain's CHECK is classified as this table's.
+            create table k.first (id int primary key, code k.code);
+            create table k.second (
+                id int primary key,
+                code k.code,
+                qty int not null check (qty > 0),
+                mood k.mood not null default 'happy'
+            );
+            create table k.log (id int primary key);
+            create function k.fail() returns void language plpgsql as
+                $$ begin raise exception 'no' using errcode = 'P0777'; end $$;
+            create function k.check_fail() returns void language plpgsql as
+                $$ begin raise exception 'no' using errcode = 'check_violation'; end $$;
+            "#,
+        )
+        .expect("schema");
+
+        let (_queries_dir, queries) = queries_config(indoc! {"
+            -- name: add_second :exec
+            insert into k.second (id, code, qty) values (:id, :code::text, :qty);
+
+            -- name: add_log :exec
+            insert into k.log (id) values (:id);
+
+            -- name: fail :exec
+            select k.fail();
+
+            -- name: check_fail :exec
+            select k.check_fail();
+
+            -- name: mood_of :opt
+            select mood from k.second where id = :id;
+
+            -- name: cast_plain :opt
+            select qty from k.second where id = :id::int;
+
+            -- name: cast_widens :one
+            select :n::bigint + 1 as n;
+
+            -- name: cast_pair :one
+            select coalesce(:a::int, :b::int) as v;
+
+            -- name: cast_domain :many
+            select id from k.second where code = :code::k.code;
+
+            -- name: cast_limit :many
+            select id from k.second order by id limit :n::int;
+        "});
+
+        let project = generate_project(conn_string, |b| b.queries_config(queries));
+
+        let reported: Vec<(String, String, String)> = pgrpc::annotations::redundant_casts()
+            .into_iter()
+            .filter(|(owner, _, _)| owner.starts_with("query cast_"))
+            .collect();
+        let cast = |owner: &str, param: &str| {
+            (format!("query {owner}"), param.to_string(), "int".to_string())
+        };
+        assert!(reported.contains(&cast("cast_plain", ":id")), "{reported:?}");
+        // One of the two can go, not both.
+        assert!(reported.contains(&cast("cast_pair", ":b")), "{reported:?}");
+        assert_eq!(reported.len(), 2, "{reported:?}");
+
+        run_binary(
+            &project,
+            conn_string,
+            "error_classification",
+            "use test_project::errors::{PgRpcError, SecondConstraint};\nuse test_project::k::Mood;",
+            r#"
+    let add = |id, code, qty| queries::AddSecond { id, code, qty };
+    add(1, Some("abc"), 1).exec(&client).await.expect("insert");
+
+    match add(1, Some("abc"), 1).exec(&client).await {
+        Err(queries::AddSecondError::SecondConstraint(SecondConstraint::PrimaryKey, _)) => {}
+        other => panic!("expected the primary key, got {other:?}"),
+    }
+    match add(2, Some("abc"), 0).exec(&client).await {
+        Err(queries::AddSecondError::SecondConstraint(SecondConstraint::SecondQtyCheck, _)) => {}
+        other => panic!("expected the qty check, got {other:?}"),
+    }
+    // The domain's CHECK does not say which table; it is this query's table's.
+    match add(2, Some("ABC"), 1).exec(&client).await {
+        Err(queries::AddSecondError::SecondConstraint(SecondConstraint::CodeCheck, _)) => {}
+        other => panic!("expected the domain check, got {other:?}"),
+    }
+    // Back in `PgRpcError`, it is still the table's variant.
+    let err = add(1, Some("abc"), 1).exec(&client).await.unwrap_err();
+    assert!(matches!(
+        PgRpcError::from(err),
+        PgRpcError::SecondConstraint(SecondConstraint::PrimaryKey, _)
+    ));
+
+    queries::AddLog { id: 1 }.exec(&client).await.expect("log");
+    assert!(matches!(
+        queries::AddLog { id: 1 }.exec(&client).await,
+        Err(queries::AddLogError::LogConstraint(..))
+    ));
+
+    assert!(matches!(queries::Fail.exec(&client).await, Err(queries::FailError::P0777(_))));
+    // An explicit raise with a constraint class's SQLSTATE names no constraint.
+    assert!(matches!(
+        queries::CheckFail.exec(&client).await,
+        Err(queries::CheckFailError::CheckViolation(_))
+    ));
+
+    assert_eq!(queries::MoodOf { id: 1 }.exec(&client).await.expect("mood"), Some(Mood::Happy));
+    assert_eq!(Mood::ALL, &[Mood::Happy, Mood::SoSo, Mood::Sad]);
+    assert_eq!(Mood::SoSo.as_str(), "so-so");
+    assert_eq!(Mood::from_label("so-so"), Some(Mood::SoSo));
+    assert_eq!(Mood::from_label("So-So"), None);
 "#,
         );
     });

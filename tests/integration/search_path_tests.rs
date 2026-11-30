@@ -158,7 +158,7 @@ fn test_unqualified_relations_follow_the_connections_search_path() {
         // Errors: writing `note` can break `public.widget`'s key, not
         // `app.widget`'s.
         assert!(
-            code.contains("widget_pkey") || code.contains("WidgetPkey"),
+            code.contains("`widget_pkey`"),
             "UpdatePublicWidget should know public.widget's primary key:\n{code}"
         );
         let path_error = {

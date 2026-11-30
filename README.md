@@ -176,7 +176,7 @@ function's signature recompiles its callers and nothing else:
 select api.create_offer(
     p_account_id => :account_id,
     p_price      => :price,
-    p_quantity   => coalesce(:quantity::integer, 1),
+    p_quantity   => coalesce(:quantity, 1),
     p_note       => :note
 );
 ```
@@ -219,7 +219,8 @@ default applies. To let the caller decide, pass a parameter. For an argument who
 default is NULL (`p_note text default null`), passing NULL is the same as leaving it
 out, so a parameter passed straight to it, `p_note => :note`, is an `Option` without
 being told. For any other default, write the fallback in the query,
-`coalesce(:quantity::integer, 1)`; the cast keeps the parameter the argument's type.
+`coalesce(:quantity, 1)`. The parameter takes the fallback's type, so cast it when
+that is not the argument's: `coalesce(:quantity::bigint, 1)`.
 
 The query's struct has one field per parameter, so the arguments are passed by name. A
 nullable parameter is an `Option` field; every field is written out, `None` included.
@@ -304,6 +305,10 @@ derive_more = { version = "2", features = ["full"] }
 functions and queries that use them are skipped, and columns of those types are dropped
 from composites and views, each with a warning naming the object.
 
+A Postgres enum is a Rust enum with, besides the `postgres-types` and serde impls,
+`as_str()` (the label in Postgres), `from_label(&str) -> Option<Self>` and `ALL` (every
+value, in declaration order). `Display` and `FromStr` are left for you to define.
+
 `type_mapping` replaces the Rust type for any Postgres type, by bare name or
 `schema.name`, including the unsupported ones above:
 
@@ -384,7 +389,7 @@ pub enum TaskPayload {
         pub user_id: i32,
         pub email: String,
         pub template_name: String,
-        pub send_at: chrono::DateTime<chrono::Utc>,
+        pub send_at: time::OffsetDateTime,
     },
     
     #[serde(rename = "process_payment")]
@@ -426,7 +431,7 @@ let task = TaskPayload::SendWelcomeEmail {
     user_id: 123,
     email: "user@example.com".to_string(),
     template_name: "welcome".to_string(),
-    send_at: chrono::Utc::now(),
+    send_at: time::OffsetDateTime::now_utc(),
 };
 
 // Serialize for database storage
@@ -603,16 +608,25 @@ SELECT id, name, email FROM users WHERE email = :user_email;
 
 Generates:
 ```rust
-pub async fn get_user_by_email(
-    client: &impl deadpool_postgres::GenericClient,
-    user_email: &str,
-) -> Result<GetUserByEmailRow, GetUserByEmailError>
+pub struct GetUserByEmail<'a> {
+    pub user_email: &'a str,
+}
+// GetUserByEmail { user_email }.exec(&client) -> Result<GetUserByEmailRow, GetUserByEmailError>
 ```
 
 **Parameter types.** A parameter compared with a column (`col = :p`, `col IN (:p, ...)`)
 takes the column's declared type, so a parameter compared with a domain column is the
 domain's Rust type rather than its base type. An explicit cast on the parameter wins over
 that: `email = :p::text` makes it a plain string, and `:p::email` makes it the domain.
+
+A cast that decides nothing is warned about, like a redundant annotation: pgrpc
+prepares the query again without a parameter's casts, and when the statement, the
+parameter types, the result columns and the cardinality all come out the same, the
+parameter has that type anyway (`where id = :id::bigint` on a `bigint` column). A
+parameter is reported only when every cast on it can go, and the parameters reported for
+one query can all be cleaned up together. Casts to a domain (they apply its CHECK) and
+casts with a type modifier (`numeric(10, 2)` rounds) are never reported. The run prints
+the count; `RUST_LOG=pgrpc=warn` lists each with its file and line.
 
 **Positional Parameters:** Use `$1, $2, ...` for PostgreSQL standard syntax:
 
@@ -670,11 +684,8 @@ pub struct GetUserPostsRow {
     pub created_at: Option<time::OffsetDateTime>, // Nullable
 }
 
-pub async fn get_user_posts(
-    client: &impl deadpool_postgres::GenericClient,
-) -> Result<Vec<GetUserPostsRow>, GetUserPostsError> {
-    // Generated implementation
-}
+pub struct GetUserPosts;
+// GetUserPosts.exec(&client) -> Result<Vec<GetUserPostsRow>, GetUserPostsError>
 ```
 
 ### Generated Code
@@ -686,27 +697,39 @@ For each query, PgRPC generates:
    - Fields with proper nullability from analysis
    - `TryFrom<tokio_postgres::Row>` implementation
 
-2. **Async Function**:
-   - Named after the query in snake_case
-   - Accepts `&impl deadpool_postgres::GenericClient`
-   - Type-safe parameters
+2. **Query struct** (see [Usage](#usage)):
+   - Named after the query in PascalCase, one public field per parameter
+   - `exec` accepts `&impl deadpool_postgres::GenericClient`
    - Appropriate return type based on query type
    - SQL included in doc comments
 
 **Example Generated Code** (abridged) for `-- name: GetAuthor :opt`:
 
 ```rust
-/// Query: GetAuthor
-pub async fn get_author(
-    client: &impl deadpool_postgres::GenericClient,
-    author_id: i32,
-) -> Result<Option<GetAuthorRow>, GetAuthorError> {
-    // prepares (cached) and runs the statement, then decodes the row by column name
+/// The query `GetAuthor`, run with `exec`.
+pub struct GetAuthor {
+    pub author_id: i32,
+}
+impl GetAuthor {
+    pub async fn exec(
+        &self,
+        client: &impl deadpool_postgres::GenericClient,
+    ) -> Result<Option<GetAuthorRow>, GetAuthorError> {
+        // prepares (cached) and runs the statement, then decodes the row by column name
+    }
 }
 ```
 
 Each query gets its own error enum (`GetAuthorError`) carrying the constraint and
 SQLSTATE variants the statement can raise, plus `Other(PgRpcError)`.
+
+A failed statement is classified once, by `PgRpcError`'s `From<tokio_postgres::Error>` in
+the `errors` module, which knows every constraint, SQLSTATE and typed error of the
+schema. A query's enum then keeps what it lists: a `PgRpcError` variant the query has
+becomes the query's variant of the same name, and anything else stays inside `Other` as
+the classified `PgRpcError` (`Other(PgRpcError::Database(..))` only for an error the
+schema has no name for). Converting a query's error to `PgRpcError` gives the same
+variant back.
 
 ### Column groups
 
@@ -813,269 +836,17 @@ A query is `READ_ONLY` when all of this holds:
   produce a value (`random()`, `clock_timestamp()`, `gen_random_uuid()`) do not count;
 - the same goes for the definition of every view it reads, at any depth.
 
+A function left `VOLATILE` that only reads is the usual reason a plain read is not
+`READ_ONLY`. pgrpc does not take a body's word for it, but it does look: when a query is
+held back by a function whose body, and everything it calls, has no DML, dynamic SQL,
+row lock or volatile call, the run names the function so that you can declare it
+`STABLE` (Postgres then rejects a write in it, should the guess be wrong).
+
 Anything the analysis cannot see through is `false`: a function it cannot find, a query
 that does not parse. Functions behind operators, casts and row-level-security policies
 are not looked at. A replica also lags the primary, which no analysis of the statement
 knows about: a read that must see the caller's own write belongs on the primary whatever
 its `READ_ONLY` says. Run with `RUST_LOG=pgrpc=debug` to see why a query is not read-only.
-
-### Benefits
-
-- **Type Safety**: All task payloads are strongly typed with compile-time validation
-- **Automatic Serialization**: Built-in serde support for JSON serialization/deserialization
-- **PostgreSQL Integration**: Leverages PostgreSQL's type system for schema validation
-- **Easy Evolution**: Add new task types by creating new composite types
-- **Tagged Unions**: Serde's tagged union format for efficient JSON representation
-- **Flexible Configuration**: Customize table and column names to match existing systems
-
-## SQL Query Files
-
-PgRPC generates type-safe Rust code directly from SQL query files, similar to [sqlc](https://sqlc.dev/) for Go. This allows you to write SQL queries in `.sql` files and automatically generate Rust code with proper nullability analysis.
-
-### Setup
-
-1. **Create SQL query files with annotations:**
-
-```sql
--- queries/authors.sql
-
--- name: GetAuthor :one
-SELECT * FROM authors WHERE id = :author_id LIMIT 1;
-
--- name: ListAuthors :many
-SELECT * FROM authors ORDER BY name;
-
--- name: CreateAuthor :one
-INSERT INTO authors (name, bio)
-VALUES (:name, :bio)
-RETURNING *;
-
--- name: UpdateAuthor :exec
-UPDATE authors
-SET name = :name, bio = :bio
-WHERE id = :author_id;
-
--- name: DeleteAuthor :execrows
-DELETE FROM authors WHERE id = :author_id;
-```
-
-2. **Point the builder at them:**
-
-```rust
-.query_path("queries/**/*.sql")  // glob pattern for SQL files
-```
-
-### Query Annotations
-
-**Format:** `-- name: QueryName :type`
-
-**Query Types:**
-- `:one` - Returns `Result<T, Error>`; exactly one row is expected. No row is an error
-  (`PgRpcError::NoRows`, reachable through the query error enum's `Other` variant), not a panic.
-- `:opt` - Returns `Result<Option<T>, Error>` for zero-or-one row queries
-- `:many` - Returns `Result<Vec<T>, Error>` for multiple row queries
-- `:exec` - Returns `Result<(), Error>` for commands with no return value
-- `:execrows` - Returns `Result<u64, Error>` for commands returning affected row count
-
-The `:type` is optional. Without it the cardinality is inferred from the query, and
-anything unproven is `:many`:
-
-- A statement without a result is `:exec`: DML without `RETURNING`, `select f(...)` of a
-  function that returns `void`, a `call` of a procedure without `OUT` parameters.
-- An aggregate without `GROUP BY`, a single-row `INSERT ... RETURNING`, and
-  `select ... from f(...)` of a function that does not return a set are `:one`. So are
-  such sources combined with nothing that can drop the row: cross joins, and `LEFT JOIN`s
-  to at most one row.
-- A query is `:opt` when every table it reads is down to one row: a primary key or
-  unique constraint of the table is pinned, by a parameter or literal, or by a column
-  of a table that is itself down to one row (through `ON`, `USING` or `WHERE`). The
-  condition of a `LEFT JOIN` counts for its right side only. A subquery or CTE that
-  returns at most one row is one row, and a view is when the columns pinned on it are
-  a key of what its definition reads. `GROUP BY` keys that all have one value make one
-  group. `UPDATE` / `DELETE ... RETURNING` is `:opt` when the target's key is pinned,
-  and `INSERT ... SELECT ... RETURNING` when the `SELECT` is.
-
-The inference never claims fewer rows than the query can return (partial unique indexes,
-`OR` between different key values, window functions, set-returning functions, `RIGHT`
-and `FULL` joins all fall back to `:many`).
-
-A query name may be defined only once across all query files; a duplicate is a generation
-error listing every definition.
-
-**Other annotations** (comment lines above the query):
-- `-- @pgrpc_not_null(col1, col2)` - assert result columns NOT NULL where the analysis
-  cannot prove it. Naming a column that is not in the result is an error. A warning is
-  logged if the column provably comes from the nullable side of an outer join, or if
-  the analysis already proves it NOT NULL (the annotation is redundant).
-- `-- @pgrpc_nullable(param1, param2)` - make parameters `Option<T>`. Naming something
-  that is not a `:parameter` of the query is an error. Not needed, and warned about as
-  redundant, for a parameter that is already inferred nullable: one written to a
-  nullable column, tested with `IS NULL`, given a fallback with `coalesce`, or passed
-  straight to a function argument whose default is NULL.
-
-### Parameter Syntax
-
-**Named Parameters (Recommended):** Use `:param_name` for explicit parameter names:
-
-```sql
--- name: GetUserByEmail :one
-SELECT id, name, email FROM users WHERE email = :user_email;
-```
-
-Generates:
-```rust
-pub async fn get_user_by_email(
-    client: &impl deadpool_postgres::GenericClient,
-    user_email: &str,
-) -> Result<GetUserByEmailRow, GetUserByEmailError>
-```
-
-**Parameter types.** A parameter compared with a column (`col = :p`, `col IN (:p, ...)`)
-takes the column's declared type, so a parameter compared with a domain column is the
-domain's Rust type rather than its base type. An explicit cast on the parameter wins over
-that: `email = :p::text` makes it a plain string, and `:p::email` makes it the domain.
-
-**Positional Parameters:** Use `$1, $2, ...` for PostgreSQL standard syntax:
-
-```sql
--- name: UpdateUser :exec
-UPDATE users SET name = $1 WHERE id = $2;
-```
-
-Parameter names will be inferred from context or use `param_1`, `param_2` as fallbacks.
-
-Parameters are found by tokenizing the query, so a `:word` inside a string literal
-(`to_char(ts, 'HH24:MI:SS')`), a comment, or an array slice (`arr[1:n]`) is left alone. To
-use a parameter as a slice bound, parenthesize it: `arr[1:(:n)]`. Mixing named and
-positional parameters so that they land on the same `$N` is an error.
-
-### Nullability Analysis
-
-**Key Feature:** PgRPC applies its powerful nullability analysis to query results, including:
-
-- **Base Table Constraints:** NOT NULL constraints from table definitions
-- **JOIN Analysis:** LEFT/RIGHT/FULL JOINs make columns nullable
-- **View Analysis:** Queries referencing views inherit their nullability
-- **Expression Analysis:** COALESCE, CASE, aggregate functions, etc.
-- **Composite Attribute Projections:** `(p.col).attr` is non-null when `col` is NOT NULL
-  and the composite's attribute is proven non-null (see
-  [Nullability and CHECK constraints](#nullability-and-check-constraints))
-
-**Example:**
-
-Given this view:
-```sql
-CREATE VIEW user_posts AS
-SELECT
-    u.id,
-    u.name,      -- NOT NULL in users table
-    p.title,     -- Can be NULL (LEFT JOIN + no constraint)
-    p.created_at
-FROM users u
-LEFT JOIN posts p ON u.id = p.user_id;
-```
-
-Query:
-```sql
--- name: GetUserPosts :many
-SELECT id, name, title, created_at FROM user_posts;
-```
-
-Generated code with **accurate nullability**:
-```rust
-#[derive(Debug, Clone)]
-pub struct GetUserPostsRow {
-    pub id: i32,
-    pub name: String,              // NOT NULL (analyzed from base table)
-    pub title: Option<String>,     // Nullable (LEFT JOIN + no constraint)
-    pub created_at: Option<time::OffsetDateTime>, // Nullable
-}
-
-pub async fn get_user_posts(
-    client: &impl deadpool_postgres::GenericClient,
-) -> Result<Vec<GetUserPostsRow>, GetUserPostsError> {
-    // Generated implementation
-}
-```
-
-### Generated Code
-
-For each query, PgRPC generates:
-
-1. **Row Struct** (for `:one`, `:opt` and `:many` queries returning more than one column):
-   - Named after the query (e.g., `GetAuthorRow`)
-   - Fields with proper nullability from analysis
-   - `TryFrom<tokio_postgres::Row>` implementation
-
-2. **Async Function**:
-   - Named after the query in snake_case
-   - Accepts `&impl deadpool_postgres::GenericClient`
-   - Type-safe parameters
-   - Appropriate return type based on query type
-   - SQL included in doc comments
-
-**Example Generated Code** (abridged) for `-- name: GetAuthor :opt`:
-
-```rust
-/// Query: GetAuthor
-pub async fn get_author(
-    client: &impl deadpool_postgres::GenericClient,
-    author_id: i32,
-) -> Result<Option<GetAuthorRow>, GetAuthorError> {
-    // prepares (cached) and runs the statement, then decodes the row by column name
-}
-```
-
-Each query gets its own error enum (`GetAuthorError`) carrying the constraint and
-SQLSTATE variants the statement can raise, plus `Other(PgRpcError)`.
-
-### Column groups
-
-Result columns named `{prefix}__{field}` (double underscore) are grouped into a nested
-struct. This works for query rows and views:
-
-```sql
-select i.title,
-       p.name as product__name,
-       p.msrp as product__msrp
-from item i
-left join product p using (product_id)
-```
-
-```rust
-pub struct ItemRow {
-    pub title: String,
-    pub product: Option<ItemRowProduct>,  // None when the LEFT JOIN finds no row
-}
-
-pub struct ItemRowProduct {
-    pub name: String,            // NOT NULL on product
-    pub msrp: Option<Decimal>,   // nullable on product
-}
-```
-
-The group is `Option<Struct>` when its columns come from the nullable side of an outer
-join; inside the struct, fields keep the nullability of their base table.
-
-### Usage
-
-```rust
-use crate::generated::queries;
-
-// :opt
-if let Some(author) = queries::get_author(&client, 123).await? {
-    println!("Author: {}", author.name);
-}
-
-// :many
-for author in queries::list_authors(&client).await? {
-    println!("{}: {}", author.id, author.name);
-}
-
-// :execrows
-let deleted = queries::delete_author(&client, 123).await?;
-println!("Deleted {} rows", deleted);
-```
 
 ### Benefits
 
@@ -1220,6 +991,13 @@ The statement-level rules:
 
 Exception handlers are not modelled: an error a function catches still appears
 on its enum.
+
+What the rules decide is which *tables* a query's enum has a variant for; the
+variant's doc comment lists the constraints the query was found to reach. The variant
+itself carries the table's whole constraint enum, so a violation of any constraint of a
+listed table arrives as that table's variant, reached or not. A domain's CHECK is
+reported by Postgres without a table: it arrives as the variant of the first of the
+query's tables that has a column of the domain.
 
 Because the analysis over-approximates, a helper used by many functions makes
 its callers' error enums larger. Errors raised from dynamic SQL (a `raise`

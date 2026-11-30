@@ -62,8 +62,9 @@ fn test_error_enum_generation() {
         assert!(errors_content.contains("AccountConstraint(AccountConstraint"));
         assert!(errors_content.contains("PostConstraint(PostConstraint"));
 
-        // From implementation no longer exists on PgRpcError (moved to function-specific errors)
-        assert!(!errors_content.contains("impl From<tokio_postgres::Error> for PgRpcError"));
+        // Failures are classified once, here; the per-query enums narrow the result.
+        assert!(errors_content.contains("impl From<tokio_postgres::Error> for PgRpcError"));
+        assert!(errors_content.contains("UNIQUE_VIOLATION"));
     });
 }
 
@@ -111,12 +112,11 @@ fn test_function_specific_error_enums() {
             "Should have Other variant wrapping PgRpcError"
         );
 
-        // Function error enums should have constraint-specific handling
+        // They classify nothing themselves: they narrow a `PgRpcError`.
         assert!(
-            api_content.contains("UNIQUE_VIOLATION")
-                || api_content.contains("CHECK_VIOLATION")
-                || api_content.contains("Other(super::errors::PgRpcError::Database(e))"),
-            "Should have constraint handling or database error fallback"
+            api_content.contains("super::errors::PgRpcError::from(e).into()")
+                && !api_content.contains("UNIQUE_VIOLATION"),
+            "Should narrow the shared classification"
         );
     });
 }
@@ -520,14 +520,11 @@ fn enum_block<'a>(src: &'a str, name: &str) -> &'a str {
     &src[start..end]
 }
 
-/// The `impl From<tokio_postgres::Error> for <name>` block of a prettified
-/// file: the constraint names a function's errors are matched against.
+/// The error enum `<name>` of a prettified file, for the constraints it was
+/// found to reach: each table variant's doc comment lists them, the name in
+/// backticks.
 fn from_impl<'a>(src: &'a str, name: &str) -> &'a str {
-    let start = src
-        .find(&format!("impl From<tokio_postgres::Error> for {name} {{"))
-        .unwrap_or_else(|| panic!("From impl for {name} not found"));
-    let end = src[start..].find("\n}\n").unwrap() + start;
-    &src[start..end]
+    enum_block(src, name)
 }
 
 #[test]
@@ -541,7 +538,7 @@ fn partitioned_table_is_analyzed_with_its_partitions() {
         // A duplicate key is reported as `event_2024_pkey` on `event_2024`.
         assert!(add_event.contains("Event2024Constraint("), "{add_event}");
         assert!(
-            from_impl(&api, "AddEventError").contains("\"event_2024_pkey\""),
+            from_impl(&api, "AddEventError").contains("`event_2024_pkey`"),
             "partition primary key arm"
         );
         assert!(errors.contains("pub enum Event2024Constraint"), "{errors}");
@@ -560,14 +557,14 @@ fn partial_and_expression_unique_indexes_get_variants() {
 
         let create = from_impl(&api, "CreateAccountError");
         for name in ["member_live_email", "member_lower_email", "member_not_ancient"] {
-            assert!(create.contains(&format!("\"{name}\"")), "{name} missing: {create}");
+            assert!(create.contains(&format!("`{name}`")), "{name} missing: {create}");
         }
 
         // Un-deleting writes only `deleted_at`, which neither index lists as
         // a column, and can still collide.
         let restore = from_impl(&api, "RestoreAccountError");
         for name in ["member_live_email", "member_lower_email"] {
-            assert!(restore.contains(&format!("\"{name}\"")), "{name} missing: {restore}");
+            assert!(restore.contains(&format!("`{name}`")), "{name} missing: {restore}");
         }
     });
 }
@@ -580,26 +577,26 @@ fn statement_shapes_reach_the_right_constraints() {
         // INSERT: constraints on defaulted columns apply.
         let add_item = from_impl(&api, "AddItemError");
         for name in ["item_sku_key", "item_qty_nonneg", "item_label_present"] {
-            assert!(add_item.contains(&format!("\"{name}\"")), "{name} missing: {add_item}");
+            assert!(add_item.contains(&format!("`{name}`")), "{name} missing: {add_item}");
         }
 
         // ON CONFLICT (sku) absorbs the sku key; DO UPDATE SET qty checks qty.
         let upsert = from_impl(&api, "UpsertItemError");
-        assert!(upsert.contains("\"item_qty_nonneg\""), "{upsert}");
-        assert!(!upsert.contains("\"item_sku_key\""), "{upsert}");
+        assert!(upsert.contains("`item_qty_nonneg`"), "{upsert}");
+        assert!(!upsert.contains("`item_sku_key`"), "{upsert}");
 
         // MERGE writes its target.
         let merge = from_impl(&api, "MergeItemsError");
         for name in ["item_sku_key", "item_qty_nonneg"] {
-            assert!(merge.contains(&format!("\"{name}\"")), "{name} missing: {merge}");
+            assert!(merge.contains(&format!("`{name}`")), "{name} missing: {merge}");
         }
 
         // UPDATE through a view: `code` is `item.sku`.
         let recode = enum_block(&api, "RecodeStockedItemError");
         assert!(recode.contains("ItemConstraint("), "{recode}");
         let recode = from_impl(&api, "RecodeStockedItemError");
-        assert!(recode.contains("\"item_sku_key\""), "{recode}");
-        assert!(!recode.contains("\"item_qty_nonneg\""), "{recode}");
+        assert!(recode.contains("`item_sku_key`"), "{recode}");
+        assert!(!recode.contains("`item_qty_nonneg`"), "{recode}");
 
         // EXECUTE ... INTO STRICT and ASSERT.
         let lookup = enum_block(&api, "DynamicLookupError");
@@ -629,7 +626,7 @@ fn referential_actions_are_followed() {
 
         let arms = from_impl(&api, "DeleteParentError");
         for name in ["grandchild_child_id_fkey", "memo_orphans_negative"] {
-            assert!(arms.contains(&format!("\"{name}\"")), "{name} missing: {arms}");
+            assert!(arms.contains(&format!("`{name}`")), "{name} missing: {arms}");
         }
 
         // ON UPDATE CASCADE rewrites child.parent_id, firing its UPDATE trigger.

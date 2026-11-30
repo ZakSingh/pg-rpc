@@ -1456,6 +1456,26 @@ fn pg_enum(
         pub enum #rs_enum_name {
             #(#rs_variants),*
         }
+
+        impl #rs_enum_name {
+            /// Every value, in the order the type declares its labels.
+            pub const ALL: &'static [Self] = &[#(Self::#variant_idents),*];
+
+            /// The value's label in Postgres.
+            pub const fn as_str(&self) -> &'static str {
+                match *self {
+                    #(Self::#variant_idents => #variants,)*
+                }
+            }
+
+            /// The value with this Postgres label, if there is one.
+            pub fn from_label(label: &str) -> Option<Self> {
+                match label {
+                    #(#variants => Some(Self::#variant_idents),)*
+                    _ => None,
+                }
+            }
+        }
     }
 }
 

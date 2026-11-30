@@ -248,9 +248,9 @@ fn callee_errors_surface_on_callers() {
         assert!(via_assign.contains("WidgetConstraint("), "{via_assign}");
         assert!(via_assign.contains("P0404("), "{via_assign}");
 
-        // The From<tokio_postgres::Error> arms name the callee's constraints.
-        assert!(api.contains("\"widget_name_key\""), "unique constraint arm");
-        assert!(api.contains("\"widget_qty_positive\""), "check constraint arm");
+        // The variant lists the callee's constraints.
+        assert!(via_perform.contains("`widget_name_key`"), "unique constraint: {via_perform}");
+        assert!(via_perform.contains("`widget_qty_positive`"), "check constraint: {via_perform}");
 
         // A helper that raises a parameterised ERRCODE adds nothing static.
         let via_dynamic = enum_block(&api, "ViaDynamicError");
@@ -293,7 +293,7 @@ fn callee_errors_surface_on_callers() {
             !delete_widget.contains("WidgetConstraint("),
             "a delete cannot violate the deleted table's own constraints: {delete_widget}"
         );
-        assert!(api.contains("\"widget_log_widget_id_fkey\""), "fk arm");
+        assert!(delete_widget.contains("`widget_log_widget_id_fkey`"), "fk: {delete_widget}");
 
         // The constraint enum for the helper's table is still emitted into
         // errors.rs so the variants have something to refer to.
@@ -344,7 +344,7 @@ fn query_files_follow_calls_too() {
             assert!(block.contains("WidgetConstraint("), "{name}: {block}");
             assert!(block.contains("P0404("), "{name}: {block}");
         }
-        assert!(queries.contains("\"widget_name_key\""), "unique constraint arm");
+        assert!(queries.contains("`widget_name_key`"), "unique constraint");
 
         let dynamic = enum_block(&queries, "RaiseDynamicallyError");
         assert!(!dynamic.contains("PCode("), "{dynamic}");
