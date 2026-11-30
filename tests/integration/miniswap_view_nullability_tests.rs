@@ -18,9 +18,7 @@ fn test_miniswap_view_nullability_inference() {
 
         pgrpc::PgrpcBuilder::new()
             .connection_string(conn_string)
-            .schema("miniswap_test")
             .output_path(output_path)
-            .infer_view_nullability(true)
             .build()
             .expect("Should generate code");
 
@@ -321,9 +319,7 @@ fn test_composite_type_nullability() {
 
         pgrpc::PgrpcBuilder::new()
             .connection_string(conn_string)
-            .schema("composite_test")
             .output_path(output_path)
-            .infer_view_nullability(true)
             .build()
             .expect("Should generate code");
 
@@ -400,9 +396,7 @@ fn test_inner_join_table_reference() {
 
         pgrpc::PgrpcBuilder::new()
             .connection_string(conn_string)
-            .schema("join_test")
             .output_path(output_path)
-            .infer_view_nullability(true)
             .build()
             .expect("Should generate code");
 
@@ -465,9 +459,7 @@ fn test_left_join_table_reference() {
 
         pgrpc::PgrpcBuilder::new()
             .connection_string(conn_string)
-            .schema("left_join_test")
             .output_path(output_path)
-            .infer_view_nullability(true)
             .build()
             .expect("Should generate code");
 
@@ -548,9 +540,7 @@ fn test_null_comparison_behavior() {
 
         pgrpc::PgrpcBuilder::new()
             .connection_string(conn_string)
-            .schema("null_comparison_test")
             .output_path(output_path)
-            .infer_view_nullability(true)
             .build()
             .expect("Should generate code");
 
@@ -663,9 +653,7 @@ fn test_star_expansion_nullability() {
 
         pgrpc::PgrpcBuilder::new()
             .connection_string(conn_string)
-            .schema("star_test")
             .output_path(output_path)
-            .infer_view_nullability(true)
             .build()
             .expect("Should generate code");
 
@@ -814,9 +802,7 @@ fn test_view_referencing_other_views() {
 
         pgrpc::PgrpcBuilder::new()
             .connection_string(conn_string)
-            .schema("view_ref_test")
             .output_path(output_path)
-            .infer_view_nullability(true)
             .build()
             .expect("Should generate code");
 

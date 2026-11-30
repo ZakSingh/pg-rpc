@@ -44,7 +44,7 @@ fn optional_view_group_with_non_json_first_column() {
 
         let (_queries_dir, queries) =
             queries_config("-- name: items :many\nselect vg.items();\n");
-        let project = generate_project(conn_string, |b| b.schema("vg").queries_config(queries));
+        let project = generate_project(conn_string, |b| b.queries_config(queries));
         run_binary(
             &project,
             conn_string,

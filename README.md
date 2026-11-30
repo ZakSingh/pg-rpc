@@ -7,54 +7,30 @@ function's errors, types and nullability with it.
 
 ## Installation
 
-### As a CLI tool
-```bash
-cargo install --path .
-```
+pgrpc is a library: a small binary of your own (or a build script) configures a
+`PgrpcBuilder` and runs it.
 
-### As a library
-Add to your `Cargo.toml`:
 ```toml
 [dependencies]
-pgrpc = { path = "path/to/pgrpc" }
-
-# Or for build script usage:
-[build-dependencies]
-pgrpc = { path = "path/to/pgrpc" }
+pgrpc = { git = "https://github.com/ZakSingh/pg-rpc.git" }
 ```
 
 ## Usage
 
-### CLI Usage
+```rust
+use pgrpc::PgrpcBuilder;
 
-Create a `pgrpc.toml` configuration file:
-```toml
-connection_string = "postgres://postgres:postgres@localhost:5432/mydb"
-output_path = "src/generated"  # Optional - directory for generated files
-schemas = ["public", "api"]
-
-[queries]
-paths = ["sql/queries/**/*.sql"]
-
-[types]
-ltree = "String"
-
-[exceptions]
-P0001 = "Custom application error"
-
-[task_queue]
-schema = "tasks"
-task_name_column = "task_name"
-payload_column = "payload"
-```
-
-Then run:
-```bash
-# Uses output_path from config file
-pgrpc_cli -c pgrpc.toml
-
-# Or override the output path
-pgrpc_cli -c pgrpc.toml -o src/custom_path/
+fn main() -> Result<(), Box<dyn std::error::Error>> {
+    PgrpcBuilder::new()
+        .connection_string("postgres://postgres:postgres@localhost:5432/mydb")
+        .query_path("sql/queries/**/*.sql")
+        .type_mapping("ltree", "String")
+        .exception("P0001", "Custom application error")
+        .enable_task_queue("tasks")
+        .output_path("src/generated")
+        .build()?;
+    Ok(())
+}
 ```
 
 This will create a module per schema for its types, and a `queries` module, with a file
@@ -77,49 +53,11 @@ Each directory belongs to pgrpc: a `.rs` file in one that the current run did no
 produce (its type or query was removed or renamed) is deleted. Ignore or commit the
 whole output directory, not just `*.rs` at its top level.
 
-### Library Usage
-
-#### In build.rs
-```rust
-use pgrpc::PgrpcBuilder;
-
-fn main() -> Result<(), Box<dyn std::error::Error>> {
-    let out_dir = std::env::var("OUT_DIR")?;
-    
-    PgrpcBuilder::from_config_file("pgrpc.toml")?
-        .output_path(format!("{}/pgrpc", out_dir))
-        .build()?;
-    
-    println!("cargo:rerun-if-changed=pgrpc.toml");
-    Ok(())
-}
-```
-
-#### Programmatic Usage
-```rust
-use pgrpc::PgrpcBuilder;
-
-// Load from config file (uses output_path from config if specified)
-PgrpcBuilder::from_config_file("pgrpc.toml")?
-    .build()?;
-
-// Or configure programmatically
-PgrpcBuilder::new()
-    .connection_string("postgres://postgres:postgres@localhost:5432/mydb")
-    .schema("public")
-    .schema("api")
-    .query_path("sql/queries/**/*.sql")
-    .type_mapping("ltree", "String")
-    .exception("P0001", "Custom error")
-    .output_path("src/generated")
-    .build()?;
-```
-
 ### Using Generated Code
 
 ```rust
-// Include the generated module
-include!(concat!(env!("OUT_DIR"), "/pgrpc/mod.rs"));
+mod generated;
+use generated::queries;
 
 // `-- name: account_by_email :opt` in a query file
 let account = queries::account_by_email(&client, email).await?;
@@ -144,53 +82,51 @@ recompiling more than it has to:
 
 ## Configuration reference
 
-All keys of `pgrpc.toml` (each has a matching `PgrpcBuilder` method). Unknown keys are
-rejected, so a typo fails loudly instead of being ignored.
+Everything is set through `PgrpcBuilder`.
 
-| Key | Default | Meaning |
+| Method | Default | Meaning |
 |---|---|---|
 | `connection_string` | `DATABASE_URL` env var | Database to introspect |
-| `output_path` | required (or `-o`) | Directory for the generated files |
-| `schemas` | required | Schemas whose types are generated: their views, and every type in the signature of one of their functions. (A type a query uses is generated wherever it lives.) Every user schema is still *analyzed*, so calls into helpers elsewhere are followed |
-| `infer_view_nullability` | `true` | Infer NOT NULL for view columns, query results, and the `OUT` columns and return values of `LANGUAGE sql` functions |
-| `disable_deserialize` | `[]` | `"schema.type"` names that should not derive `serde::Deserialize` |
-| `strict_domains` | `[]` | `"schema.domain"` names generated as validated newtypes (see [Strict domain types](#strict-domain-types)) |
-| `builders` | `[]` | `"schema.type"` names of composite types and views that also derive `bon::Builder` |
-| `[types]` | | Map a Postgres type name to a Rust type path, e.g. `ltree = "String"` |
-| `[exceptions]` | | Name a SQLSTATE: `P0001 = "Custom application error"` |
-| `[queries] paths` | | Glob patterns of SQL query files (see [SQL Query Files](#sql-query-files)) |
-| `query_builders` | `[]` | Glob patterns of query files whose functions take their parameters by name: `f().id(1).exec(client)` |
-| `[task_queue]` | | `schema`, `task_name_column`, `payload_column`, optional `table_schema`/`table_name` (see [Task Queue Integration](#task-queue-integration)) |
-| `[errors]` | | `schema` and optional `raise_function` (see [Typed errors](#typed-errors)) |
-| `[[query_targets]]` | | `paths`, `output_path`, `types`: query files generated into another crate (see [Query targets](#query-targets)) |
-| `[tracing] enabled` | `false` | Wrap generated functions in `tracing` spans named `queries.name`. Arguments are never recorded. Requires `tracing = "0.1"` |
+| `output_path` | required | Directory for the generated files |
+| `query_path` | | Glob pattern of SQL query files; may be repeated (see [SQL Query Files](#sql-query-files)) |
+| `query_target` | | Query files generated into another crate (see [Query targets](#query-targets)) |
+| `query_builders` | | Glob patterns of query files whose functions take their parameters by name: `f().id(1).exec(client)` |
+| `type_mapping` | | Map a Postgres type name to a Rust type path: `("ltree", "String")` |
+| `exception` | | Name a SQLSTATE: `("P0001", "Custom application error")` |
+| `disable_deserialize` | | A `"schema.type"` that should not derive `serde::Deserialize` |
+| `strict_domain` | | A `"schema.domain"` generated as a validated newtype (see [Strict domain types](#strict-domain-types)) |
+| `builder_type` | | A `"schema.type"` composite type or view that also derives `bon::Builder` |
+| `enable_task_queue` | off | Schema of the task payload types; `task_queue_table_schema`, `task_queue_table_name`, `task_queue_task_name_column` and `task_queue_payload_column` override the `mq.task` / `task_name` / `payload` defaults (see [Task Queue Integration](#task-queue-integration)) |
+| `enable_errors` | off | Schema of the typed error payloads; `raise_function` overrides `core.raise_error` (see [Typed errors](#typed-errors)) |
+| `enable_tracing` | `false` | Wrap generated functions in `tracing` spans named `queries.name`. Arguments are never recorded. Requires `tracing = "0.1"` |
 
-A schema module exists for the schema's types: a schema in `schemas` that has none
-(functions only, say) gets no module.
+There is no list of schemas to generate. A type is generated when something uses it: every
+view's row type, every type a query takes or returns (wherever it lives), and the task and
+error payload types. Each schema that has such a type gets a module.
 
 A schema whose module name collides with a module pgrpc generates itself (`errors`,
 `nullable`, `composite`, `schema_cache`, `tsvector`, `datetime_serde`, and `tasks` /
 `queries` / `custom_errors` when those features are on) is rejected, as are two schemas
-that map to the same module name. The generated modules refer to each other as
-`super::<module>`, so keep them together in one directory.
+that map to the same module name. The errors and tasks schemas are the exception: their
+payload types live in `custom_errors` and `tasks`. The generated modules refer to each
+other as `super::<module>`, so keep them together in one directory.
 
 ### Query targets
 
-Every query in `[queries] paths` is generated into the main output. In a workspace where
+Every query matched by `query_path` is generated into the main output. In a workspace where
 that lives in a shared `db` crate, editing any query recompiles `db` and then every crate
 that depends on it. A query target generates a set of query files somewhere else
 instead, normally inside the one crate that calls them:
 
-```toml
-output_path = "crates/db/src/generated"
-
-[queries]
-paths = ["crates/db/sql/queries/**/*.sql"]   # shared queries, optional
-
-[[query_targets]]
-paths = ["crates/web/sql/**/*.sql"]
-output_path = "crates/web/src/generated"
-types = "db::generated"                      # the main output, as `web` names it
+```rust
+PgrpcBuilder::new()
+    .output_path("crates/db/src/generated")
+    .query_path("crates/db/sql/queries/**/*.sql")   // shared queries, optional
+    .query_target(
+        ["crates/web/sql/**/*.sql"],
+        "crates/web/src/generated",
+        "db::generated",                            // the main output, as `web` names it
+    )
 ```
 
 ```rust
@@ -203,7 +139,7 @@ The target directory gets a `mod.rs`, `queries.rs` and `queries/`. Its functions
 types, errors and helpers of the main output through `types`; nothing is duplicated. A
 type that only a target's query uses is still generated in the main output. Query names
 are unique across the main output and all targets, and a file matched both by
-`[queries] paths` and by a target goes to the target.
+`query_path` and by a target goes to the target.
 
 The target's crate needs the dependencies the generated functions are written against,
 the same ones the main output's crate has: `tokio-postgres`, `postgres-types`,
@@ -211,7 +147,7 @@ the same ones the main output's crate has: `tokio-postgres`, `postgres-types`,
 and `tracing` its queries use.
 
 Paths are relative to the directory pgrpc runs in. One run writes the main output and
-every target, so run it as a step of its own (the CLI, or a small binary calling
+every target, so run it as a step of its own (a small binary calling
 `PgrpcBuilder`) rather than from the build script of the crate holding the main output:
 Cargo recompiles a crate whenever its build script re-runs, whether or not the script
 changed any file, and that would bring back the rebuild the target avoids.
@@ -278,12 +214,12 @@ same as leaving it out. For any other default, write the fallback in the query,
 `coalesce(:quantity::integer, 1)`; the cast keeps the parameter the argument's type.
 
 **Parameters by name.** A function with a dozen arguments is not something to call by
-position. List the query files in `query_builders` and their functions are `bon`
+position. Pass the query files to `query_builders` and their functions are `bon`
 builders (the crate needs `bon = "3"`), in which a nullable parameter can simply be left
 out:
 
-```toml
-query_builders = ["crates/*/sql/queries/api/*.sql"]
+```rust
+.query_builders(["crates/*/sql/queries/api/*.sql"])
 ```
 
 ```rust
@@ -312,8 +248,8 @@ query file):
 The rule for the two forms: bare means "this object", a list names its children.
 
 Annotations state facts about the database that pgrpc cannot see for itself.
-Preferences about the generated Rust (`strict_domains`, `builders`,
-`disable_deserialize`, `[types]`) live in the config instead.
+Preferences about the generated Rust (`strict_domain`, `builder_type`,
+`disable_deserialize`, `type_mapping`) are set on the builder instead.
 
 Annotations are checked. Generation fails, listing every problem and where it
 is, on a tag that is unknown (`@pgrpc_not_nul`), malformed, on an object where it
@@ -351,7 +287,7 @@ derive_more = { version = "2", features = ["full"] }
 # only if used by your schema:
 # postgis-butmaintained = "0.12"   # geometry / geography
 # pgvector = { version = "0.4", features = ["postgres"] }
-# tracing = "0.1"                  # with [tracing] enabled = true
+# tracing = "0.1"                  # with enable_tracing(true)
 ```
 
 ### Type support
@@ -363,12 +299,11 @@ derive_more = { version = "2", features = ["full"] }
 functions and queries that use them are skipped, and columns of those types are dropped
 from composites and views, each with a warning naming the object.
 
-`[types]` replaces the Rust type for any Postgres type, by bare name or `schema.name`,
-including the unsupported ones above:
+`type_mapping` replaces the Rust type for any Postgres type, by bare name or
+`schema.name`, including the unsupported ones above:
 
-```toml
-[types]
-macaddr = "crate::net::Mac"
+```rust
+.type_mapping("macaddr", "crate::net::Mac")
 ```
 
 The Rust type must implement `FromSql`/`ToSql` for that Postgres type, plus `Clone`,
@@ -413,15 +348,11 @@ CREATE TYPE tasks.resize_image AS (
 );
 ```
 
-3. **Configure task queue in `pgrpc.toml`:**
-```toml
-[task_queue]
-schema = "tasks"                # Schema containing task composite types
-table_schema = "mq"             # Schema containing the task queue table (optional, defaults to "mq")
-table_name = "task"             # Name of the task queue table (optional, defaults to "task") 
-task_name_column = "task_name"  # Column name for task type identifier
-payload_column = "payload"      # Column name for task payload data
+3. **Enable the task queue on the builder:**
+```rust
+.enable_task_queue("tasks")   // schema containing the task composite types
 ```
+The task table defaults to `mq.task`, with `task_name` and `payload` columns.
 
 4. **Create your message queue table:**
 ```sql
@@ -536,13 +467,12 @@ match task {
 
 You can customize the table location and column names as needed:
 
-```toml
-[task_queue]
-schema = "task_types"           # Schema for composite types
-table_schema = "queue"          # Schema for the task table  
-table_name = "jobs"             # Custom table name
-task_name_column = "job_type"   # Custom column name for task type
-payload_column = "data"         # Custom column name for payload
+```rust
+.enable_task_queue("task_types")           // schema for composite types
+.task_queue_table_schema("queue")          // schema for the task table
+.task_queue_table_name("jobs")             // custom table name
+.task_queue_task_name_column("job_type")   // custom column name for task type
+.task_queue_payload_column("data")         // custom column name for payload
 ```
 
 This configuration works with:
@@ -603,11 +533,10 @@ WHERE id = :author_id;
 DELETE FROM authors WHERE id = :author_id;
 ```
 
-2. **Configure in `pgrpc.toml`:**
+2. **Point the builder at them:**
 
-```toml
-[queries]
-paths = ["queries/**/*.sql"]  # Glob patterns for SQL files
+```rust
+.query_path("queries/**/*.sql")  // glob pattern for SQL files
 ```
 
 ### Query Annotations
@@ -884,9 +813,8 @@ composite, changes it and writes it back clears the new attribute.
 
 ## Error analysis scope
 
-Every PL/pgSQL and SQL function in every user schema is introspected, whatever
-`schemas` lists, so that the error analysis of a query can see through the calls
-it makes:
+Every PL/pgSQL and SQL function in every user schema is introspected, so that the
+error analysis of a query can see through the calls it makes:
 
 ```sql
 create function core.reserve_stock(p_listing_id int, p_qty int) returns void
@@ -989,9 +917,9 @@ to the constraint's single column; `@pgrpc_field(name)` overrides it and
 a constraint without the tag is untouched.
 
 Every per-table constraint enum gets `name()` (the Postgres constraint name,
-also what `Display` prints), `message()`, `field()` and `user_message()`. For
-violations that reached you without a typed variant, every generated error
-enum, and a bare `DbError` destructured out of one, has `user_message()`. It
+also what `Display` prints). The message is on the error: every generated error
+enum, and a bare `DbError` destructured out of one, has `user_message()`,
+whether or not the violation got a typed variant. It
 looks the message up by the schema, table (or domain) and constraint names on
 the `DbError`, or for a typed error by the `@pgrpc_message` on its payload
 type (see below):
@@ -1018,7 +946,7 @@ Postgres; they already report `column()`.
 ## Typed errors
 
 A plain `RAISE ... USING ERRCODE = 'M0422'` surfaces as a variant carrying the
-`DbError`, named after the `[exceptions]` entry for the code if there is one,
+`DbError`, named after the `exception` given for the code if there is one,
 otherwise the standard condition name (`UniqueViolation`, `NoDataFound`), and
 otherwise the raw code (`M0422`). `select ... into strict` contributes
 `NoDataFound` and `TooManyRows`. For errors that need structured data, put
@@ -1026,14 +954,8 @@ composite types in an errors schema and enable it:
 
 ```rust
 PgrpcBuilder::new()
-    .enable_errors("errors")   // schema holding the payload types;
-                               // raise helper defaults to core.raise_error
-```
-
-```toml
-[errors]
-schema = "errors"
-raise_function = "core.raise_error"
+    .enable_errors("errors")              // schema holding the payload types
+    .raise_function("core.raise_error")   // the default
 ```
 
 ```sql
@@ -1166,11 +1088,10 @@ pub struct Zip(pub String);
 
 Nothing stops Rust code from constructing or deserializing a value that violates
 the domain's CHECK constraint — `Zip("not a zip".into())` compiles fine. Mark a
-domain "strict" in `pgrpc.toml` (or via `PgrpcBuilder::strict_domain`) to opt into
-validation:
+domain "strict" with `PgrpcBuilder::strict_domain` to opt into validation:
 
-```toml
-strict_domains = ["public.zip"]
+```rust
+.strict_domain("public.zip")
 ```
 
 This changes the generated type to:

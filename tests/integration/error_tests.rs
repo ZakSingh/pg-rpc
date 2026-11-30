@@ -15,8 +15,6 @@ fn setup_generated_code(conn_string: &str) -> TempDir {
     PgrpcBuilder::new()
         .connection_string(conn_string)
         .output_path(output_path)
-        .schema("public")
-        .schema("api")
         .build()
         .expect("Code generation should succeed");
 
@@ -34,8 +32,6 @@ fn generate_account_query(conn_string: &str) -> String {
     PgrpcBuilder::new()
         .connection_string(conn_string)
         .output_path(temp_dir.path())
-        .schema("public")
-        .schema("api")
         .queries_config(queries)
         .build()
         .expect("Code generation should succeed");
@@ -128,7 +124,7 @@ fn test_function_specific_error_enums() {
 #[test]
 fn test_generated_code_compiles() {
     with_isolated_database_and_container(|_client, _container, conn_string| {
-        let project = create_test_cargo_project(conn_string, vec!["public", "api"]);
+        let project = create_test_cargo_project(conn_string);
         assert_compilation_success(compile_project(project.path()));
     });
 }
@@ -257,15 +253,13 @@ fn test_database_error_fallback() {
 #[test]
 fn test_custom_exception_ergonomics() {
     with_isolated_database_and_container(|_client, _container, conn_string| {
-        let _temp_dir = create_test_cargo_project(conn_string, vec!["public", "api"]);
+        let _temp_dir = create_test_cargo_project(conn_string);
         let project_dir = _temp_dir.path();
 
         // Generate with custom exceptions using the builder API
         PgrpcBuilder::new()
             .connection_string(conn_string)
             .output_path(project_dir.join("src/generated"))
-            .schema("public")
-            .schema("api")
             .exception("P0001", "Custom application error")
             .exception("P0002", "Invalid user input")
             .exception("P0003", "Business rule violation")
@@ -282,11 +276,6 @@ fn test_custom_exception_ergonomics() {
         );
         assert!(errors_content
             .contains("BusinessRuleViolation(#[source] tokio_postgres::error::DbError)"));
-
-        // Check that is_* helper methods are generated for custom exceptions
-        assert!(errors_content.contains("is_custom_application_error"));
-        assert!(errors_content.contains("is_invalid_user_input"));
-        assert!(errors_content.contains("is_business_rule_violation"));
 
         // Check that AsDbError trait is implemented
         assert!(errors_content.contains("impl AsDbError for PgRpcError"));
@@ -512,7 +501,6 @@ fn generate_shop(client: &mut Client, conn_string: &str) -> (String, String) {
     let output_path = temp_dir.path().join("generated");
     PgrpcBuilder::new()
         .connection_string(conn_string)
-        .schema("shop_api")
         .queries_config(queries)
         .output_path(&output_path)
         .build()

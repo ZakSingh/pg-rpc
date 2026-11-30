@@ -155,7 +155,6 @@ fn test_custom_error_types() {
 
         pgrpc::PgrpcBuilder::new()
             .connection_string(conn_string)
-            .schema("core")
             .enable_errors("errors")
             .queries_config(queries)
             .output_path(output_path)
@@ -347,8 +346,7 @@ select api.insert_item(:image);
         // Generate into a compilable project so the variant shapes are checked
         // by rustc, not just by substring.
         let project = create_test_cargo_project_with(conn_string, |b| {
-            b.schema("core")
-                .schema("api")
+            b
                 .enable_errors("errors")
                 .queries_config(pgrpc::QueriesConfig {
                     paths: vec![queries_path.to_string_lossy().to_string()],
@@ -484,7 +482,6 @@ fn test_raise_helper_detection_and_payload_struct_shape() {
         let output_path = temp_dir.path();
         pgrpc::PgrpcBuilder::new()
             .connection_string(conn_string)
-            .schema("app")
             .enable_errors("errors")
             .queries_config(queries)
             .output_path(output_path)

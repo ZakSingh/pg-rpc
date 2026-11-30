@@ -11,8 +11,7 @@
 //! often wraps subexpressions in extra parens. We accept those normalizations.
 //!
 //! This is intentionally a pattern-matcher, not a theorem prover — anything we
-//! don't recognize is silently dropped, mirroring the philosophy of
-//! [`crate::parse_check_enum`].
+//! don't recognize is silently dropped.
 
 use crate::check_expr::{is_equality_op, parse_check_expr, string_literal};
 use pg_query::protobuf::{AExprKind, BoolExprType, NullTestType};
@@ -497,7 +496,7 @@ mod tests {
 
     #[test]
     fn ignores_in_list_checks() {
-        // These are the existing parse_check_enum domain; not our concern.
+        // A value list says nothing about which columns are NULL.
         assert!(parse_check_as_facts("CHECK (status IN ('a', 'b', 'c'))").is_empty());
     }
 

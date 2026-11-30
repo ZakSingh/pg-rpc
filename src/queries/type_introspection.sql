@@ -67,20 +67,7 @@ with recursive type_tree as (
                from pg_class c
                where c.relname = t.typname 
                  and c.relnamespace = t.typnamespace
-           ) end                                       as relkind,
-           -- Get view definition if it's a view
-           case when t.typtype = 'c' and exists (
-               select 1 
-               from pg_class c 
-               where c.relname = t.typname 
-                 and c.relnamespace = t.typnamespace 
-                 and c.relkind in ('v', 'm')
-           ) then (
-               select pg_get_viewdef(c.oid)
-               from pg_class c 
-               where c.relname = t.typname 
-                 and c.relnamespace = t.typnamespace
-           ) end                                                      as view_definition
+           ) end                                       as relkind
     from pg_type t
              join pg_namespace n on t.typnamespace = n.oid
     where t.oid = any ($1)
@@ -155,20 +142,7 @@ with recursive type_tree as (
                from pg_class c
                where c.relname = t.typname 
                  and c.relnamespace = t.typnamespace
-           ) end                                       as relkind,
-           -- Get view definition if it's a view
-           case when t.typtype = 'c' and exists (
-               select 1 
-               from pg_class c 
-               where c.relname = t.typname 
-                 and c.relnamespace = t.typnamespace 
-                 and c.relkind in ('v', 'm')
-           ) then (
-               select pg_get_viewdef(c.oid)
-               from pg_class c 
-               where c.relname = t.typname 
-                 and c.relnamespace = t.typnamespace
-           ) end                                                      as view_definition
+           ) end                                       as relkind
     from type_tree tt
              cross join lateral (
                  -- collect child type OIDs from already-fetched columns
@@ -200,6 +174,5 @@ select distinct on (oid) oid,
                          composite_field_nullables,
                          type_comment,
                          composite_field_comments,
-                         relkind,
-                         view_definition
+                         relkind
 from type_tree;

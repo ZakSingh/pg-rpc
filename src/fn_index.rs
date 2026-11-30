@@ -18,15 +18,12 @@ const FUNCTION_INTROSPECTION_QUERY: &str =
 
 /// Every PL/pgSQL and SQL function in every user schema, keyed by OID.
 ///
-/// The whole database is indexed so that error analysis can follow calls from
-/// a generated function into helpers in other schemas (see [`Self::follow_calls`]).
-/// Rust code is only emitted for the schemas listed in the config; anything
-/// that feeds generated output must iterate [`Self::codegen_fns`] rather than
-/// the raw map.
+/// The whole database is indexed: a query may call any function, and error
+/// analysis follows calls from there into helpers in other schemas (see
+/// [`Self::follow_calls`]). No Rust is generated for a function itself.
 #[derive(Debug)]
 pub struct FunctionIndex {
     fns: BTreeMap<OID, PgFn>,
-    codegen_schemas: BTreeSet<String>,
     /// `(schema, name)` -> OID, for resolving calls by name.
     by_name: HashMap<(String, String), OID>,
     /// The connection's effective search path (`current_schemas(true)`), used
@@ -55,7 +52,6 @@ impl FunctionIndex {
     pub fn new(
         db: &mut Client,
         rel_index: &RelIndex,
-        codegen_schemas: &[String],
         errors_config: Option<&crate::config::ErrorsConfig>,
     ) -> anyhow::Result<Self> {
         let search_path: Vec<String> = db
@@ -77,18 +73,11 @@ impl FunctionIndex {
             let schema: String = row.try_get("schema_name")?;
             let name: String = row.try_get("function_name")?;
             let kept: String = row.try_get("identity_args")?;
-            let message = format!(
+            log::debug!(
                 "{schema}.{name} has {overloads} overloads; only {schema}.{name}({kept}) is used, \
                  the other {} skipped (overloads are not supported)",
                 overloads - 1
             );
-            // Outside the codegen schemas the function only matters for
-            // following calls, which is not worth a warning.
-            if codegen_schemas.contains(&schema) {
-                log::warn!("{message}");
-            } else {
-                log::debug!("{message}");
-            }
         }
 
         let fns = fn_rows
@@ -106,7 +95,6 @@ impl FunctionIndex {
         let by_name = name_map(&fns);
         let mut index = Self {
             fns,
-            codegen_schemas: codegen_schemas.iter().cloned().collect(),
             by_name,
             search_path,
         };
@@ -116,12 +104,11 @@ impl FunctionIndex {
 
     /// Build an index from already-analyzed functions (tests).
     #[cfg(test)]
-    pub fn from_fns(fns: impl IntoIterator<Item = PgFn>, codegen_schemas: &[&str]) -> Self {
+    pub fn from_fns(fns: impl IntoIterator<Item = PgFn>) -> Self {
         let fns: BTreeMap<OID, PgFn> = fns.into_iter().map(|f| (f.oid, f)).collect();
         let by_name = name_map(&fns);
         Self {
             fns,
-            codegen_schemas: codegen_schemas.iter().map(|s| s.to_string()).collect(),
             by_name,
             search_path: vec!["public".to_string()],
         }
@@ -162,34 +149,6 @@ impl FunctionIndex {
             return Some(f.return_type_oid);
         }
         f.out_args.iter().find(|a| a.name == column).map(|a| a.type_oid)
-    }
-
-    /// Whether Rust code is generated for this function.
-    pub fn is_codegen(&self, f: &PgFn) -> bool {
-        self.codegen_schemas.contains(&f.schema)
-    }
-
-    /// Functions in the configured codegen schemas: the ones that get Rust
-    /// bindings, error enums and whose types are emitted.
-    pub fn codegen_fns(&self) -> impl Iterator<Item = &PgFn> {
-        self.fns.values().filter(move |f| self.is_codegen(f))
-    }
-
-    fn codegen_fns_mut(&mut self) -> impl Iterator<Item = &mut PgFn> {
-        let Self {
-            fns,
-            codegen_schemas,
-            ..
-        } = self;
-        fns.values_mut()
-            .filter(move |f| codegen_schemas.contains(&f.schema))
-    }
-
-    /// Type OIDs referenced by the signatures of codegen functions. Helpers in
-    /// other schemas are deliberately excluded: their types are not emitted,
-    /// and an exotic type used only by a helper must not fail the build.
-    pub fn get_type_oids(&self) -> Vec<OID> {
-        self.codegen_fns().flat_map(|f| f.ty_oids()).collect()
     }
 
     /// Union every function's callees' exceptions and DML targets into the
@@ -312,7 +271,7 @@ impl FunctionIndex {
         let mut analyzed_count = 0;
         let mut error_count = 0;
 
-        for pg_fn in self.codegen_fns_mut() {
+        for pg_fn in self.fns.values_mut() {
             // Only SQL language functions: nothing is inferred from PL/pgSQL
             if !pg_fn.is_sql() {
                 continue;

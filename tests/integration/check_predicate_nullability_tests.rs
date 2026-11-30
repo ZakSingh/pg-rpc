@@ -61,9 +61,7 @@ fn generate_queries_rs(conn_string: &str, sql: &str) -> String {
     let output_dir = temp_dir.path().join("generated");
     let builder = PgrpcBuilder::new()
         .connection_string(conn_string)
-        .schema("public")
         .output_path(&output_dir)
-        .infer_view_nullability(true)
         .queries_config(QueriesConfig {
             paths: vec![sql_file_path.to_string_lossy().to_string()],
         });

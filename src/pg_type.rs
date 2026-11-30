@@ -34,20 +34,12 @@ pub enum PgType {
         fields: Vec<PgField>,
         comment: Option<String>,
         relkind: Option<String>,
-        view_definition: Option<String>,
     },
     Enum {
         schema: String,
         name: String,
         variants: Vec<String>,
         comment: Option<String>,
-    },
-    /// Enum type inferred from a CHECK constraint (e.g., `status IN ('a', 'b', 'c')`)
-    CheckInferredEnum {
-        schema: String,
-        name: String,
-        variants: Vec<String>,
-        constraint_name: String,
     },
     Domain {
         schema: String,
@@ -375,7 +367,6 @@ impl PgType {
         match self {
             PgType::Composite { schema, .. } => schema,
             PgType::Enum { schema, .. } => schema,
-            PgType::CheckInferredEnum { schema, .. } => schema,
             PgType::Array { schema, .. } => schema,
             PgType::Domain { schema, .. } => schema,
             _ => "pg_catalog",
@@ -387,7 +378,6 @@ impl PgType {
         match self {
             PgType::Composite { name, .. } => name,
             PgType::Enum { name, .. } => name,
-            PgType::CheckInferredEnum { name, .. } => name,
             PgType::Domain { name, .. } => name,
             PgType::Unsupported { name } => name,
             PgType::Mapped { name, .. } => name,
@@ -448,8 +438,7 @@ impl PgType {
             // User-defined types live in their schema's module.
             PgType::Domain { schema, name, .. }
             | PgType::Composite { schema, name, .. }
-            | PgType::Enum { schema, name, .. }
-            | PgType::CheckInferredEnum { schema, name, .. } => {
+            | PgType::Enum { schema, name, .. } => {
                 let schema_mod = schema_mod_ident(schema);
                 let type_name = sql_to_rs_ident(name, CaseType::Pascal);
                 schemas.insert(schema_mod.to_string());
@@ -920,7 +909,6 @@ impl TryFrom<Row> for PgType {
                     .ok()
                     .flatten()
                     .map(|v| v as u8 as char);
-                let view_definition: Option<String> = t.try_get("view_definition").ok().flatten();
 
                 // composite_field_names is NULL when the composite type has no fields
                 let field_names: Vec<&str> = t
@@ -949,7 +937,6 @@ impl TryFrom<Row> for PgType {
                         comment,
                         fields: vec![],
                         relkind: relkind.map(|c| c.to_string()),
-                        view_definition,
                     }
                 } else {
                     // Type-level `@pgrpc_not_null(a, b)` / `(*)`
@@ -982,7 +969,6 @@ impl TryFrom<Row> for PgType {
                         })
                         .collect(),
                         relkind: relkind.map(|c| c.to_string()),
-                        view_definition,
                     }
                 }
             }
@@ -1223,12 +1209,6 @@ impl ToRust for PgType {
                 variants,
                 ..
             } => pg_enum(schema, name, comment, variants, config),
-            PgType::CheckInferredEnum {
-                name,
-                schema,
-                variants,
-                constraint_name,
-            } => check_inferred_enum(schema, name, variants, constraint_name, config),
             // Skip base types like i32/i64 as they are already-defined primitives
             PgType::Int32
             | PgType::Int64
@@ -1456,118 +1436,6 @@ fn pg_enum(
         #[postgres(name = #name, allow_mismatch)]
         pub enum #rs_enum_name {
             #(#rs_variants),*
-        }
-    }
-}
-
-/// An enum inferred from a `CHECK (col IN (...))` constraint on a text column.
-fn check_inferred_enum(
-    schema: &str,
-    name: &str,
-    variants: &[String],
-    constraint_name: &str,
-    config: &Config,
-) -> TokenStream {
-    let rs_enum_name = sql_to_rs_ident(name, CaseType::Pascal);
-    let variant_idents =
-        unique_rs_idents(variants.iter().map(String::as_str), CaseType::Pascal);
-    let rs_variants: Vec<TokenStream> = variants
-        .iter()
-        .zip(&variant_idents)
-        .map(|(sql_variant, rs_variant)| {
-            quote! {
-                #[serde(rename = #sql_variant)]
-                #rs_variant
-            }
-        })
-        .collect();
-
-    // Generate FromSql match arms
-    let from_sql_arms: Vec<TokenStream> = variants
-        .iter()
-        .zip(&variant_idents)
-        .map(|(sql_variant, rs_variant)| {
-            quote! {
-                #sql_variant => Ok(Self::#rs_variant)
-            }
-        })
-        .collect();
-
-    // Generate ToSql match arms
-    let to_sql_arms: Vec<TokenStream> = variants
-        .iter()
-        .zip(&variant_idents)
-        .map(|(sql_variant, rs_variant)| {
-            quote! {
-                Self::#rs_variant => #sql_variant
-            }
-        })
-        .collect();
-
-    let deserialize_derive = if config.should_disable_deserialize(schema, name) {
-        quote! {}
-    } else {
-        quote! { serde::Deserialize, }
-    };
-
-    let doc_comment = format!(
-        "Enum inferred from CHECK constraint `{}`",
-        constraint_name
-    );
-
-    quote! {
-        #[doc = #doc_comment]
-        #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, #deserialize_derive serde::Serialize)]
-        pub enum #rs_enum_name {
-            #(#rs_variants),*
-        }
-
-        impl<'a> postgres_types::FromSql<'a> for #rs_enum_name {
-            fn from_sql(
-                _ty: &postgres_types::Type,
-                raw: &'a [u8],
-            ) -> std::result::Result<Self, Box<dyn std::error::Error + Sync + Send>> {
-                let s = std::str::from_utf8(raw)?;
-                match s {
-                    #(#from_sql_arms,)*
-                    other => Err(format!("Invalid {} value: {}", #name, other).into()),
-                }
-            }
-
-            fn accepts(ty: &postgres_types::Type) -> bool {
-                matches!(
-                    *ty,
-                    postgres_types::Type::TEXT
-                        | postgres_types::Type::VARCHAR
-                        | postgres_types::Type::BPCHAR
-                )
-            }
-        }
-
-        impl postgres_types::ToSql for #rs_enum_name {
-            fn to_sql(
-                &self,
-                _ty: &postgres_types::Type,
-                out: &mut postgres_types::private::BytesMut,
-            ) -> std::result::Result<postgres_types::IsNull, Box<dyn std::error::Error + Sync + Send>>
-            {
-                let s = match self {
-                    #(#to_sql_arms,)*
-                };
-                out.extend_from_slice(s.as_bytes());
-                Ok(postgres_types::IsNull::No)
-            }
-
-            fn accepts(ty: &postgres_types::Type) -> bool {
-                matches!(
-                    *ty,
-                    postgres_types::Type::TEXT
-                        | postgres_types::Type::VARCHAR
-                        | postgres_types::Type::BPCHAR
-                )
-            }
-
-            postgres_types::to_sql_checked!();
         }
     }
 }

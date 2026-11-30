@@ -69,7 +69,7 @@ fn tsvector_and_tsquery_round_trip() {
         let query_file = queries.paths[0].clone();
 
         let project = generate_project(conn_string, |b| {
-            b.schema("ts")
+            b
                 .queries_config(queries)
                 .query_builders([query_file])
         });

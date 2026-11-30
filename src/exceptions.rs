@@ -105,7 +105,7 @@ pub fn extract_custom_errors_from_queries(
     queries: &[ParseResult],
     errors_config: &ErrorsConfig,
 ) -> BTreeSet<String> {
-    let raise_function = RaiseFunction::new(errors_config.get_raise_function());
+    let raise_function = RaiseFunction::new(&errors_config.raise_function);
     let errors_schema = errors_config.schema.as_str();
     let mut custom_errors = BTreeSet::new();
 
@@ -481,7 +481,7 @@ mod test {
     fn errors_config(raise_function: &str) -> ErrorsConfig {
         ErrorsConfig {
             schema: "errors".to_string(),
-            raise_function: Some(raise_function.to_string()),
+            raise_function: raise_function.to_string(),
         }
     }
 
@@ -624,7 +624,7 @@ mod test {
 
         let errors_config = ErrorsConfig {
             schema: "errors".to_string(),
-            raise_function: Some("core.raise_error".to_string()),
+            raise_function: "core.raise_error".to_string(),
         };
 
         let (_sql_states, custom_errors) =
@@ -661,7 +661,7 @@ mod test {
 
         let errors_config = ErrorsConfig {
             schema: "errors".to_string(),
-            raise_function: Some("core.raise_error".to_string()),
+            raise_function: "core.raise_error".to_string(),
         };
 
         let (sql_states, _custom_errors) =
@@ -693,7 +693,7 @@ mod test {
 
         let errors_config = ErrorsConfig {
             schema: "errors".to_string(),
-            raise_function: Some("core.raise_error".to_string()),
+            raise_function: "core.raise_error".to_string(),
         };
 
         let (_sql_states, custom_errors) =
@@ -724,7 +724,7 @@ mod test {
 
         let errors_config = ErrorsConfig {
             schema: "errors".to_string(),
-            raise_function: Some("my_app.throw_error".to_string()),
+            raise_function: "my_app.throw_error".to_string(),
         };
 
         let (_sql_states, custom_errors) =

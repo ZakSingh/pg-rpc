@@ -9,12 +9,11 @@ use tempfile::TempDir;
 
 /// Generate `queries` against `schema`; returns the output directory and the
 /// prettified queries module.
-fn generate_queries(conn_string: &str, schema: &str, queries: &str) -> (TempDir, String) {
+fn generate_queries(conn_string: &str, queries: &str) -> (TempDir, String) {
     let (_queries_dir, config) = queries_config(queries);
     let out = TempDir::new().expect("Should create temp directory");
     pgrpc::PgrpcBuilder::new()
         .connection_string(conn_string)
-        .schema(schema)
         .queries_config(config)
         .output_path(out.path())
         .build()
@@ -106,7 +105,6 @@ fn test_sql_language_function_parsing() {
         // One query per function: SQL functions are analyzed like PL/pgSQL ones.
         let (_out, generated) = generate_queries(
             _conn_string,
-            "test_sql",
             indoc! {"
                 -- name: get_user_by_email :many
                 select id, name from test_sql.get_user_by_email(:email);
@@ -220,7 +218,6 @@ fn test_sql_function_with_triggers() {
 
         let (_out, generated) = generate_queries(
             _conn_string,
-            "test_triggers",
             indoc! {"
                 -- name: delete_user :one
                 select test_triggers.delete_user(:id);
@@ -325,7 +322,6 @@ fn test_sql_function_constraint_exceptions() {
 
         let (out, generated) = generate_queries(
             conn_string,
-            "test_constraints",
             indoc! {"
                 -- name: create_user :one
                 select test_constraints.create_user(:email, :name, :age);
@@ -475,7 +471,6 @@ fn test_sql_function_nullability_inference() {
 
         let (_out, content) = generate_queries(
             conn_string,
-            "nullability_test",
             indoc! {"
                 -- name: get_user_info :many
                 select user_id, email, age from nullability_test.get_user_info(:user_id);

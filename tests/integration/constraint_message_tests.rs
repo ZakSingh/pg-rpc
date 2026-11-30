@@ -88,29 +88,20 @@ fn constraint_messages_are_generated_and_compile() {
             select msg_api.create_submission(:title, :token, :postcode);
         "});
         let project = create_test_cargo_project_with(conn_string, |b| {
-            b.schema("msg_api").queries_config(queries)
+            b.queries_config(queries)
         });
         let generated = project.path().join("src").join("generated");
         let errors = read_pretty(generated.join("errors.rs"));
         let errors_c = compact(&errors);
 
-        // Accessors on the per-table enum.
+        // The per-table enum knows its constraints' Postgres names.
         for expected in [
             "SubmissionConstraint::TitleLength => \"title_length\"",
-            "SubmissionConstraint::TitleLength => Some(\"Title must be 60 characters or fewer\")",
-            "SubmissionConstraint::TokenFollowsGrading => Some(\"A token can only be assigned once the piece is graded\")",
-            "SubmissionConstraint::SubmissionTokenKey => Some(\"That token isn't valid, it's taken\")",
-            // field(): single column, explicit override, explicit none
-            "SubmissionConstraint::TitleLength => Some(\"title\")",
-            "SubmissionConstraint::SubmissionTokenKey => Some(\"token_code\")",
-            "SubmissionConstraint::TokenFollowsGrading => None",
-            // untagged FK has no message, but still has a field (its one column)
-            "SubmissionConstraint::SubmissionAccountIdFkey => None",
-            "SubmissionConstraint::SubmissionAccountIdFkey => Some(\"account_id\")",
             "SubmissionConstraint::PrimaryKey => \"submission_pkey\"",
         ] {
             assert!(errors_c.contains(&compact(expected)), "missing {expected}\n{errors}");
         }
+        assert!(!errors_c.contains("pubfnfield"), "{errors}");
 
         // Display prints the Postgres name now.
         assert!(errors_c.contains(&compact("f.write_str(self.name())")), "{errors}");

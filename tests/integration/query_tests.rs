@@ -300,7 +300,6 @@ DELETE FROM users WHERE id = :user_id;
 
         let mut builder = PgrpcBuilder::new()
             .connection_string(conn_string)
-            .schema("public")
             .output_path(&output_dir);
 
         // Add queries config
@@ -433,9 +432,7 @@ SELECT user_id, username, post_id, title FROM user_posts WHERE user_id = :user_i
 
         let mut builder = PgrpcBuilder::new()
             .connection_string(conn_string)
-            .schema("public")
-            .output_path(&output_dir)
-            .infer_view_nullability(true); // Enable nullability inference
+            .output_path(&output_dir);
 
         builder = builder.queries_config(pgrpc::QueriesConfig {
             paths: vec![sql_file_path.to_string_lossy().to_string()],
@@ -486,9 +483,7 @@ SELECT id, username, COALESCE(bio, 'No bio') as bio FROM users WHERE id = :user_
 
         let mut builder = PgrpcBuilder::new()
             .connection_string(conn_string)
-            .schema("public")
-            .output_path(&output_dir)
-            .infer_view_nullability(true);
+            .output_path(&output_dir);
 
         builder = builder.queries_config(pgrpc::QueriesConfig {
             paths: vec![sql_file_path.to_string_lossy().to_string()],
@@ -532,7 +527,6 @@ fn test_multiple_query_files() {
 
         let mut builder = PgrpcBuilder::new()
             .connection_string(conn_string)
-            .schema("public")
             .output_path(&output_dir);
 
         builder = builder.queries_config(pgrpc::QueriesConfig {
@@ -611,7 +605,6 @@ WHERE p.id = $1;
 
         let mut builder = PgrpcBuilder::new()
             .connection_string(conn_string)
-            .schema("public")
             .output_path(&output_dir);
 
         builder = builder.queries_config(pgrpc::QueriesConfig {
@@ -697,7 +690,6 @@ RETURNING message_id, account_id, item_id, content, created_at, updated_at;
 
         let mut builder = PgrpcBuilder::new()
             .connection_string(conn_string)
-            .schema("public")
             .output_path(&output_dir);
 
         builder = builder.queries_config(pgrpc::QueriesConfig {
@@ -775,7 +767,6 @@ RETURNING item_id, name, description, price;
 
         let mut builder = PgrpcBuilder::new()
             .connection_string(conn_string)
-            .schema("public")
             .output_path(&output_dir);
 
         builder = builder.queries_config(pgrpc::QueriesConfig {
@@ -845,7 +836,6 @@ WHERE (email = :email OR :email IS NULL)
 
         let mut builder = PgrpcBuilder::new()
             .connection_string(conn_string)
-            .schema("public")
             .output_path(&output_dir);
 
         builder = builder.queries_config(pgrpc::QueriesConfig {
@@ -922,7 +912,6 @@ WHERE p.published = true;
 
         let mut builder = PgrpcBuilder::new()
             .connection_string(conn_string)
-            .schema("public")
             .output_path(&output_dir);
 
         builder = builder.queries_config(pgrpc::QueriesConfig {
@@ -992,7 +981,6 @@ RETURNING account_id;
 
         let mut builder = PgrpcBuilder::new()
             .connection_string(conn_string)
-            .schema("public")
             .output_path(&output_dir);
 
         builder = builder.queries_config(pgrpc::QueriesConfig {
@@ -1053,7 +1041,6 @@ SELECT id, name, parent_id, depth FROM category_tree;
 
         let mut builder = PgrpcBuilder::new()
             .connection_string(conn_string)
-            .schema("public")
             .output_path(&output_dir);
 
         builder = builder.queries_config(pgrpc::QueriesConfig {
@@ -1131,7 +1118,6 @@ LEFT JOIN items i ON i.item_nanoid = :item_nanoid;
         let output_dir = temp_dir.path().join("generated");
         let builder = PgrpcBuilder::new()
             .connection_string(conn_string)
-            .schema("public")
             .output_path(&output_dir)
             .queries_config(pgrpc::QueriesConfig {
                 paths: vec![sql_file_path.to_string_lossy().to_string()],
@@ -1217,7 +1203,6 @@ SELECT * FROM users WHERE status = $1;
 
         let mut builder = PgrpcBuilder::new()
             .connection_string(conn_string)
-            .schema("public")
             .output_path(&output_dir);
 
         builder = builder.queries_config(pgrpc::QueriesConfig {
@@ -1281,7 +1266,6 @@ SELECT * FROM users LIMIT 1;
 
         let mut builder = PgrpcBuilder::new()
             .connection_string(conn_string)
-            .schema("public")
             .output_path(&output_dir);
 
         builder = builder.queries_config(pgrpc::QueriesConfig {
@@ -1335,7 +1319,6 @@ RETURNING *;
 
         let mut builder = PgrpcBuilder::new()
             .connection_string(conn_string)
-            .schema("public")
             .output_path(&output_dir);
 
         builder = builder.queries_config(pgrpc::QueriesConfig {
@@ -1390,7 +1373,6 @@ SELECT * FROM users WHERE id = $1;
 
         let mut builder = PgrpcBuilder::new()
             .connection_string(conn_string)
-            .schema("public")
             .output_path(&output_dir);
 
         builder = builder.queries_config(pgrpc::QueriesConfig {
@@ -1440,7 +1422,6 @@ DELETE FROM users WHERE id = $1 RETURNING *;
 
         let mut builder = PgrpcBuilder::new()
             .connection_string(conn_string)
-            .schema("public")
             .output_path(&output_dir);
 
         builder = builder.queries_config(pgrpc::QueriesConfig {
@@ -1494,9 +1475,7 @@ RETURNING id;
 
         let mut builder = PgrpcBuilder::new()
             .connection_string(conn_string)
-            .schema("public")
-            .output_path(&output_dir)
-            .infer_view_nullability(true);
+            .output_path(&output_dir);
 
         builder = builder.queries_config(pgrpc::QueriesConfig {
             paths: vec![sql_file_path.to_string_lossy().to_string()],
@@ -1550,9 +1529,7 @@ SELECT * FROM users WHERE ($1::text IS NULL OR email = $1);
 
         let mut builder = PgrpcBuilder::new()
             .connection_string(conn_string)
-            .schema("public")
-            .output_path(&output_dir)
-            .infer_view_nullability(true);
+            .output_path(&output_dir);
 
         builder = builder.queries_config(pgrpc::QueriesConfig {
             paths: vec![sql_file_path.to_string_lossy().to_string()],
@@ -1622,9 +1599,7 @@ RETURNING *;
 
         let mut builder = PgrpcBuilder::new()
             .connection_string(conn_string)
-            .schema("public")
-            .output_path(&output_dir)
-            .infer_view_nullability(true);
+            .output_path(&output_dir);
 
         builder = builder.queries_config(pgrpc::QueriesConfig {
             paths: vec![sql_file_path.to_string_lossy().to_string()],
@@ -1707,9 +1682,7 @@ RETURNING *;
 
         let mut builder = PgrpcBuilder::new()
             .connection_string(conn_string)
-            .schema("public")
-            .output_path(&output_dir)
-            .infer_view_nullability(true);
+            .output_path(&output_dir);
 
         builder = builder.queries_config(pgrpc::QueriesConfig {
             paths: vec![sql_file_path.to_string_lossy().to_string()],
@@ -1788,9 +1761,7 @@ RETURNING *;
 
         let mut builder = PgrpcBuilder::new()
             .connection_string(conn_string)
-            .schema("public")
-            .output_path(&output_dir)
-            .infer_view_nullability(true);
+            .output_path(&output_dir);
 
         builder = builder.queries_config(pgrpc::QueriesConfig {
             paths: vec![sql_file_path.to_string_lossy().to_string()],
@@ -1873,9 +1844,7 @@ SELECT * FROM inserted;
 
         let mut builder = PgrpcBuilder::new()
             .connection_string(conn_string)
-            .schema("public")
-            .output_path(&output_dir)
-            .infer_view_nullability(true);
+            .output_path(&output_dir);
 
         builder = builder.queries_config(pgrpc::QueriesConfig {
             paths: vec![sql_file_path.to_string_lossy().to_string()],

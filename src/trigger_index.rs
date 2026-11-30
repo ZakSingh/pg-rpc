@@ -52,7 +52,6 @@ impl TriggerFunction {
 #[derive(Debug, Clone)]
 pub struct Trigger {
     pub oid: OID,
-    pub name: String,
     /// The events that fire it. Timing (BEFORE / AFTER / INSTEAD OF) and
     /// level (ROW / STATEMENT) are not tracked: whichever they are, an error
     /// in the trigger fails the statement.
@@ -138,7 +137,6 @@ impl TriggerIndex {
 
             let trigger = Trigger {
                 oid: trigger_oid,
-                name: trigger_name,
                 events,
                 function: trigger_function,
             };

@@ -53,7 +53,6 @@ fn generate_queries(conn_string: &str, sql: &str) -> (TempDir, String) {
 
     PgrpcBuilder::new()
         .connection_string(conn_string)
-        .schema("public")
         .output_path(&output_dir)
         .queries_config(pgrpc::QueriesConfig {
             paths: vec![sql_file.to_string_lossy().to_string()],
@@ -650,7 +649,7 @@ fn test_complex_queries_generated_code_compiles() {
             .unwrap();
 
         // A grab bag covering recursive CTE, unnest, lateral, window, and full join.
-        let project = create_test_cargo_project(conn_string, vec!["public"]);
+        let project = create_test_cargo_project(conn_string);
         let sql_file = project.path().join("complex.sql");
         std::fs::write(
             &sql_file,
@@ -683,7 +682,7 @@ fn test_complex_queries_generated_code_compiles() {
 
         // Regenerate so the project picks up the new queries.
         regenerate_test_cargo_project(project.path(), conn_string, |builder| {
-            builder.schema("public").queries_config(pgrpc::QueriesConfig {
+            builder.queries_config(pgrpc::QueriesConfig {
                 paths: vec![sql_file.to_string_lossy().to_string()],
             })
         });
@@ -864,7 +863,6 @@ fn test_cast_to_domain_in_other_schema() {
         let output_dir = temp_dir.path().join("generated");
         PgrpcBuilder::new()
             .connection_string(conn_string)
-            .schema("public")
             .output_path(&output_dir)
             .queries_config(pgrpc::QueriesConfig {
                 paths: vec![sql_file.to_string_lossy().to_string()],
@@ -1023,8 +1021,6 @@ fn test_cross_schema_name_collision_preserves_scalar_type() {
         let output_dir = temp_dir.path().join("generated");
         PgrpcBuilder::new()
             .connection_string(conn_string)
-            .schema("core")
-            .schema("other")
             .output_path(&output_dir)
             .queries_config(pgrpc::QueriesConfig {
                 paths: vec![sql_file.to_string_lossy().to_string()],

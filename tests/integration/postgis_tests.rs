@@ -26,7 +26,6 @@ fn test_postgis_types() {
 
         pgrpc::PgrpcBuilder::new()
             .connection_string(conn_string)
-            .schema("postgis_test")
             .output_path(output_path)
             .build()
             .expect("Should generate code");
@@ -94,7 +93,6 @@ fn test_postgis_generated_code_compiles() {
 
         pgrpc::PgrpcBuilder::new()
             .connection_string(conn_string)
-            .schema("postgis_test")
             .output_path(output_path)
             .build()
             .expect("Should generate code");

@@ -36,9 +36,8 @@ from pg_proc p
                        and d.objsubid = 0
 where p.prokind in ('f', 'p')  -- Include both functions and procedures
   and l.lanname in ('plpgsql', 'sql')
-  -- Every user schema is indexed so that calls from a generated function into a
-  -- helper elsewhere (e.g. `core.*`) can be followed. Which schemas get Rust
-  -- output is decided later by `FunctionIndex::codegen_fns`.
+  -- Every user schema is indexed: a query may call any function, and calls
+  -- from there into a helper elsewhere (e.g. `core.*`) are followed.
   and n.nspname not in ('pg_catalog', 'information_schema', 'pg_toast')
   and not exists ( select 1 from pg_depend dep where dep.objid = p.oid and dep.classid = 'pg_proc'::regclass and dep.deptype = 'e' )
   and not exists (select 1 from pg_trigger where tgfoid = p.oid)  -- No triggers

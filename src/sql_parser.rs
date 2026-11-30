@@ -2,7 +2,7 @@ use crate::annotations;
 use anyhow::{anyhow, Result};
 use pg_query::protobuf::{KeywordKind, ScanToken, Token};
 use regex::Regex;
-use std::collections::{BTreeMap, HashSet};
+use std::collections::{BTreeSet, HashSet};
 use std::fs;
 use std::path::{Path, PathBuf};
 use std::str::FromStr;
@@ -40,8 +40,8 @@ impl FromStr for QueryType {
 pub enum ParameterSpec {
     /// Named parameter: :param_name (use @pgrpc_nullable annotation for nullable params)
     Named { name: String, position: usize, nullable: bool },
-    /// Positional parameter: $N or $N? (nullable)
-    Positional { position: usize, nullable: bool },
+    /// Positional parameter: $N
+    Positional { position: usize },
 }
 
 #[derive(Debug, Clone)]
@@ -297,10 +297,9 @@ impl SqlParser {
     /// (`'HH24:MI:SS'`), a quoted identifier, a dollar-quoted body or a comment
     /// is left alone, `::` is a cast, and `arr[1:n]` is a slice.
     ///
-    /// Named parameters are numbered in order of first appearance. `$N` and
-    /// `$N?` (nullable) are kept as written; a query may mix the two styles
-    /// only if the explicit numbers don't land on a number a named parameter
-    /// was given.
+    /// Named parameters are numbered in order of first appearance. `$N` is
+    /// kept as written; a query may mix the two styles only if the explicit
+    /// numbers don't land on a number a named parameter was given.
     fn transform_parameters(
         &self,
         sql: &str,
@@ -317,8 +316,8 @@ impl SqlParser {
 
         // Named parameters in order of first appearance; position = index + 1.
         let mut named: Vec<String> = Vec::new();
-        // Explicit `$N` parameters -> whether any occurrence was `$N?`.
-        let mut positional: BTreeMap<usize, bool> = BTreeMap::new();
+        // Explicit `$N` parameters.
+        let mut positional: BTreeSet<usize> = BTreeSet::new();
 
         let mut out = String::with_capacity(sql.len());
         let mut copied = 0usize; // bytes of `sql` already written to `out`
@@ -373,15 +372,7 @@ impl SqlParser {
                                 MAX_PARAMETERS
                             )
                         })?;
-                    // `$N?` marks the parameter nullable; the `?` is ours, not SQL.
-                    let marker = next.filter(|n| n.token() == Token::Op && text(n) == "?");
-                    *positional.entry(number).or_insert(false) |= marker.is_some();
-                    if let Some(marker) = marker {
-                        out.push_str(&sql[copied..marker.start as usize]);
-                        copied = marker.end as usize;
-                        i += 2;
-                        continue;
-                    }
+                    positional.insert(number);
                 }
                 _ => {}
             }
@@ -392,7 +383,7 @@ impl SqlParser {
         // A named parameter was numbered without regard to the explicit `$N`s.
         // If one of those has the same number, the two would silently become
         // one parameter.
-        if let Some((&number, _)) = positional.iter().find(|(&n, _)| n <= named.len()) {
+        if let Some(&number) = positional.iter().find(|&&n| n <= named.len()) {
             return Err(anyhow!(
                 "positional parameter ${} collides with named parameter :{}, which is also \
                  numbered ${}. Use only named or only positional parameters, or number the \
@@ -412,8 +403,7 @@ impl SqlParser {
         }
 
         let count = positional
-            .keys()
-            .next_back()
+            .last()
             .copied()
             .unwrap_or(0)
             .max(named.len());
@@ -425,10 +415,7 @@ impl SqlParser {
                     nullable: nullable_annotations.contains(name),
                 },
                 // A number that never appears still occupies its position.
-                None => ParameterSpec::Positional {
-                    position,
-                    nullable: positional.get(&position).copied().unwrap_or(false),
-                },
+                None => ParameterSpec::Positional { position },
             })
             .collect();
 
@@ -599,9 +586,8 @@ RETURNING *;
 
         for (i, param) in params.iter().enumerate() {
             match param {
-                ParameterSpec::Positional { position, nullable } => {
+                ParameterSpec::Positional { position } => {
                     assert_eq!(*position, i + 1);
-                    assert!(!*nullable);
                 }
                 _ => panic!("Expected positional parameter"),
             }
@@ -662,33 +648,6 @@ RETURNING *;
     }
 
     #[test]
-    fn test_nullable_positional_parameters() {
-        let parser = SqlParser::new();
-
-        let sql = "SELECT * FROM users WHERE id = $1? AND status = $2";
-        let (transformed, params) = parser.transform_parameters(sql, &HashSet::new()).unwrap();
-
-        assert_eq!(transformed, "SELECT * FROM users WHERE id = $1 AND status = $2");
-        assert_eq!(params.len(), 2);
-
-        match &params[0] {
-            ParameterSpec::Positional { position, nullable } => {
-                assert_eq!(*position, 1);
-                assert!(*nullable);
-            }
-            _ => panic!("Expected positional parameter"),
-        }
-
-        match &params[1] {
-            ParameterSpec::Positional { position, nullable } => {
-                assert_eq!(*position, 2);
-                assert!(!*nullable);
-            }
-            _ => panic!("Expected positional parameter"),
-        }
-    }
-
-    #[test]
     fn test_mixed_nullable_parameters_via_annotation() {
         let parser = SqlParser::new();
 
@@ -711,9 +670,8 @@ RETURNING *;
         }
 
         match &params[1] {
-            ParameterSpec::Positional { position, nullable } => {
+            ParameterSpec::Positional { position } => {
                 assert_eq!(*position, 2);
-                assert!(!*nullable);
             }
             _ => panic!("Expected positional parameter"),
         }
@@ -1018,20 +976,8 @@ INSERT INTO users (name) VALUES (:name) RETURNING *;
 
     #[test]
     fn test_positional_gap_keeps_positions() {
-        let (_, names) = transform("SELECT $3::int, $1?::text");
+        let (_, names) = transform("SELECT $3::int, $1::text");
         assert_eq!(names, vec!["$1", "$2", "$3"]);
-
-        let (_, params) = SqlParser::new()
-            .transform_parameters("SELECT $3::int, $1?::text, $1", &HashSet::new())
-            .unwrap();
-        let nullable: Vec<bool> = params
-            .iter()
-            .map(|p| match p {
-                ParameterSpec::Positional { nullable, .. } => *nullable,
-                ParameterSpec::Named { nullable, .. } => *nullable,
-            })
-            .collect();
-        assert_eq!(nullable, vec![true, false, false]);
     }
 
     #[test]

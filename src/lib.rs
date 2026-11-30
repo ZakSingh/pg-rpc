@@ -14,7 +14,8 @@ use std::path::{Path, PathBuf};
 use std::time::Instant;
 
 // Re-export public types for use in tests and external code
-pub use crate::config::{ErrorsConfig, QueriesConfig, QueryTarget, TaskQueueConfig, TracingConfig};
+pub use crate::config::{QueriesConfig, QueryTarget};
+use crate::config::TaskQueueConfig;
 
 pub mod annotations;
 pub mod call_graph;
@@ -31,7 +32,6 @@ mod error_type_index;
 mod exceptions;
 mod fn_index;
 mod ident;
-mod parse_check_enum;
 mod parse_check_facts;
 mod parse_domain;
 mod where_predicates;
@@ -60,6 +60,7 @@ pub use tsvector::{TsQuery, TsVector};
 #[derive(Default)]
 pub struct PgrpcBuilder {
     config: Config,
+    connection_string: Option<String>,
     output_path: Option<PathBuf>,
 }
 
@@ -69,21 +70,9 @@ impl PgrpcBuilder {
         Self::default()
     }
 
-    /// Set the connection string
+    /// Set the connection string. Without one, `DATABASE_URL` is used.
     pub fn connection_string(mut self, connection_string: impl Into<String>) -> Self {
-        self.config.connection_string = Some(connection_string.into());
-        self
-    }
-
-    /// Add a schema to generate code for
-    pub fn schema(mut self, schema: impl Into<String>) -> Self {
-        self.config.schemas.push(schema.into());
-        self
-    }
-
-    /// Add multiple schemas to generate code for
-    pub fn schemas(mut self, schemas: impl IntoIterator<Item = impl Into<String>>) -> Self {
-        self.config.schemas.extend(schemas.into_iter().map(Into::into));
+        self.connection_string = Some(connection_string.into());
         self
     }
 
@@ -109,77 +98,54 @@ impl PgrpcBuilder {
         self
     }
 
-    /// Enable task queue generation with default configuration
+    /// Generate the task enum from the payload types in `schema`. The task
+    /// table defaults to `mq.task` with `task_name` and `payload` columns.
     pub fn enable_task_queue(mut self, schema: impl Into<String>) -> Self {
-        self.config.task_queue = Some(TaskQueueConfig {
-            schema: schema.into(),
-            task_name_column: "task_name".to_string(),
-            payload_column: "payload".to_string(),
-            table_schema: None,
-            table_name: None,
-        });
+        self.config.task_queue = Some(TaskQueueConfig::new(schema));
         self
+    }
+
+    fn task_queue_mut(&mut self) -> &mut TaskQueueConfig {
+        self.config.task_queue.get_or_insert_with(|| TaskQueueConfig::new("tasks"))
     }
 
     /// Configure the task queue table schema (defaults to "mq")
     pub fn task_queue_table_schema(mut self, schema: impl Into<String>) -> Self {
-        let task_config = self.config.task_queue.get_or_insert_with(TaskQueueConfig::default);
-        task_config.table_schema = Some(schema.into());
+        self.task_queue_mut().table_schema = schema.into();
         self
     }
 
     /// Configure the task queue table name (defaults to "task")
     pub fn task_queue_table_name(mut self, name: impl Into<String>) -> Self {
-        let task_config = self.config.task_queue.get_or_insert_with(TaskQueueConfig::default);
-        task_config.table_name = Some(name.into());
+        self.task_queue_mut().table_name = name.into();
         self
     }
 
     /// Configure the task name column (defaults to "task_name")
     pub fn task_queue_task_name_column(mut self, column: impl Into<String>) -> Self {
-        let task_config = self.config.task_queue.get_or_insert_with(TaskQueueConfig::default);
-        task_config.task_name_column = column.into();
+        self.task_queue_mut().task_name_column = column.into();
         self
     }
 
     /// Configure the payload column (defaults to "payload")
     pub fn task_queue_payload_column(mut self, column: impl Into<String>) -> Self {
-        let task_config = self.config.task_queue.get_or_insert_with(TaskQueueConfig::default);
-        task_config.payload_column = column.into();
+        self.task_queue_mut().payload_column = column.into();
         self
     }
 
-    /// Configure the complete task queue settings at once
-    pub fn task_queue(mut self, config: TaskQueueConfig) -> Self {
-        self.config.task_queue = Some(config);
-        self
-    }
-
-    /// Enable custom error types with default configuration
+    /// Generate typed errors from the payload types in `schema`, raised
+    /// through `core.raise_error` unless [`Self::raise_function`] says otherwise.
     pub fn enable_errors(mut self, schema: impl Into<String>) -> Self {
-        self.config.errors = Some(config::ErrorsConfig {
-            schema: schema.into(),
-            raise_function: Some("core.raise_error".to_string()),
-        });
+        self.config.errors = Some(config::ErrorsConfig::new(schema));
         self
     }
 
-    /// Configure the errors schema
-    pub fn errors_schema(mut self, schema: impl Into<String>) -> Self {
-        let errors_config = self.config.errors.get_or_insert_with(config::ErrorsConfig::default);
-        errors_config.schema = schema.into();
-        self
-    }
-
-    /// Configure the complete errors settings at once
-    pub fn errors(mut self, config: config::ErrorsConfig) -> Self {
-        self.config.errors = Some(config);
-        self
-    }
-
-    /// Enable or disable automatic view nullability inference (defaults to true)
-    pub fn infer_view_nullability(mut self, infer: bool) -> Self {
-        self.config.infer_view_nullability = infer;
+    /// The function (as "schema.name") that raises typed errors. Call after
+    /// [`Self::enable_errors`].
+    pub fn raise_function(mut self, name: impl Into<String>) -> Self {
+        if let Some(errors) = &mut self.config.errors {
+            errors.raise_function = name.into();
+        }
         self
     }
 
@@ -237,7 +203,6 @@ impl PgrpcBuilder {
     ///
     /// PgrpcBuilder::new()
     ///     .connection_string("postgres://localhost/mydb")
-    ///     .schema("public")
     ///     .query_path("queries/**/*.sql")
     ///     .query_path("sql/queries/*.sql")
     ///     .output_path("src/generated")
@@ -269,7 +234,6 @@ impl PgrpcBuilder {
     ///
     /// PgrpcBuilder::new()
     ///     .connection_string("postgres://localhost/mydb")
-    ///     .schema("api")
     ///     .output_path("crates/db/src/generated")
     ///     .query_target(["crates/web/sql/**/*.sql"], "crates/web/src/generated", "db::generated")
     ///     .build()
@@ -301,31 +265,15 @@ impl PgrpcBuilder {
 
     /// Enable or disable tracing spans around generated functions
     ///
-    /// When enabled, generated functions will be wrapped with tracing spans
-    /// that include the function name and schema. This makes it easier to
-    /// identify which function caused an error when using tracing.
-    ///
-    /// Spans record only the span name (`schema.function` or `queries.name`).
-    /// Arguments are never captured, so secrets passed to generated functions
-    /// stay out of logs and traces.
+    /// Each generated function is then wrapped in a span named
+    /// `queries.<name>`, which makes it easier to tell which one caused an
+    /// error. Arguments are never captured, so secrets passed to generated
+    /// functions stay out of logs and traces.
     ///
     /// Users must add `tracing = "0.1"` to their Cargo.toml when this is enabled.
     pub fn enable_tracing(mut self, enabled: bool) -> Self {
-        let tracing_config = self.config.tracing.get_or_insert_with(config::TracingConfig::default);
-        tracing_config.enabled = enabled;
+        self.config.tracing = enabled;
         self
-    }
-
-    /// Load configuration from a TOML file
-    pub fn from_config_file(config_path: impl AsRef<Path>) -> anyhow::Result<Self> {
-        let conf_str = fs::read_to_string(config_path)?;
-        let config: Config = toml::from_str(&conf_str)?;
-        let output_path = config.output_path.as_ref().map(PathBuf::from);
-
-        Ok(Self {
-            config,
-            output_path,
-        })
     }
 
     /// Generate and write the code to the specified output directory
@@ -334,25 +282,18 @@ impl PgrpcBuilder {
         let _ = env_logger::try_init();
 
         let output_path = self.output_path.as_ref().ok_or_else(|| {
-            anyhow::anyhow!(
-                "Output path is required. Specify either -o in CLI or output_path in pgrpc.toml"
-            )
+            anyhow::anyhow!("Output path is required: call PgrpcBuilder::output_path")
         })?;
 
         let start = Instant::now();
 
-        let connection_string = if let Some(conn_str) = &self.config.connection_string {
+        let connection_string = if let Some(conn_str) = &self.connection_string {
             conn_str.clone()
         } else if let Ok(env_conn_str) = std::env::var("DATABASE_URL") {
             env_conn_str
         } else {
-            return Err(anyhow::anyhow!("Connection string is required. Provide it via config file, builder method, or DATABASE_URL environment variable"));
+            return Err(anyhow::anyhow!("Connection string is required. Provide it via PgrpcBuilder::connection_string or the DATABASE_URL environment variable"));
         };
-
-        if self.config.schemas.is_empty() {
-            return Err(anyhow::anyhow!("At least one schema must be specified"));
-        }
-        check_reserved_modules(&self.config)?;
 
         let config = &self.config;
 
@@ -362,14 +303,13 @@ impl PgrpcBuilder {
         // query, and SQL-function nullability inference can see through
         // `(col).attr` projections.
         let composite_index = composite_index::CompositeIndex::new(&mut db.client)?;
-        // Indexes every user schema (so calls into helpers elsewhere can be
-        // followed); only `config.schemas` get Rust output. Triggers come
+        // Indexes every user schema, so calls into helpers anywhere can be
+        // followed. Triggers come
         // after: trigger functions call indexed functions, and the triggers'
         // effects are then layered onto every function whose DML fires them.
         let mut fn_index = FunctionIndex::new(
             &mut db.client,
             &rel_index,
-            &config.schemas,
             config.errors.as_ref(),
         )?;
         let trigger_index = trigger_index::TriggerIndex::new(
@@ -380,12 +320,9 @@ impl PgrpcBuilder {
         )?;
         fn_index.apply_triggers(&trigger_index);
 
-        // Collect type OIDs from functions, task types, and error types
-        let mut type_oids = fn_index.get_type_oids();
-
-        // Collect view type OIDs
-        let view_type_oids = rel_index.get_view_type_oids(&mut db.client)?;
-        type_oids.extend(view_type_oids);
+        // The types to generate: every view's row type, the task and error
+        // payload types, and (below) whatever a query uses.
+        let mut type_oids = rel_index.get_view_type_oids(&mut db.client)?;
 
         // If task queue is configured, collect task type OIDs as well
         if let Some(task_config) = &config.task_queue {
@@ -400,24 +337,18 @@ impl PgrpcBuilder {
             type_oids.extend(error_type_oids);
         }
 
-        // Build view nullability cache if enabled
-        // This will be shared between TypeIndex (for view types) and QueryIndex (for query analysis)
-        let view_nullability_cache = if config.infer_view_nullability {
-            build_view_nullability_cache(&mut db.client, &rel_index, &composite_index)?
-        } else {
-            view_nullability::ViewNullabilityCache::new()
-        };
+        // Shared between TypeIndex (for view types) and QueryIndex (for query analysis)
+        let view_nullability_cache =
+            build_view_nullability_cache(&mut db.client, &rel_index, &composite_index)?;
 
         // Infer what SQL language functions can return NULL in. Before the
         // queries are looked at: a query that calls a function takes the
         // nullability of its result from here.
-        if config.infer_view_nullability {
-            fn_index.apply_sql_function_nullability(
-                &rel_index,
-                &view_nullability_cache,
-                &composite_index,
-            )?;
-        }
+        fn_index.apply_sql_function_nullability(
+            &rel_index,
+            &view_nullability_cache,
+            &composite_index,
+        )?;
 
         // If queries are configured, parse and introspect to collect type OIDs
         // We need a temporary TypeIndex for introspection, then rebuild with all OIDs
@@ -465,44 +396,62 @@ impl PgrpcBuilder {
             None
         };
 
-        // Extract CHECK-inferred enum types from relations
-        let check_enums = rel_index.get_check_enum_infos();
-        log::info!("Found {} CHECK-inferred enum types", check_enums.len());
-
-        let mut ty_index =
-            TypeIndex::new_with_check_enums(
-            &mut db.client,
-            type_oids.as_slice(),
-            &check_enums,
-            &config.types,
-        )?;
+        let mut ty_index = TypeIndex::new(&mut db.client, type_oids.as_slice(), &config.types)?;
 
         // Apply view nullability inference using the pre-built cache
-        if config.infer_view_nullability {
-            ty_index.apply_view_nullability_from_cache(&view_nullability_cache)?;
-        }
+        ty_index.apply_view_nullability_from_cache(&view_nullability_cache)?;
 
-        let schema_files = codegen_split(&fn_index, &ty_index, &rel_index, config)?;
+        let (schema_files, shared_modules) =
+            codegen_split(&fn_index, &ty_index, &rel_index, config)?;
 
         // Every generated module, keyed by module name, in the order mod.rs
-        // declares them. Schema modules first; the optional extras follow.
-        let mut modules: BTreeMap<String, Module> = schema_files
-            .into_iter()
-            .map(|(schema, code)| (module_name(&schema), code))
-            .collect();
+        // declares them: one per schema that has types, then the modules
+        // pgrpc generates itself.
+        let mut modules: BTreeMap<String, Module> = BTreeMap::new();
+        let mut schema_of_module: HashMap<String, String> = HashMap::new();
+        for (schema, code) in schema_files {
+            let module = module_name(&schema);
+            if let Some(other) = schema_of_module.insert(module.clone(), schema.clone()) {
+                anyhow::bail!(
+                    "schemas \"{other}\" and \"{schema}\" both map to the module name `{module}`"
+                );
+            }
+            modules.insert(module, code);
+        }
+        // A module of pgrpc's own takes the place of a schema module of the
+        // same name. That is how the payload types of the errors and tasks
+        // schemas end up in `custom_errors` and `tasks` only; for any other
+        // schema it would lose the schema's types.
+        let mut add_own_module = |name: &str, code: Module| -> anyhow::Result<()> {
+            if let Some(schema) = schema_of_module.get(name) {
+                let payload_schema = config.errors.as_ref().is_some_and(|e| &e.schema == schema)
+                    || config.task_queue.as_ref().is_some_and(|t| &t.schema == schema);
+                if !payload_schema {
+                    anyhow::bail!(
+                        "schema \"{schema}\" cannot be generated: its module name `{name}` is \
+                         reserved for a module pgrpc generates itself"
+                    );
+                }
+            }
+            modules.insert(name.to_string(), code);
+            Ok(())
+        };
+        for (name, code) in shared_modules {
+            add_own_module(name, code)?;
+        }
 
         if let Some(task_config) = &config.task_queue {
             let task_code = generate_task_code(&mut db.client, task_config, &ty_index, config)
                 .context("failed to generate task queue types")?;
             if let Some(task_code) = task_code {
-                modules.insert(TASKS_MODULE.to_string(), task_code);
+                add_own_module(TASKS_MODULE, task_code)?;
             }
         }
 
         if let Some(errors_config) = &config.errors {
             let error_code = generate_error_code(&mut db.client, errors_config, &ty_index, config)
                 .context("failed to generate custom error types")?;
-            modules.insert(CUSTOM_ERRORS_MODULE.to_string(), error_code);
+            add_own_module(CUSTOM_ERRORS_MODULE, error_code)?;
         }
 
         // Each query goes to the first target whose patterns match its file,
@@ -530,7 +479,7 @@ impl PgrpcBuilder {
             let query_code =
                 generate_query_code(&main_queries, &ty_index, &rel_index, config, &builder_files)
                 .context("failed to generate query code")?;
-            modules.insert(QUERIES_MODULE.to_string(), query_code);
+            add_own_module(QUERIES_MODULE, query_code)?;
         }
 
         let mut files_written = 0;
@@ -616,49 +565,6 @@ const QUERIES_MODULE: &str = "queries";
 /// Rust module (and file) name for a schema.
 fn module_name(schema: &str) -> String {
     crate::ident::sql_to_rs_ident(schema, crate::ident::CaseType::Snake).to_string()
-}
-
-/// Generated support modules live next to the per-schema modules, so a schema
-/// whose module name matches one of them would be silently overwritten. Two
-/// schemas that map to the same module name collide the same way.
-fn check_reserved_modules(config: &Config) -> anyhow::Result<()> {
-    let mut reserved = vec![
-        "errors",
-        "nullable",
-        "composite",
-        "schema_cache",
-        codegen::DATETIME_SERDE_MODULE,
-        codegen::TSVECTOR_MODULE,
-        "mod",
-    ];
-    if config.task_queue.is_some() {
-        reserved.push(TASKS_MODULE);
-    }
-    if config.errors.is_some() {
-        reserved.push(CUSTOM_ERRORS_MODULE);
-    }
-    if config.queries.is_some() {
-        reserved.push(QUERIES_MODULE);
-    }
-
-    let mut seen: HashMap<String, &str> = HashMap::new();
-    for schema in &config.schemas {
-        let module = module_name(schema);
-        if reserved.contains(&module.as_str()) {
-            anyhow::bail!(
-                "schema \"{schema}\" cannot be generated: its module name `{module}` is reserved \
-                 for a module pgrpc generates itself"
-            );
-        }
-        if let Some(other) = seen.insert(module.clone(), schema) {
-            if other != schema {
-                anyhow::bail!(
-                    "schemas \"{other}\" and \"{schema}\" both map to the module name `{module}`"
-                );
-            }
-        }
-    }
-    Ok(())
 }
 
 /// Generate task queue code if task types are found

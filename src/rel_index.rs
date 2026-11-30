@@ -1,22 +1,10 @@
 use crate::codegen::OID;
-use crate::parse_check_enum::parse_check_as_enum;
-use crate::pg_constraint::Constraint;
 use crate::pg_rel::PgRel;
 use anyhow::Context;
 use postgres::Client;
 use std::collections::{BTreeMap, HashMap, HashSet};
 use std::ops::{Deref, DerefMut};
 use std::sync::OnceLock;
-
-/// Information about an enum type inferred from a CHECK constraint
-#[derive(Debug, Clone)]
-pub struct CheckEnumTypeInfo {
-    pub schema: String,
-    pub table_name: String,
-    pub column_name: String,
-    pub constraint_name: String,
-    pub variants: Vec<String>,
-}
 
 const RELATION_INTROSPECTION_QUERY: &str = include_str!("./queries/relation_introspection.sql");
 
@@ -132,11 +120,6 @@ impl RelIndex {
     pub fn with_search_path(mut self, search_path: &[&str]) -> Self {
         self.search_path = search_path.iter().map(|s| s.to_string()).collect();
         self
-    }
-
-    /// The search path unqualified names are resolved along.
-    pub fn search_path(&self) -> &[String] {
-        &self.search_path
     }
 
     fn by_name(&self) -> &HashMap<String, Vec<(String, OID)>> {
@@ -265,44 +248,6 @@ impl RelIndex {
     pub fn column_type(&self, rel_oid: OID, column: &str) -> Option<OID> {
         Self::column_type_in_rel(self.relations.get(&rel_oid)?, column)
     }
-
-    /// Extract CHECK constraint enum information from all relations.
-    /// Returns enum info for single-column CHECK constraints that match
-    /// patterns like `col IN ('a', 'b', 'c')` or `col = 'a' OR col = 'b'`.
-    pub fn get_check_enum_infos(&self) -> Vec<CheckEnumTypeInfo> {
-        let mut infos = Vec::new();
-
-        for rel in self.values() {
-            let schema = rel.id.schema().to_string();
-            let table_name = rel.id.name().to_string();
-
-            for constraint in &rel.constraints {
-                if let Constraint::Check(check) = constraint {
-                    // Only process single-column CHECK constraints
-                    if check.columns.len() != 1 {
-                        continue;
-                    }
-
-                    if let Some(ref check_expr) = check.check_expression {
-                        let column_refs: Vec<&str> =
-                            check.columns.iter().map(|c| c.as_str()).collect();
-
-                        if let Some(enum_info) = parse_check_as_enum(check_expr, &column_refs) {
-                            infos.push(CheckEnumTypeInfo {
-                                schema: schema.clone(),
-                                table_name: table_name.clone(),
-                                column_name: enum_info.column,
-                                constraint_name: check.name.to_string(),
-                                variants: enum_info.variants,
-                            });
-                        }
-                    }
-                }
-            }
-        }
-
-        infos
-    }
 }
 
 #[cfg(test)]
@@ -406,7 +351,7 @@ mod tests {
             rel(200, "app", "t", &[("id", 23)]),
             rel(300, "app", "u", &[("id", 23)]),
         ]);
-        assert_eq!(idx.search_path(), ["public".to_string()]);
+        assert_eq!(idx.search_path, ["public".to_string()]);
         assert_eq!(idx.resolve(None, "t").map(|r| r.oid), Some(100));
         assert!(idx.resolve(None, "u").is_none());
     }

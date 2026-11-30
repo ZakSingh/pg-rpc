@@ -63,8 +63,7 @@ fn test_array_of_composites_codegen_and_runtime() {
         )
         .expect("write queries");
         let configure = |b: PgrpcBuilder| {
-            b.schema("public")
-                .schema("api")
+            b
                 .queries_config(pgrpc::QueriesConfig { paths: vec![query_file.clone()] })
                 .query_builders([query_file.clone()])
         };

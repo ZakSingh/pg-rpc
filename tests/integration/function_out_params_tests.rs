@@ -9,12 +9,11 @@ use tempfile::TempDir;
 
 /// Generate `queries` against `schema`; returns the output directory and the
 /// prettified queries module.
-fn generate_queries(conn_string: &str, schema: &str, queries: &str) -> (TempDir, String) {
+fn generate_queries(conn_string: &str, queries: &str) -> (TempDir, String) {
     let (_queries_dir, config) = queries_config(queries);
     let out = TempDir::new().expect("Should create temp directory");
     pgrpc::PgrpcBuilder::new()
         .connection_string(conn_string)
-        .schema(schema)
         .queries_config(config)
         .output_path(out.path())
         .build()
@@ -93,7 +92,6 @@ fn test_function_out_params_query_syntax() {
 
         let (_out, content) = generate_queries(
             conn_string,
-            "func_out_test",
             indoc! {"
                 -- name: get_current_time :one
                 select func_out_test.get_current_time();
@@ -218,7 +216,6 @@ fn test_mixed_out_param_scenarios() {
 
         let (_out, content) = generate_queries(
             conn_string,
-            "mixed_test",
             indoc! {"
                 -- name: process_data :one
                 -- @pgrpc_nullable(data1, data2)
@@ -292,7 +289,6 @@ fn test_out_param_prefix_stripping() {
         // the OUT parameters and must follow them through the alias.
         let (_out, content) = generate_queries(
             conn_string,
-            "prefix_test",
             indoc! {"
                 -- name: get_user_data :one
                 select o_name as name, o_email as email, o_created_at as created_at

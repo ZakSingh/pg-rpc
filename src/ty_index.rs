@@ -1,8 +1,6 @@
 use crate::annotations::Annotations;
 use crate::codegen::OID;
-use crate::ident::{sql_to_rs_string, CaseType};
 use crate::pg_type::{unsupported_type, PgType};
-use crate::rel_index::CheckEnumTypeInfo;
 use crate::view_nullability::ViewNullabilityCache;
 use anyhow::Context;
 use postgres::Client;
@@ -11,23 +9,9 @@ use std::ops::{Deref, DerefMut};
 
 const TYPES_INTROSPECTION_QUERY: &str = include_str!("./queries/type_introspection.sql");
 
-/// First OID handed to a synthetic type (a CHECK-inferred enum); later ones
-/// count down from it.
-///
-/// Synthetic types have no catalog row, so they need OIDs that no real type
-/// has. Postgres assigns OIDs upward from 16384 and only reaches the top of
-/// the 32-bit range after wrapping, so the top is as good as unused; an OID
-/// that the index nevertheless already holds is skipped.
-const SYNTHETIC_OID_START: OID = OID::MAX;
-
-/// Mapping from (schema, table, column) to synthetic OID for CHECK-inferred enums
-pub type CheckEnumColumnMapping = HashMap<(String, String, String), OID>;
-
 #[derive(Debug)]
 pub struct TypeIndex {
     types: BTreeMap<OID, PgType>,
-    /// Mapping from (schema, table, column) to synthetic OID for CHECK-inferred enums
-    check_enum_columns: CheckEnumColumnMapping,
 }
 
 impl Deref for TypeIndex {
@@ -88,10 +72,7 @@ impl TypeIndex {
             .collect::<Result<_, postgres::Error>>()
             .context("Failed to read a row of the type introspection query")?;
 
-        let mut index = Self {
-            types,
-            check_enum_columns: HashMap::new(),
-        };
+        let mut index = Self { types };
         index.drop_unsupported();
         Ok(index)
     }
@@ -99,10 +80,7 @@ impl TypeIndex {
     /// Build an index from already-introspected types (tests).
     #[cfg(test)]
     pub fn from_types(types: BTreeMap<OID, PgType>) -> Self {
-        let mut index = Self {
-            types,
-            check_enum_columns: HashMap::new(),
-        };
+        let mut index = Self { types };
         index.drop_unsupported();
         index
     }
@@ -161,125 +139,6 @@ impl TypeIndex {
                 fields.retain(|field| !names.contains(&field.name));
             }
         }
-    }
-
-    /// Create a TypeIndex with CHECK-inferred enum types.
-    /// This generates synthetic OIDs for enums inferred from CHECK constraints.
-    pub fn new_with_check_enums(
-        db: &mut Client,
-        type_oids: &[OID],
-        check_enums: &[CheckEnumTypeInfo],
-        type_overrides: &HashMap<String, String>,
-    ) -> anyhow::Result<Self> {
-        let mut index = Self::new(db, type_oids, type_overrides)?;
-        index.add_check_enums(check_enums);
-        Ok(index)
-    }
-
-    /// Add CHECK-inferred enum types to the index, each under a synthetic
-    /// OID (see [`SYNTHETIC_OID_START`]).
-    ///
-    /// The enums are emitted but no column is typed with them yet: the
-    /// `(schema, table, column)` mapping recorded here is what a consumer
-    /// with column provenance (which table column a view, query or function
-    /// result column comes from) would look up.
-    pub fn add_check_enums(&mut self, check_enums: &[CheckEnumTypeInfo]) {
-        let mut next_synthetic_oid = SYNTHETIC_OID_START;
-
-        // Rust names already taken in each schema's module, so an enum named
-        // after `{table}_{column}` cannot shadow a real type of that name (or
-        // another inferred enum: table `a_b` column `c`, table `a` column `b_c`).
-        let mut taken: BTreeSet<(String, String)> = self
-            .types
-            .values()
-            .filter(|t| {
-                matches!(
-                    t,
-                    PgType::Composite { .. }
-                        | PgType::Enum { .. }
-                        | PgType::Domain { .. }
-                        | PgType::CheckInferredEnum { .. }
-                )
-            })
-            .map(|t| (t.schema(), sql_to_rs_string(t.name(), CaseType::Pascal)))
-            .collect();
-
-        for info in check_enums {
-            // Generate enum name: {table}_{column}, then `_check`, `_check2`, …
-            // until the Rust name is free.
-            let base = format!("{}_{}", info.table_name, info.column_name);
-            let enum_name = std::iter::once(base.clone())
-                .chain(std::iter::once(format!("{base}_check")))
-                .chain((2..).map(|n| format!("{base}_check{n}")))
-                .find(|candidate| {
-                    !taken.contains(&(
-                        info.schema.clone(),
-                        sql_to_rs_string(candidate, CaseType::Pascal),
-                    ))
-                })
-                .expect("an unbounded range has an unused suffix");
-            if enum_name != base {
-                log::warn!(
-                    "CHECK-inferred enum for {}.{}.{} is named `{}`: `{}` is already a type in that schema",
-                    info.schema, info.table_name, info.column_name, enum_name, base
-                );
-            }
-            taken.insert((
-                info.schema.clone(),
-                sql_to_rs_string(&enum_name, CaseType::Pascal),
-            ));
-
-            while self.types.contains_key(&next_synthetic_oid) {
-                next_synthetic_oid -= 1;
-            }
-            let synthetic_oid = next_synthetic_oid;
-            next_synthetic_oid -= 1;
-
-            log::info!(
-                "Creating CHECK-inferred enum {}.{} (OID: {}) from constraint {} with variants: {:?}",
-                info.schema,
-                enum_name,
-                synthetic_oid,
-                info.constraint_name,
-                info.variants
-            );
-
-            // Create the enum type
-            let pg_type = PgType::CheckInferredEnum {
-                schema: info.schema.clone(),
-                name: enum_name,
-                variants: info.variants.clone(),
-                constraint_name: info.constraint_name.clone(),
-            };
-
-            // Insert into type map
-            self.types.insert(synthetic_oid, pg_type);
-
-            // Create column mapping
-            let key = (
-                info.schema.clone(),
-                info.table_name.clone(),
-                info.column_name.clone(),
-            );
-            self.check_enum_columns.insert(key, synthetic_oid);
-        }
-    }
-
-    /// Get the CHECK-inferred enum OID for a column, if any.
-    pub fn get_check_enum_oid(
-        &self,
-        schema: &str,
-        table: &str,
-        column: &str,
-    ) -> Option<OID> {
-        self.check_enum_columns
-            .get(&(schema.to_string(), table.to_string(), column.to_string()))
-            .copied()
-    }
-
-    /// Get the column mapping for CHECK-inferred enums
-    pub fn check_enum_columns(&self) -> &CheckEnumColumnMapping {
-        &self.check_enum_columns
     }
 
     /// Apply view nullability from a pre-built cache

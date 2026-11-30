@@ -25,11 +25,8 @@ const STRICT_SCHEMA: &str = r#"
         alt strict_test.loose
     );
 
-    -- Types are only generated when referenced by a function.
-    CREATE FUNCTION strict_test.get_zip(p_id INT, p_alt strict_test.loose)
-    RETURNS strict_test.zip AS $$
-        SELECT zip FROM strict_test.addresses WHERE id = p_id
-    $$ LANGUAGE sql;
+    -- Types are only generated when a view or query uses them.
+    CREATE VIEW strict_test.address_view AS SELECT id, zip, alt FROM strict_test.addresses;
 "#;
 
 #[test]
@@ -42,7 +39,6 @@ fn test_strict_domain_via_config() {
 
         pgrpc::PgrpcBuilder::new()
             .connection_string(conn_string)
-            .schema("strict_test")
             .strict_domain("strict_test.zip")
             .output_path(output_path)
             .build()
@@ -84,7 +80,7 @@ fn test_strict_domain_end_to_end() {
         execute_sql(client, STRICT_SCHEMA).expect("Should create test schema");
 
         let project = create_test_cargo_project_with(conn_string, |builder| {
-            builder.schema("strict_test").strict_domain("strict_test.zip")
+            builder.strict_domain("strict_test.zip")
         });
 
         // The TryFrom impl must live in the same crate as the generated struct
@@ -177,7 +173,6 @@ fn test_strict_domain_query_param_unwrap() {
 
         pgrpc::PgrpcBuilder::new()
             .connection_string(conn_string)
-            .schema("public")
             .strict_domain("public.zip")
             .output_path(&output_dir)
             .queries_config(pgrpc::QueriesConfig {

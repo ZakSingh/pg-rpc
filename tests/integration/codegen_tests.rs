@@ -5,8 +5,8 @@ use tempfile::TempDir;
 use crate::integration::compile_helpers::read_pretty;
 
 /// Helper to test code generation in memory without writing files
-fn test_code_generation(conn_string: &str, schemas: &[&str]) -> HashMap<String, String> {
-    generate_with(conn_string, schemas, None)
+fn test_code_generation(conn_string: &str) -> HashMap<String, String> {
+    generate_with(conn_string, None)
 }
 
 /// The query through which the tests below reach `api.get_account_by_email`:
@@ -19,15 +19,13 @@ select api.get_account_by_email(:email);
 /// Like [`test_code_generation`], with a query file as well.
 fn test_code_generation_with_queries(
     conn_string: &str,
-    schemas: &[&str],
     queries: &str,
 ) -> HashMap<String, String> {
-    generate_with(conn_string, schemas, Some(queries))
+    generate_with(conn_string, Some(queries))
 }
 
 fn generate_with(
     conn_string: &str,
-    schemas: &[&str],
     queries: Option<&str>,
 ) -> HashMap<String, String> {
     let temp_dir = TempDir::new().expect("Failed to create temp directory");
@@ -36,10 +34,6 @@ fn generate_with(
     let mut builder = PgrpcBuilder::new()
         .connection_string(conn_string)
         .output_path(output_path);
-
-    for schema in schemas {
-        builder = builder.schema(*schema);
-    }
 
     let _queries_dir = queries.map(|queries| {
         let (dir, config) = crate::integration::run_helpers::queries_config(queries);
@@ -72,7 +66,6 @@ fn test_basic_code_generation() {
     with_isolated_database_and_container(|_client, _container, conn_string| {
         let generated = test_code_generation_with_queries(
             conn_string,
-            &["public", "api"],
             GET_ACCOUNT_BY_EMAIL,
         );
 
@@ -95,7 +88,7 @@ fn test_basic_code_generation() {
 fn test_enum_generation() {
     with_isolated_database_and_container(|_client, _container, conn_string| {
         // Need api schema to trigger type generation through function usage
-        let generated = test_code_generation(conn_string, &["public", "api"]);
+        let generated = test_code_generation(conn_string,);
 
         let public_content = &generated["public.rs"];
 
@@ -114,7 +107,7 @@ fn test_enum_generation() {
 fn test_struct_generation() {
     with_isolated_database_and_container(|_client, _container, conn_string| {
         // Try generating with both schemas since api.get_account_by_email returns account type
-        let generated = test_code_generation(conn_string, &["public", "api"]);
+        let generated = test_code_generation(conn_string,);
 
         // Debug: print what files were generated
         println!(
@@ -166,7 +159,7 @@ fn test_struct_generation() {
 fn test_function_generation() {
     with_isolated_database_and_container(|_client, _container, conn_string| {
         let generated =
-            test_code_generation_with_queries(conn_string, &["api"], GET_ACCOUNT_BY_EMAIL);
+            test_code_generation_with_queries(conn_string, GET_ACCOUNT_BY_EMAIL);
 
         let api_content = &generated["queries.rs"];
 
@@ -188,7 +181,7 @@ fn test_function_generation() {
 #[test]
 fn test_error_generation() {
     with_isolated_database_and_container(|_client, _container, conn_string| {
-        let generated = test_code_generation(conn_string, &["public"]);
+        let generated = test_code_generation(conn_string,);
 
         let errors_content = &generated["errors.rs"];
 
@@ -210,7 +203,7 @@ fn test_error_generation() {
 #[test]
 fn test_constraint_enum_details() {
     with_isolated_database_and_container(|_client, _container, conn_string| {
-        let generated = test_code_generation(conn_string, &["public"]);
+        let generated = test_code_generation(conn_string,);
 
         let errors_content = &generated["errors.rs"];
 
@@ -236,7 +229,6 @@ fn test_cross_schema_references() {
     with_isolated_database_and_container(|_client, _container, conn_string| {
         let generated = test_code_generation_with_queries(
             conn_string,
-            &["public", "api"],
             GET_ACCOUNT_BY_EMAIL,
         );
 
@@ -255,7 +247,7 @@ fn test_cross_schema_references() {
 fn test_view_generation() {
     with_isolated_database_and_container(|_client, _container, conn_string| {
         // Need api schema to trigger type generation
-        let generated = test_code_generation(conn_string, &["public", "api"]);
+        let generated = test_code_generation(conn_string,);
 
         let public_content = &generated["public.rs"];
 

@@ -78,10 +78,7 @@ fn generate(conn_string: &str) -> (TempDir, String) {
 
     pgrpc::PgrpcBuilder::new()
         .connection_string(conn_string)
-        .schema("public")
-        .schema("pkg")
         .output_path(temp_dir.path())
-        .infer_view_nullability(true)
         .build()
         .expect("Should generate code");
 

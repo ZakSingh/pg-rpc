@@ -7,12 +7,11 @@ use indoc::indoc;
 use tempfile::TempDir;
 
 /// Generate `queries` against `schema` and return the prettified queries module.
-fn generate_queries(conn_string: &str, schema: &str, queries: &str) -> String {
+fn generate_queries(conn_string: &str, queries: &str) -> String {
     let (_queries_dir, config) = queries_config(queries);
     let out = TempDir::new().expect("Should create temp directory");
     pgrpc::PgrpcBuilder::new()
         .connection_string(conn_string)
-        .schema(schema)
         .queries_config(config)
         .output_path(out.path())
         .build()
@@ -39,7 +38,6 @@ fn test_procedure_with_no_parameters() {
 
         let content = generate_queries(
             conn_string,
-            "public",
             indoc! {"
                 -- name: simple_procedure :exec
                 call public.simple_procedure();
@@ -80,7 +78,6 @@ fn test_procedure_with_in_parameters() {
 
         let content = generate_queries(
             conn_string,
-            "public",
             indoc! {"
                 -- name: update_user_status :exec
                 call public.update_user_status(:user_id, :status);
@@ -122,7 +119,6 @@ fn test_procedure_with_single_inout_parameter() {
 
         let content = generate_queries(
             conn_string,
-            "public",
             indoc! {"
                 -- name: get_next_id :one
                 call public.get_next_id();
@@ -167,7 +163,6 @@ fn test_procedure_with_multiple_inout_parameters() {
 
         let content = generate_queries(
             conn_string,
-            "public",
             indoc! {"
                 -- name: get_user_info :one
                 call public.get_user_info(:user_id);
@@ -222,7 +217,7 @@ fn test_procedure_with_inout_parameters() {
             -- name: double_value :one
             call public.double_value(:value);
         "});
-        let project = generate_project(conn_string, |b| b.schema("public").queries_config(queries));
+        let project = generate_project(conn_string, |b| b.queries_config(queries));
         let content = read_pretty(project.path().join("src/generated/queries.rs"));
 
         // The INOUT parameter is both input and output.
@@ -275,7 +270,6 @@ fn test_procedure_error_handling() {
 
         let content = generate_queries(
             conn_string,
-            "public",
             indoc! {"
                 -- name: validate_input :exec
                 call public.validate_input(:value);

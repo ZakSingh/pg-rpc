@@ -270,7 +270,7 @@ mod tests {
         Config {
             errors: Some(ErrorsConfig {
                 schema: "errors".to_string(),
-                raise_function: None,
+                raise_function: "core.raise_error".to_string(),
             }),
             ..Default::default()
         }

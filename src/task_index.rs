@@ -136,7 +136,7 @@ fn task_enum(
             }
         })
         .collect();
-    let full_table_name = task_config.get_full_table_name();
+    let full_table_name = task_config.full_table_name();
     let task_schema = &task_config.schema;
 
     let enum_doc = format!(
@@ -329,11 +329,10 @@ mod tests {
 
     fn config() -> Config {
         Config {
-            schemas: vec!["api".to_string()],
             task_queue: Some(TaskQueueConfig {
                 schema: "tasks".to_string(),
-                table_schema: Some("mq".to_string()),
-                table_name: Some("task".to_string()),
+                table_schema: "mq".to_string(),
+                table_name: "task".to_string(),
                 task_name_column: "task_name".to_string(),
                 payload_column: "payload".to_string(),
             }),

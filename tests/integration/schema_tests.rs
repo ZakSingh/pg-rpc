@@ -7,8 +7,7 @@ fn test_schema_introspection() {
         // Test that we can connect and introspect the schema
         let _builder = PgrpcBuilder::new()
             .connection_string(conn_string)
-            .schema("public")
-            .schema("api");
+            ;
 
         // This should work without errors - we're testing that the database
         // connection and schema introspection works
