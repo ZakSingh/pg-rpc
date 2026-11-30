@@ -1381,6 +1381,14 @@ pub(crate) fn for_each_child(node: &N, visit: &mut dyn FnMut(&N)) -> bool {
             walk_all(&when.target_list, visit);
             walk_all(&when.values, visit);
         }
+        // `CALL p(...)`: the call as written. (`funcexpr` is only filled in
+        // by parse analysis; pg_query's generic traversal does not reach the
+        // values of named arguments.)
+        N::CallStmt(call) => {
+            if let Some(func_call) = &call.funccall {
+                visit(&N::FuncCall(func_call.clone()));
+            }
+        }
         N::WithClause(with_clause) => walk_all(&with_clause.ctes, visit),
         N::CommonTableExpr(cte) => walk_opt(cte.ctequery.as_deref(), visit),
         N::OnConflictClause(on_conflict) => walk_on_conflict(on_conflict, visit),
@@ -2360,6 +2368,7 @@ mod tests {
         assert_eq!(nullable("SELECT restock($1, p_note => $2::text)", 2), vec![false, true]);
         assert_eq!(nullable("SELECT * FROM restock($1, 1, $2)", 2), vec![false, true]);
         assert_eq!(nullable("CALL tally($1, 1, $2)", 2), vec![false, true]);
+        assert_eq!(nullable("CALL tally(p_sku => $1, p_note => $2)", 2), vec![false, true]);
         assert_eq!(
             nullable("WITH r AS (SELECT restock('a', 1, $1) AS n) SELECT n FROM r", 1),
             vec![true]
