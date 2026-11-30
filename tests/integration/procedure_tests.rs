@@ -86,7 +86,7 @@ fn test_procedure_with_in_parameters() {
         println!("{content}");
 
         assert!(
-            content.contains("pub async fn update_user_status"),
+            content.contains("pub struct UpdateUserStatus"),
             "Should generate the update_user_status function:\n{content}"
         );
         assert!(
@@ -94,7 +94,7 @@ fn test_procedure_with_in_parameters() {
             "Should issue the CALL statement for the procedure:\n{content}"
         );
         assert!(content.contains("user_id: i32"), "{content}");
-        assert!(content.contains("status: &str"), "{content}");
+        assert!(content.contains("status: &'a str"), "{content}");
     });
 }
 
@@ -237,7 +237,7 @@ fn test_procedure_with_inout_parameters() {
             "double_value",
             "",
             r#"
-    let doubled: Option<i32> = queries::double_value(&client, 21).await.expect("double_value");
+    let doubled: Option<i32> = queries::DoubleValue { value: 21 }.exec(&client).await.expect("double_value");
     assert_eq!(doubled, Some(42));
 "#,
         );

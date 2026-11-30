@@ -170,14 +170,14 @@ fn test_function_generation() {
         assert!(api_content.contains("get_account_by_email"));
 
         // Should be an async function
-        assert!(api_content.contains("pub async fn get_account_by_email"));
+        assert!(api_content.contains("pub struct GetAccountByEmail"));
 
         // Should use function-specific error type
         assert!(api_content.contains("Result<"));
         assert!(api_content.contains("GetAccountByEmailError"));
 
         // Should have proper parameter types
-        assert!(api_content.contains("email: &str"));
+        assert!(api_content.contains("email: &'a str"));
     });
 }
 

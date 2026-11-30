@@ -188,7 +188,7 @@ fn test_strict_domain_query_param_unwrap() {
         // structurally valid against the private field.
         let code = read_pretty(output_dir.join("queries.rs"));
 
-        assert!(code.contains("pub async fn get_addresses_by_zip"));
+        assert!(code.contains("pub struct GetAddressesByZip"));
         assert!(
             code.contains("as_inner()"),
             "domain unwrap in queries.rs must go through as_inner(). Got:\n{}",

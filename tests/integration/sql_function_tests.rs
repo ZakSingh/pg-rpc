@@ -118,15 +118,15 @@ fn test_sql_language_function_parsing() {
         );
 
         assert!(
-            generated.contains("pub async fn get_user_by_email"),
+            generated.contains("pub struct GetUserByEmail"),
             "Should contain SQL SELECT function:\n{generated}"
         );
         assert!(
-            generated.contains("pub async fn update_user_name"),
+            generated.contains("pub struct UpdateUserName"),
             "Should contain SQL UPDATE function:\n{generated}"
         );
         assert!(
-            generated.contains("pub async fn insert_user"),
+            generated.contains("pub struct InsertUser"),
             "Should contain PL/pgSQL function:\n{generated}"
         );
 
@@ -226,7 +226,7 @@ fn test_sql_function_with_triggers() {
         println!("{generated}");
 
         assert!(
-            generated.contains("pub async fn delete_user"),
+            generated.contains("pub struct DeleteUser"),
             "Should contain SQL delete function:\n{generated}"
         );
 

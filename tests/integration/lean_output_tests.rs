@@ -76,11 +76,11 @@ fn types_are_generated_for_what_queries_use() {
             "use test_project::lean::{Part, Sent, Returned};",
             r#"
     let sent = Sent { id: Some(1), parts: Some(vec![Part { n: Some(1) }, Part { n: Some(2) }]) };
-    assert_eq!(queries::count_parts(&client, &sent).await.expect("count_parts"), Some(2));
-    let returned: Returned = queries::a_returned(&client).await.expect("a_returned");
+    assert_eq!(queries::CountParts { sent: &sent }.exec(&client).await.expect("count_parts"), Some(2));
+    let returned: Returned = queries::AReturned.exec(&client).await.expect("a_returned");
     assert_eq!(returned.label.as_deref(), Some("x"));
-    assert_eq!(queries::used_views(&client).await.expect("used_views").len(), 0);
-    assert_eq!(queries::column_views(&client).await.expect("column_views").len(), 0);
+    assert_eq!(queries::UsedViews.exec(&client).await.expect("used_views").len(), 0);
+    assert_eq!(queries::ColumnViews.exec(&client).await.expect("column_views").len(), 0);
 "#,
         );
     });
@@ -151,9 +151,9 @@ fn a_query_runs_in_its_span() {
     let names = Names::default();
     tracing::subscriber::set_global_default(names.clone()).expect("subscriber");
 
-    queries::add_spanned(&client, 1).await.expect("add_spanned");
-    assert_eq!(queries::count_spanned(&client).await.expect("count_spanned"), 1);
-    assert_eq!(queries::spanned_ids(&client).await.expect("spanned_ids"), vec![1]);
+    queries::AddSpanned { id: 1 }.exec(&client).await.expect("add_spanned");
+    assert_eq!(queries::CountSpanned.exec(&client).await.expect("count_spanned"), 1);
+    assert_eq!(queries::SpannedIds.exec(&client).await.expect("spanned_ids"), vec![1]);
 
     let created = names.created.lock().unwrap().clone();
     let ours: Vec<&str> = created.iter().copied().filter(|name| name.starts_with("queries.")).collect();

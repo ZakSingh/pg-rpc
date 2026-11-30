@@ -56,12 +56,10 @@ fn a_query_calls_a_function_with_its_types_nullability_and_errors() {
             -- name: find_skus :many
             select sku from shop.item where sku::text like :query order by sku;
         "});
-        let query_file = queries.paths[0].clone();
 
         let project = generate_project(conn_string, |b| {
             b
                 .queries_config(queries)
-                .named_params([query_file])
         });
 
         // The schema module holds the schema's types, and nothing callable.
@@ -72,8 +70,8 @@ fn a_query_calls_a_function_with_its_types_nullability_and_errors() {
         assert!(!schema.contains("RestockError"), "{schema}");
 
         let unit = std::fs::read_to_string(generated.join("queries/restock.rs")).unwrap();
-        assert!(unit.contains("pub struct RestockParams<'a>"), "{unit}");
-        assert!(unit.contains("args: RestockParams<'_>"), "{unit}");
+        assert!(unit.contains("pub struct Restock<'a>"), "{unit}");
+        assert!(unit.contains("impl super::runtime::Query for Restock<'_>"), "{unit}");
 
         run_binary(
             &project,
@@ -86,38 +84,38 @@ fn a_query_calls_a_function_with_its_types_nullability_and_errors() {
     // OUT columns: the declared (domain) type, NOT NULL where the function's
     // comment says so. An argument passed as None takes its fallback; `note`
     // is optional because `p_note` defaults to NULL.
-    let row = queries::restock(&client, queries::RestockParams { sku: &sku, by: None, note: None })
+    let row = queries::Restock { sku: &sku, by: None, note: None }.exec(&client)
         .await
         .expect("restock");
     let (got, qty, note): (Sku, i32, Option<String>) = (row.sku, row.qty, row.note);
     assert_eq!((got.0.as_str(), qty, note), ("AB-1", 4, None));
 
-    let row = queries::restock(&client, queries::RestockParams { sku: &sku, by: Some(5), note: Some("more") })
+    let row = queries::Restock { sku: &sku, by: Some(5), note: Some("more") }.exec(&client)
         .await
         .expect("restock");
     assert_eq!((row.qty, row.note.as_deref()), (9, Some("more")));
-    let row = queries::restock(&client, queries::RestockParams { sku: &sku, by: None, note: None })
+    let row = queries::Restock { sku: &sku, by: None, note: None }.exec(&client)
         .await
         .expect("restock");
     assert_eq!(row.qty, 10);
 
     // What the function raises is in the query's error enum.
     let missing = Sku("ZZ-9".to_string());
-    match queries::restock(&client, queries::RestockParams { sku: &missing, by: None, note: None }).await {
+    match (queries::Restock { sku: &missing, by: None, note: None }).exec(&client).await {
         Err(queries::RestockError::NoDataFound(_)) => {}
         other => panic!("expected NoDataFound, got {other:?}"),
     }
 
     // A returned value: the domain, and not an Option.
-    let first: Sku = queries::first_sku(&client).await.expect("first_sku");
+    let first: Sku = queries::FirstSku.exec(&client).await.expect("first_sku");
     assert_eq!(first.0, "AB-1");
 
     // A parameter may have the name of a local of the generated function.
-    let found: Vec<Sku> = queries::find_skus(&client, queries::FindSkusParams { query: "AB%" }).await.expect("find_skus");
+    let found: Vec<Sku> = queries::FindSkus { query: "AB%" }.exec(&client).await.expect("find_skus");
     assert_eq!(found.len(), 1);
 
     // A set of composites: one value per row.
-    let items: Vec<Item> = queries::skus(&client).await.expect("skus");
+    let items: Vec<Item> = queries::Skus.exec(&client).await.expect("skus");
     assert_eq!(items.len(), 1);
     assert_eq!(items[0].qty, 10);
 "#,

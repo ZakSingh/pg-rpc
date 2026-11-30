@@ -42,6 +42,7 @@ mod pg_rel;
 mod pg_type;
 pub mod query_index;
 pub mod query_introspector;
+mod read_only;
 pub mod rel_index;
 mod row_struct;
 pub mod sql_parser;
@@ -253,22 +254,12 @@ impl PgrpcBuilder {
         self
     }
 
-    /// Give the functions generated from the query files in `paths` (paths
-    /// or globs) their parameters by name, as the fields of a struct:
-    /// `f(client, FParams { account_id: 1 })` instead of `f(client, 1)`.
-    /// The files must also be covered by [`Self::query_path`] or a
-    /// [`Self::query_target`].
-    pub fn named_params(mut self, paths: impl IntoIterator<Item = impl Into<String>>) -> Self {
-        self.config.named_params.extend(paths.into_iter().map(Into::into));
-        self
-    }
-
-    /// Enable or disable tracing spans around generated functions
+    /// Enable or disable tracing spans around generated queries
     ///
-    /// Each generated function is then wrapped in a span named
+    /// Each query's `exec` then runs in a span named
     /// `queries.<name>`, which makes it easier to tell which one caused an
-    /// error. Arguments are never captured, so secrets passed to generated
-    /// functions stay out of logs and traces.
+    /// error. Parameters are never captured, so secrets passed to a query
+    /// stay out of logs and traces.
     ///
     /// Users must add `tracing = "0.1"` to their Cargo.toml when this is enabled.
     pub fn enable_tracing(mut self, enabled: bool) -> Self {
@@ -471,7 +462,6 @@ impl PgrpcBuilder {
             .iter()
             .map(|target| sql_parser::matching_files(&target.paths))
             .collect::<anyhow::Result<_>>()?;
-        let named_files = sql_parser::matching_files(&config.named_params)?;
         let mut main_queries = Vec::new();
         let mut target_queries: Vec<Vec<&query_introspector::IntrospectedQuery>> =
             vec![Vec::new(); config.query_targets.len()];
@@ -487,7 +477,7 @@ impl PgrpcBuilder {
 
         if !main_queries.is_empty() {
             let query_code =
-                generate_query_code(&main_queries, &ty_index, &rel_index, config, &named_files)
+                generate_query_code(&main_queries, &ty_index, &rel_index, config)
                 .context("failed to generate query code")?;
             add_own_module(QUERIES_MODULE, query_code)?;
         }
@@ -523,7 +513,7 @@ impl PgrpcBuilder {
 
         for (target, queries) in config.query_targets.iter().zip(&target_queries) {
             let query_code =
-                generate_query_code(queries, &ty_index, &rel_index, config, &named_files)
+                generate_query_code(queries, &ty_index, &rel_index, config)
                 .context("failed to generate query code")?;
             let mod_file = generate_target_mod_file(target, &modules)?;
             let target_modules = BTreeMap::from([(QUERIES_MODULE.to_string(), query_code)]);
@@ -861,19 +851,16 @@ fn generate_query_code(
     ty_index: &TypeIndex,
     rel_index: &rel_index::RelIndex,
     config: &Config,
-    named_files: &std::collections::HashSet<PathBuf>,
 ) -> anyhow::Result<Module> {
     let date_serde_module = datetime_serde_reexport();
 
+    // Nothing else is imported: a query's struct is named after the query,
+    // and an import of that name would collide with it.
     let mut module = Module::single(quote! {
-        use postgres_types::private::BytesMut;
-        use postgres_types::{IsNull, ToSql, Type};
-        use rust_decimal::Decimal;
-
         #date_serde_module
     });
     for (name, tokens) in
-        codegen::codegen_queries(queries, ty_index, rel_index, config, named_files)?
+        codegen::codegen_queries(queries, ty_index, rel_index, config)?
     {
         module.add_unit(&name, tokens);
     }

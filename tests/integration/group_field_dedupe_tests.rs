@@ -76,7 +76,7 @@ select id, "g__val", "g__Val" from gd.tabled();
 
     // Fields are read through their distinct Rust names; views and queries
     // still serialize each under its column name.
-    let rows = queries::rows(&client).await.expect("rows");
+    let rows = queries::Rows.exec(&client).await.expect("rows");
     let row = &rows[0];
     let pair = serde_json::json!([row.owner2.val, row.owner2.val2]);
     assert_eq!(pair, serde_json::json!([10, 20]));
@@ -88,21 +88,21 @@ select id, "g__val", "g__Val" from gd.tabled();
     assert_eq!(json(as_json.clone(), &["owner2", "Val"]), 20);
 
     // The same shape through the composite codec, both ways.
-    let packed = queries::packed(&client).await.expect("packed").expect("a row");
+    let packed = queries::Packed.exec(&client).await.expect("packed").expect("a row");
     assert_eq!(serde_json::json!([packed.owner2.val, packed.owner2.val2]), serde_json::json!([10, 20]));
-    let echoed = queries::echo(&client, &packed).await.expect("echo").expect("a row");
+    let echoed = queries::Echo { v: &packed }.exec(&client).await.expect("echo").expect("a row");
     assert_eq!(serde_json::to_value(&echoed).expect("json"), as_json);
 
-    let outs = queries::outs(&client).await.expect("outs");
+    let outs = queries::Outs.exec(&client).await.expect("outs");
     assert_eq!(
         serde_json::json!([outs.id, outs.owner, outs.owner2.val, outs.owner2.val2]),
         serde_json::json!([1, 1, 10, 20])
     );
 
-    let tabled = queries::tabled(&client).await.expect("tabled");
+    let tabled = queries::Tabled.exec(&client).await.expect("tabled");
     assert_eq!(serde_json::json!([tabled[0].g.val, tabled[0].g.val2]), serde_json::json!([10, 20]));
 
-    let grouped = queries::grouped(&client).await.expect("grouped");
+    let grouped = queries::Grouped.exec(&client).await.expect("grouped");
     assert_eq!((grouped.id, grouped.owner, grouped.owner2.val, grouped.owner2.val2), (1, 1, 10, 20));
     let json = serde_json::to_value(&grouped).expect("json");
     assert_eq!(json["owner2"]["val"], 10);

@@ -51,7 +51,7 @@ fn optional_view_group_with_non_json_first_column() {
             "view_groups",
             "",
             r#"
-    let items = queries::items(&client).await.expect("rows of the view");
+    let items = queries::Items.exec(&client).await.expect("rows of the view");
     assert_eq!(items.len(), 2);
 
     let owner = items[0].owner.as_ref().expect("item 1 has an owner");

@@ -102,7 +102,7 @@ fn test_recursive_cte_tree_traversal() {
         let (_dir, code) = generate_queries(conn_string, sql);
 
         assert!(
-            code.contains("pub async fn category_tree"),
+            code.contains("pub struct CategoryTree"),
             "should generate async fn"
         );
         assert!(
@@ -191,7 +191,7 @@ fn test_multi_cte_pipeline_with_data_modification() {
 
         let (_dir, code) = generate_queries(conn_string, sql);
 
-        assert!(code.contains("pub async fn publish_with_tag"));
+        assert!(code.contains("pub struct PublishWithTag"));
         assert!(
             code.contains("Result<PublishWithTagRow"),
             "one query returns the row type directly"
@@ -227,7 +227,7 @@ fn test_unnest_with_ordinality() {
 
         let (_dir, code) = generate_queries(conn_string, sql);
 
-        assert!(code.contains("pub async fn zip_names_and_ages"));
+        assert!(code.contains("pub struct ZipNamesAndAges"));
         assert!(code.contains("Result<Vec<ZipNamesAndAgesRow>"));
         assert!(code.contains("pub struct ZipNamesAndAgesRow"));
         // `unnest` propagates whatever NULLs were in the source array, so we
@@ -257,7 +257,7 @@ fn test_jsonb_to_recordset() {
 
         let (_dir, code) = generate_queries(conn_string, sql);
 
-        assert!(code.contains("pub async fn parse_events"));
+        assert!(code.contains("pub struct ParseEvents"));
         assert!(code.contains("Result<Vec<ParseEventsRow>"));
         assert!(code.contains("pub struct ParseEventsRow"));
         // jsonb_to_recordset columns are nullable — any row may be missing keys.
@@ -305,7 +305,7 @@ fn test_window_functions_nullability() {
 
         let (_dir, code) = generate_queries(conn_string, sql);
 
-        assert!(code.contains("pub async fn event_stream"));
+        assert!(code.contains("pub struct EventStream"));
         assert!(code.contains("Result<Vec<EventStreamRow>"));
         // `id` and `actor_id` come straight from the base table — NOT NULL on both.
         assert!(code.contains("pub id: i32"));
@@ -357,7 +357,7 @@ fn test_full_outer_join_with_coalesce() {
 
         let (_dir, code) = generate_queries(conn_string, sql);
 
-        assert!(code.contains("pub async fn budget_vs_spend"));
+        assert!(code.contains("pub struct BudgetVsSpend"));
         assert!(code.contains("Result<Vec<BudgetVsSpendRow>"));
         // KNOWN GAP: `COALESCE(b.department, s.department)` over a FULL OUTER
         // JOIN of `b` and `s` is provably NOT NULL — every FOJ row has at
@@ -426,7 +426,7 @@ fn test_lateral_join_with_limit_one() {
 
         let (_dir, code) = generate_queries(conn_string, sql);
 
-        assert!(code.contains("pub async fn accounts_with_latest_login"));
+        assert!(code.contains("pub struct AccountsWithLatestLogin"));
         assert!(code.contains("Result<Vec<AccountsWithLatestLoginRow>"));
         assert!(code.contains("pub id: i32"));
         assert!(code.contains("pub email: String"));
@@ -724,7 +724,7 @@ fn test_greatest_least_nullability() {
 
         let (_dir, code) = generate_queries(conn_string, sql);
 
-        assert!(code.contains("pub async fn min_max_nullability"));
+        assert!(code.contains("pub struct MinMaxNullability"));
 
         // At least one NOT NULL argument ⇒ the result is NOT NULL, because
         // GREATEST/LEAST skip NULL inputs.
@@ -796,7 +796,7 @@ fn test_cast_to_domain_preserves_domain_type() {
 
         let (_dir, code) = generate_queries(conn_string, sql);
 
-        assert!(code.contains("pub async fn capture_breakdown"));
+        assert!(code.contains("pub struct CaptureBreakdown"));
 
         // The same cast in a RETURNING list.
         assert!(

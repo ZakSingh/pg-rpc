@@ -107,7 +107,7 @@ fn test_function_out_params_query_syntax() {
 
         // Test single OUT parameter function
         assert!(
-            content.contains("pub async fn get_current_time"),
+            content.contains("pub struct GetCurrentTime"),
             "Should generate function for single OUT parameter"
         );
         assert!(
@@ -117,7 +117,7 @@ fn test_function_out_params_query_syntax() {
 
         // Test multiple OUT parameters function
         assert!(
-            content.contains("pub async fn get_server_info"),
+            content.contains("pub struct GetServerInfo"),
             "Should generate function for multiple OUT parameters"
         );
         // (Wrappers named this `...Out`; a query's result struct is `...Row`.)
@@ -144,7 +144,7 @@ fn test_function_out_params_query_syntax() {
 
         // Test RETURNS TABLE function
         assert!(
-            content.contains("pub async fn list_numbers"),
+            content.contains("pub struct ListNumbers"),
             "Should generate function for RETURNS TABLE"
         );
         assert!(

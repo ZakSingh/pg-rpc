@@ -95,7 +95,6 @@ fn test_composite_type_fromsql_generation() {
             -- name: get_test_person :one
             select api.get_test_person();
         "});
-        let query_file = queries.paths[0].clone();
         let project_dir = create_test_cargo_project_with(conn_string, |b| {
             b
                 .queries_config(queries)
@@ -121,7 +120,7 @@ fn test_composite_type_fromsql_generation() {
                 let client = pool.get().await.expect("Failed to get client");
                 
                 // Test calling function that returns composite type.
-                let contact = get_test_contact(&client)
+                let contact = GetTestContact.exec(&client)
                     .await
                     .expect("Should get contact")
                     .expect("Contact should not be null");
@@ -130,7 +129,7 @@ fn test_composite_type_fromsql_generation() {
                 println!("Contact email: {:?}", contact.email);
 
                 // Test calling function that returns nested composite type
-                let person = get_test_person(&client)
+                let person = GetTestPerson.exec(&client)
                     .await
                     .expect("Should get person")
                     .expect("Person should not be null");
@@ -231,7 +230,6 @@ fn test_nested_composite_extraction() {
             -- name: get_test_employee :one
             select api.get_test_employee();
         "});
-        let query_file = queries.paths[0].clone();
         let project_dir = create_test_cargo_project_with(conn_string, |b| {
             b
                 .queries_config(queries)
@@ -257,7 +255,7 @@ fn test_nested_composite_extraction() {
                 let client = pool.get().await.expect("Failed to get client");
                 
                 // Test calling function that returns deeply nested composite type
-                let employee = get_test_employee(&client)
+                let employee = GetTestEmployee.exec(&client)
                     .await
                     .expect("Should get employee")
                     .expect("Employee should not be null");
