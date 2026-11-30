@@ -22,10 +22,9 @@ fn test_composite_type_bulk_not_null() {
                 );
                 COMMENT ON TYPE test_bulk.user_info IS 'User information @pgrpc_not_null(id, email, name)';
 
-                -- pgrpc only emits types reachable from a function/view/query, so
-                -- expose a trivial wrapper to anchor the composite type for codegen.
-                CREATE FUNCTION test_bulk.get_user_info() RETURNS test_bulk.user_info
-                  LANGUAGE sql AS $$ SELECT NULL::test_bulk.user_info $$;
+                -- pgrpc only emits types reachable from a view or query, so
+                -- a trivial view anchors the composite type for codegen.
+                CREATE VIEW test_bulk.user_infos AS SELECT NULL::test_bulk.user_info AS info;
             "},
         )
         .expect("Should create schema and composite type");
@@ -36,7 +35,6 @@ fn test_composite_type_bulk_not_null() {
 
         pgrpc::PgrpcBuilder::new()
             .connection_string(conn_string)
-            .schema("test_bulk")
             .output_path(output_path)
             .build()
             .expect("Should generate code");
@@ -79,8 +77,7 @@ fn test_column_annotation_precedence() {
                 -- Email should still use type-level annotation
 
                 -- Anchor the type so codegen actually emits a struct for it.
-                CREATE FUNCTION test_precedence.get_contact_info() RETURNS test_precedence.contact_info
-                  LANGUAGE sql AS $$ SELECT NULL::test_precedence.contact_info $$;
+                CREATE VIEW test_precedence.contact_infos AS SELECT NULL::test_precedence.contact_info AS info;
             "},
         )
         .expect("Should create schema and composite type");
@@ -91,7 +88,6 @@ fn test_column_annotation_precedence() {
 
         pgrpc::PgrpcBuilder::new()
             .connection_string(conn_string)
-            .schema("test_precedence")
             .output_path(output_path)
             .build()
             .expect("Should generate code");

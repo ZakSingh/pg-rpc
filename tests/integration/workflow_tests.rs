@@ -32,8 +32,6 @@ fn test_complete_workflow() {
         PgrpcBuilder::new()
             .connection_string(conn_string)
             .output_path(output_path)
-            .schema("public")
-            .schema("api")
             .queries_config(queries)
             .build()
             .expect("Code generation should succeed");
@@ -111,9 +109,6 @@ select test_schema.get_test_by_name(:name);
         PgrpcBuilder::new()
             .connection_string(conn_string)
             .output_path(output_path)
-            .schema("public")
-            .schema("api")
-            .schema("test_schema")
             .queries_config(queries)
             .build()
             .expect("Code generation should succeed");
@@ -155,7 +150,6 @@ fn test_configuration_options() {
         PgrpcBuilder::new()
             .connection_string(conn_string)
             .output_path(output_path)
-            .schema("public")
             .type_mapping("citext", "String") // Map citext to String
             .build()
             .expect("Code generation should succeed");
@@ -186,7 +180,6 @@ fn test_error_handling_workflow() {
         PgrpcBuilder::new()
             .connection_string(conn_string)
             .output_path(output_path)
-            .schema("public")
             .build()
             .expect("Code generation should succeed");
 
@@ -218,7 +211,6 @@ fn test_incremental_schema_changes() {
         PgrpcBuilder::new()
             .connection_string(conn_string)
             .output_path(output_path)
-            .schema("public")
             .build()
             .expect("Initial code generation should succeed");
 
@@ -246,7 +238,6 @@ fn test_incremental_schema_changes() {
         PgrpcBuilder::new()
             .connection_string(conn_string)
             .output_path(output_path)
-            .schema("public")
             .build()
             .expect("Updated code generation should succeed");
 
@@ -296,8 +287,6 @@ fn test_view_and_function_workflow() {
         PgrpcBuilder::new()
             .connection_string(conn_string)
             .output_path(output_path)
-            .schema("public")
-            .schema("api")
             .queries_config(queries)
             .build()
             .expect("Code generation should succeed");

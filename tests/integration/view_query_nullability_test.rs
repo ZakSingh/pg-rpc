@@ -59,9 +59,7 @@ SELECT * FROM view_one;
 
         let mut builder = PgrpcBuilder::new()
             .connection_string(conn_string)
-            .schema("public")
-            .output_path(&output_dir)
-            .infer_view_nullability(true);
+            .output_path(&output_dir);
 
         builder = builder.queries_config(pgrpc::QueriesConfig {
             paths: vec![sql_file_path.to_string_lossy().to_string()],
@@ -168,9 +166,7 @@ SELECT * FROM user_posts;
 
         let mut builder = pgrpc::PgrpcBuilder::new()
             .connection_string(conn_string)
-            .schema("public")
-            .output_path(&output_dir)
-            .infer_view_nullability(true);
+            .output_path(&output_dir);
 
         builder = builder.queries_config(pgrpc::QueriesConfig {
             paths: vec![sql_file_path.to_string_lossy().to_string()],
@@ -260,9 +256,7 @@ SELECT * FROM product_stats;
 
         let mut builder = pgrpc::PgrpcBuilder::new()
             .connection_string(conn_string)
-            .schema("public")
-            .output_path(&output_dir)
-            .infer_view_nullability(true);
+            .output_path(&output_dir);
 
         builder = builder.queries_config(pgrpc::QueriesConfig {
             paths: vec![sql_file_path.to_string_lossy().to_string()],

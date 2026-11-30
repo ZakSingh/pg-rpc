@@ -26,9 +26,7 @@ fn test_view_nullability_simple() {
 
         pgrpc::PgrpcBuilder::new()
             .connection_string(conn_string)
-            .schema("public")
             .output_path(output_path)
-            .infer_view_nullability(true)
             .build()
             .expect("Should generate code");
 
@@ -84,9 +82,7 @@ fn test_view_nullability_with_joins() {
 
         pgrpc::PgrpcBuilder::new()
             .connection_string(conn_string)
-            .schema("public")
             .output_path(output_path)
-            .infer_view_nullability(true)
             .build()
             .expect("Should generate code");
 
@@ -140,9 +136,7 @@ fn test_view_nullability_with_aggregates() {
 
         pgrpc::PgrpcBuilder::new()
             .connection_string(conn_string)
-            .schema("public")
             .output_path(output_path)
-            .infer_view_nullability(true)
             .build()
             .expect("Should generate code");
 
@@ -163,52 +157,6 @@ fn test_view_nullability_with_aggregates() {
         // - last_sale_date would be Option (MAX can return NULL)
 
         println!("View with aggregates nullability test completed!");
-    });
-}
-
-#[test]
-fn test_view_nullability_disabled() {
-    with_isolated_database_and_container(|client, _container, conn_string| {
-        // Create test table and view
-        execute_sql(
-            client,
-            r#"
-            CREATE TABLE items (
-                id SERIAL PRIMARY KEY,
-                name TEXT NOT NULL
-            );
-            
-            CREATE VIEW item_view AS
-            SELECT id, name FROM items;
-        "#,
-        )
-        .expect("Should create table and view");
-
-        // Generate code with nullability inference disabled
-        let temp_dir = TempDir::new().expect("Should create temp directory");
-        let output_path = temp_dir.path();
-
-        pgrpc::PgrpcBuilder::new()
-            .connection_string(conn_string)
-            .schema("public")
-            .output_path(output_path)
-            .infer_view_nullability(false)
-            .build()
-            .expect("Should generate code");
-
-        // Read the generated code
-        let public_content =
-            crate::integration::read_generated(output_path.join("public.rs")).expect("Should read public.rs");
-
-        // Check that the view struct was generated
-        assert!(
-            public_content.contains("struct ItemView"),
-            "Should generate ItemView struct"
-        );
-
-        // With inference disabled, all fields should be Option unless manually annotated
-
-        println!("View nullability disabled test completed!");
     });
 }
 
@@ -240,9 +188,7 @@ fn test_view_with_manual_annotations() {
 
         pgrpc::PgrpcBuilder::new()
             .connection_string(conn_string)
-            .schema("public")
             .output_path(output_path)
-            .infer_view_nullability(true)
             .build()
             .expect("Should generate code");
 

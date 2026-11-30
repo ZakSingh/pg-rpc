@@ -40,7 +40,7 @@ fn grouped_out_params_from_an_outer_join_are_optional() {
             -- name: pets :many
             select id, name, owner__id, owner__name from gp.pets();
         "});
-        let project = generate_project(conn_string, |b| b.schema("gp").queries_config(queries));
+        let project = generate_project(conn_string, |b| b.queries_config(queries));
         run_binary(
             &project,
             conn_string,
@@ -92,6 +92,8 @@ fn bad_annotations_are_generation_errors() {
             create domain ann.code as text;
             comment on domain ann.code is '@pgrpc_strict';
             create function ann.code() returns ann.code language sql as $$ select 'a' $$;
+            -- a type's annotations are checked once a view or query uses the type
+            create view ann.v as select null::ann.pair as pair, null::ann.code as code;
 
             create table ann.t (id int primary key, n int constraint n_positive check (n > 0));
             comment on constraint n_positive on ann.t is '@pgrpc_field(n)';
@@ -103,7 +105,6 @@ fn bad_annotations_are_generation_errors() {
         let result = std::panic::catch_unwind(|| {
             pgrpc::PgrpcBuilder::new()
                 .connection_string(conn_string)
-                .schema("ann")
                 .output_path(out.path())
                 .build()
         });
@@ -139,7 +140,7 @@ fn not_null_all_with_nullable_exceptions_and_config_builders() {
             create type nn.item as (id int, name text, note text, extra text);
             comment on type nn.item is 'An item. @pgrpc_not_null(*) @pgrpc_nullable(note)';
             comment on column nn.item.extra is '@pgrpc_nullable';
-            create function nn.item() returns nn.item language sql as $$ select 1, 'a', null, null $$;
+            create view nn.items as select null::nn.item as item;
             "#,
         )
         .expect("schema");
@@ -147,7 +148,6 @@ fn not_null_all_with_nullable_exceptions_and_config_builders() {
         let out = tempfile::TempDir::new().expect("temp dir");
         pgrpc::PgrpcBuilder::new()
             .connection_string(conn_string)
-            .schema("nn")
             .builder_type("nn.item")
             .output_path(out.path())
             .build()
@@ -226,7 +226,6 @@ fn sql_function_result_nullability_needs_a_certain_row() {
         let out = tempfile::TempDir::new().expect("temp dir");
         pgrpc::PgrpcBuilder::new()
             .connection_string(conn_string)
-            .schema("rn")
             .queries_config(queries)
             .output_path(out.path())
             .build()
@@ -336,7 +335,7 @@ fn unnamed_variadic_and_sql_standard_functions() {
             -- name: plus_one :one
             select sig.plus_one(:n);
         "});
-        let project = generate_project(conn_string, |b| b.schema("sig").queries_config(queries));
+        let project = generate_project(conn_string, |b| b.queries_config(queries));
         let queries_rs = read_pretty(project.path().join("src/generated/queries.rs"));
 
         // The SQL-standard body was found and analyzed: the insert's

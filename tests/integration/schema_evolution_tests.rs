@@ -171,8 +171,7 @@ fn old_client_survives_additive_schema_changes() {
         let function_queries = function_queries_path.to_string_lossy().to_string();
 
         let project = create_test_cargo_project_with(conn_string, |b| {
-            b.schema("public")
-                .schema("api")
+            b
                 .queries_config(pgrpc::QueriesConfig {
                     paths: vec![
                         queries_path.to_string_lossy().to_string(),
@@ -459,7 +458,6 @@ fn duplicate_result_column_names_are_rejected() {
         let err = pgrpc::PgrpcBuilder::new()
             .connection_string(conn_string)
             .output_path(dir.path().join("out"))
-            .schema("public")
             .queries_config(pgrpc::QueriesConfig {
                 paths: vec![queries_path.to_string_lossy().to_string()],
             })

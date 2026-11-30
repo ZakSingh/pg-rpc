@@ -60,7 +60,7 @@ fn a_query_calls_a_function_with_its_types_nullability_and_errors() {
         let query_file = queries.paths[0].clone();
 
         let project = generate_project(conn_string, |b| {
-            b.schema("shop")
+            b
                 .queries_config(queries)
                 .query_builders([query_file])
         });

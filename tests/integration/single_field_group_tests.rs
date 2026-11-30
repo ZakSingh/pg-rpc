@@ -88,7 +88,6 @@ fn single_field_group_emits_null_probe_sentinel() {
 
         PgrpcBuilder::new()
             .connection_string(conn_string)
-            .schema("public")
             .output_path(&output_dir)
             .queries_config(pgrpc::QueriesConfig {
                 paths: vec![sql_file.to_string_lossy().to_string()],
@@ -146,7 +145,7 @@ fn single_field_group_decodes_at_runtime() {
     with_isolated_database_and_container(|client, _container, conn_string| {
         execute_sql(client, SCHEMA_SQL).expect("create repro schema");
 
-        let project = create_test_cargo_project(conn_string, vec!["public"]);
+        let project = create_test_cargo_project(conn_string);
         let project_dir = project.path();
 
         let sql_file = project_dir.join("repro.sql");
@@ -154,7 +153,7 @@ fn single_field_group_decodes_at_runtime() {
 
         // Regenerate so the test project picks up `repro.sql`.
         regenerate_test_cargo_project(project_dir, conn_string, |builder| {
-            builder.schema("public").queries_config(pgrpc::QueriesConfig {
+            builder.queries_config(pgrpc::QueriesConfig {
                 paths: vec![sql_file.to_string_lossy().to_string()],
             })
         });

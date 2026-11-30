@@ -52,11 +52,7 @@ fn generate(conn_string: &str, sql: &str) -> String {
     let output_dir = temp_dir.path().join("generated");
     PgrpcBuilder::new()
         .connection_string(conn_string)
-        .schema("app")
-        .schema("public")
-        .schema("hidden")
         .output_path(&output_dir)
-        .infer_view_nullability(true)
         .queries_config(pgrpc::QueriesConfig {
             paths: vec![sql_file.to_string_lossy().to_string()],
         })

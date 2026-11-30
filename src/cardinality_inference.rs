@@ -40,8 +40,6 @@ pub enum InferredCardinality {
     Many,
     /// No rows returned (returns ())
     Exec,
-    /// No rows returned, returns affected row count (returns u64)
-    ExecRows,
 }
 
 impl From<InferredCardinality> for QueryType {
@@ -51,7 +49,6 @@ impl From<InferredCardinality> for QueryType {
             InferredCardinality::Opt => QueryType::Opt,
             InferredCardinality::Many => QueryType::Many,
             InferredCardinality::Exec => QueryType::Exec,
-            InferredCardinality::ExecRows => QueryType::ExecRows,
         }
     }
 }
@@ -1897,9 +1894,7 @@ mod tests {
             callees: BTreeSet::new(),
         };
         let fn_index = FunctionIndex::from_fns(
-            [function(1, "explode", true), function(2, "tidy", false)],
-            &["public"],
-        );
+            [function(1, "explode", true), function(2, "tidy", false)]);
         let rel_index = rel_index_with_users_pk();
         let analyzer = CardinalityAnalyzer::new(&rel_index).with_fn_index(Some(&fn_index));
 

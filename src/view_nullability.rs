@@ -140,9 +140,6 @@ impl ViewNullabilityCache {
         self.by_oid.len()
     }
 
-    pub fn is_empty(&self) -> bool {
-        self.by_oid.is_empty()
-    }
 }
 
 /// Columns of a relation that has no catalog entry: a CTE, a FROM-clause

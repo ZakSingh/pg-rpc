@@ -205,11 +205,6 @@ impl Annotations {
         }
     }
 
-    /// [`Self::child_not_null`] for a child that has no comment of its own.
-    pub fn names_not_null(&self, name: &str) -> bool {
-        self.child_not_null(name, &Annotations::default())
-    }
-
     /// The annotations that mean nothing at `site`, one message each.
     pub fn misplaced(&self, site: Site) -> Vec<String> {
         let mut errors = Vec::new();
@@ -430,14 +425,14 @@ mod tests {
     fn child_resolution() {
         let none = Annotations::default();
         let ty = ok("@pgrpc_not_null(*) @pgrpc_nullable(note)");
-        assert!(ty.names_not_null("id"));
-        assert!(!ty.names_not_null("note"));
+        assert!(ty.child_not_null("id", &Annotations::default()));
+        assert!(!ty.child_not_null("note", &Annotations::default()));
         assert!(ty.child_not_null("note", &ok("@pgrpc_not_null")));
         assert!(!ty.child_not_null("id", &ok("@pgrpc_nullable")));
 
         let ty = ok("@pgrpc_not_null(a)");
-        assert!(ty.names_not_null("a"));
-        assert!(!ty.names_not_null("b"));
+        assert!(ty.child_not_null("a", &Annotations::default()));
+        assert!(!ty.child_not_null("b", &Annotations::default()));
         assert!(none.child_not_null("b", &ok("@pgrpc_not_null")));
     }
 

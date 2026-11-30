@@ -1,13 +1,13 @@
 use crate::config::Config;
 use crate::exceptions::PgException;
-use crate::ident::{ident_tokens, sanitize_ident, sql_to_rs_ident, CaseType, CaseType::Pascal};
+use crate::ident::{ident_tokens, sanitize_ident, sql_to_rs_ident, CaseType::Pascal};
 use crate::pg_constraint::Constraint;
 use crate::pg_id::PgId;
 use crate::pg_rel::PgRelKind;
 use crate::rel_index::RelIndex;
 use heck::ToPascalCase;
 use proc_macro2::TokenStream;
-use quote::{format_ident, quote};
+use quote::quote;
 use std::collections::{BTreeMap, BTreeSet};
 use std::ops::Deref;
 
@@ -493,9 +493,9 @@ pub fn collect_table_constraints(rel_index: &RelIndex) -> BTreeMap<PgId, Vec<Con
     table_constraints
 }
 
-/// Generates constraint enums for each table, each with `name()`,
-/// `message()` and `field()` accessors and a `Display` that prints the
-/// Postgres constraint name.
+/// Generates constraint enums for each table, each with `name()` and a
+/// `Display` that prints the Postgres constraint name. Messages are looked
+/// up by name (see [`generate_constraint_message_lookup`]).
 pub fn generate_constraint_enums(
     table_constraints: &BTreeMap<PgId, Vec<Constraint>>,
 ) -> Vec<TokenStream> {
@@ -528,14 +528,6 @@ pub fn generate_constraint_enums(
             let name = name.as_str();
             quote! { #enum_name::#v => #name }
         });
-        let message_arms = variants.iter().map(|(v, c)| match c.message() {
-            Some(m) => quote! { #enum_name::#v => Some(#m) },
-            None => quote! { #enum_name::#v => None },
-        });
-        let field_arms = variants.iter().map(|(v, c)| match c.field() {
-            Some(f) => quote! { #enum_name::#v => Some(#f) },
-            None => quote! { #enum_name::#v => None },
-        });
 
         enums.push(quote! {
             #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -551,31 +543,6 @@ pub fn generate_constraint_enums(
                     match self {
                         #(#name_arms),*
                     }
-                }
-
-                /// The `@pgrpc_message` from the constraint's comment, if it has one.
-                pub fn message(&self) -> Option<&'static str> {
-                    match self {
-                        #(#message_arms),*
-                    }
-                }
-
-                /// The field the message belongs to: the single constrained
-                /// column, or the `@pgrpc_field` override. `None` for
-                /// multi-column constraints without an override and for
-                /// `@pgrpc_field()`.
-                pub fn field(&self) -> Option<&'static str> {
-                    match self {
-                        #(#field_arms),*
-                    }
-                }
-
-                /// `message()` and `field()` together, when the constraint is tagged.
-                pub fn user_message(&self) -> Option<ConstraintMessage> {
-                    Some(ConstraintMessage {
-                        message: self.message()?,
-                        field: self.field(),
-                    })
                 }
             }
 
@@ -768,40 +735,13 @@ pub fn generate_unified_error(
         }
     };
 
-    let helper_methods = generate_helper_methods(config);
     let as_db_error_impl = generate_as_db_error_impl(table_constraints, custom_exceptions, config);
 
     quote! {
         #error_enum_def
 
-        #helper_methods
 
         #as_db_error_impl
-    }
-}
-
-/// Generates helper methods for the PgRpcError enum
-fn generate_helper_methods(config: &Config) -> TokenStream {
-    let mut methods = Vec::new();
-
-    // Only generate helper methods for custom exceptions from config
-    for description in config.exceptions.values() {
-        let snake = crate::ident::sql_to_rs_string(description, CaseType::Snake);
-        let method_name = format_ident!("is_{}", snake.strip_prefix("r#").unwrap_or(&snake));
-        let variant_name = sql_to_rs_ident(description, Pascal);
-
-        methods.push(quote! {
-            #[doc = concat!("Returns true if this error is a ", #description, " error")]
-            pub fn #method_name(&self) -> bool {
-                matches!(self, PgRpcError::#variant_name(_))
-            }
-        });
-    }
-
-    quote! {
-        impl PgRpcError {
-            #(#methods)*
-        }
     }
 }
 
@@ -953,9 +893,6 @@ mod tests {
         assert!(code_str.contains("InvalidUserInput"));
 
         // Check that helper methods are generated
-        assert!(code_str.contains("impl PgRpcError"));
-        assert!(code_str.contains("is_custom_application_error"));
-        assert!(code_str.contains("is_invalid_user_input"));
     }
 
     #[test]

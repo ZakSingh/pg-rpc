@@ -113,60 +113,30 @@ fn setup_custom_task_queue_schema(client: &mut Client) -> Result<(), postgres::E
     Ok(())
 }
 
-/// Helper to create a pgrpc.toml config with task queue configuration
-fn create_task_queue_config(temp_dir: &std::path::Path, conn_string: &str) -> std::path::PathBuf {
-    let config_content = format!(
-        r#"
-connection_string = "{}"
-schemas = ["public", "api", "mq"]
-
-[task_queue]
-schema = "tasks"
-task_name_column = "task_name"
-payload_column = "payload"
-"#,
-        conn_string
-    );
-
-    let config_path = temp_dir.join("pgrpc.toml");
-    std::fs::write(&config_path, config_content).expect("Failed to write config file");
-    config_path
+/// Builder for the default task queue layout
+fn task_queue_builder(conn_string: &str) -> PgrpcBuilder {
+    PgrpcBuilder::new()
+        .connection_string(conn_string)
+        .enable_task_queue("tasks")
 }
 
-/// Helper to create a pgrpc.toml config with custom table configuration
-fn create_custom_task_queue_config(
-    temp_dir: &std::path::Path,
-    conn_string: &str,
-) -> std::path::PathBuf {
-    let config_content = format!(
-        r#"
-connection_string = "{}"
-schemas = ["public", "api", "queue"]
-
-[task_queue]
-schema = "task_types"
-table_schema = "queue"
-table_name = "jobs"
-task_name_column = "job_type"
-payload_column = "data"
-"#,
-        conn_string
-    );
-
-    let config_path = temp_dir.join("pgrpc.toml");
-    std::fs::write(&config_path, config_content).expect("Failed to write config file");
-    config_path
+/// Builder for a task table and columns with names of their own
+fn custom_task_queue_builder(conn_string: &str) -> PgrpcBuilder {
+    PgrpcBuilder::new()
+        .connection_string(conn_string)
+        .enable_task_queue("task_types")
+        .task_queue_table_schema("queue")
+        .task_queue_table_name("jobs")
+        .task_queue_task_name_column("job_type")
+        .task_queue_payload_column("data")
 }
 
 /// Helper to test task queue code generation
 fn test_task_queue_generation(conn_string: &str) -> HashMap<String, String> {
     let temp_dir = TempDir::new().expect("Failed to create temp directory");
-    let config_path = create_task_queue_config(temp_dir.path(), conn_string);
     let output_path = temp_dir.path().join("generated");
 
-    let builder = PgrpcBuilder::from_config_file(config_path)
-        .expect("Should load config file")
-        .output_path(&output_path);
+    let builder = task_queue_builder(conn_string).output_path(&output_path);
 
     // Execute the build
     builder.build().expect("Code generation should succeed");
@@ -459,7 +429,6 @@ fn test_task_queue_without_config() {
 
         let builder = PgrpcBuilder::new()
             .connection_string(conn_string)
-            .schema("public")
             .output_path(output_path);
 
         // Should succeed without task queue config
@@ -572,12 +541,9 @@ fn test_custom_table_configuration() {
 
         // Generate with custom configuration
         let temp_dir = TempDir::new().expect("Failed to create temp directory");
-        let config_path = create_custom_task_queue_config(temp_dir.path(), conn_string);
         let output_path = temp_dir.path().join("generated");
 
-        let builder = PgrpcBuilder::from_config_file(config_path)
-            .expect("Should load config file")
-            .output_path(&output_path);
+        let builder = custom_task_queue_builder(conn_string).output_path(&output_path);
 
         // Execute the build
         builder.build().expect("Code generation should succeed");
@@ -663,12 +629,9 @@ fn test_custom_table_compilation() {
 
         // Generate with custom configuration
         let temp_dir = TempDir::new().expect("Failed to create temp directory");
-        let config_path = create_custom_task_queue_config(temp_dir.path(), conn_string);
         let output_path = temp_dir.path().join("generated");
 
-        let builder = PgrpcBuilder::from_config_file(config_path)
-            .expect("Should load config file")
-            .output_path(&output_path);
+        let builder = custom_task_queue_builder(conn_string).output_path(&output_path);
 
         builder.build().expect("Code generation should succeed");
 

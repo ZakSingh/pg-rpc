@@ -28,13 +28,8 @@ pub fn read_pretty(path: impl AsRef<Path>) -> String {
 }
 
 /// Create a minimal Cargo project for testing generated code
-pub fn create_test_cargo_project(conn_string: &str, schemas: Vec<&str>) -> TempDir {
-    create_test_cargo_project_with(conn_string, |mut builder| {
-        for schema in &schemas {
-            builder = builder.schema(*schema);
-        }
-        builder
-    })
+pub fn create_test_cargo_project(conn_string: &str) -> TempDir {
+    create_test_cargo_project_with(conn_string, |builder| builder)
 }
 
 /// Like [`create_test_cargo_project`], but the caller finishes configuring the

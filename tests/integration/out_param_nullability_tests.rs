@@ -9,12 +9,11 @@ use tempfile::TempDir;
 
 /// Generate `queries` against `schema`; returns the output directory and the
 /// prettified queries module.
-fn generate_queries(conn_string: &str, schema: &str, queries: &str) -> (TempDir, String) {
+fn generate_queries(conn_string: &str, queries: &str) -> (TempDir, String) {
     let (_queries_dir, config) = queries_config(queries);
     let out = TempDir::new().expect("Should create temp directory");
     pgrpc::PgrpcBuilder::new()
         .connection_string(conn_string)
-        .schema(schema)
         .queries_config(config)
         .output_path(out.path())
         .build()
@@ -90,7 +89,6 @@ fn test_procedure_out_param_nullability() {
 
         let (_out, content) = generate_queries(
             conn_string,
-            "out_param_test",
             indoc! {"
                 -- name: get_user_email :one
                 call out_param_test.get_user_email(:user_id);
@@ -223,7 +221,6 @@ fn test_returns_table_nullability() {
 
         let (_out, content) = generate_queries(
             conn_string,
-            "returns_table_test",
             indoc! {"
                 -- name: search_products :many
                 select product_id, product_name, description, price, in_stock, category
@@ -342,7 +339,6 @@ fn test_out_param_annotation_edge_cases() {
 
         let (_out, content) = generate_queries(
             conn_string,
-            "edge_case_test",
             indoc! {"
                 -- name: test_multiple_annotations :one
                 call edge_case_test.test_multiple_annotations();

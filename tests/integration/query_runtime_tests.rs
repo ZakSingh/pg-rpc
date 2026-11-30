@@ -42,7 +42,7 @@ fn one_query_without_rows_and_default_rewriting() {
             returning label;
         "});
 
-        let project = generate_project(conn_string, |b| b.schema("q").queries_config(queries));
+        let project = generate_project(conn_string, |b| b.queries_config(queries));
         run_binary(
             &project,
             conn_string,

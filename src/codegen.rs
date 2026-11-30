@@ -251,7 +251,7 @@ fn format_tokens(tokens: &TokenStream) -> String {
 const WARNING_IGNORES: &str = "#![allow(dead_code)]\n#![allow(unused_variables)]\n#![allow(unused_imports)]\n#![allow(unused_mut)]\n#![allow(non_snake_case)]\n\n";
 
 /// Check every `@pgrpc_*` annotation the run has read: on all indexed
-/// functions (codegen schema or not, so a stray tag on a helper is caught),
+/// functions (so a stray tag on a helper is caught),
 /// on the types being generated and their columns, and on constraints.
 fn check_annotations(
     fn_index: &FunctionIndex,
@@ -324,13 +324,14 @@ fn check_annotations(
     annotations::fail_on(problems)
 }
 
-/// Generate code split by schema
+/// Generate the type modules, by schema, and the modules shared by all
+/// generated code, by module name.
 pub fn codegen_split(
     fn_index: &FunctionIndex,
     ty_index: &TypeIndex,
     rel_index: &RelIndex,
     config: &Config,
-) -> anyhow::Result<BTreeMap<SchemaName, Module>> {
+) -> anyhow::Result<(BTreeMap<SchemaName, Module>, Vec<(&'static str, Module)>)> {
     // An annotation that is unknown, malformed or on the wrong kind of
     // object fails the run, naming where it is.
     check_annotations(fn_index, ty_index, rel_index, config)?;
@@ -355,11 +356,12 @@ pub fn codegen_split(
         }
     }
 
-    for (module, code) in shared_modules(error_types_code) {
-        schema_code.insert(module.to_string(), Module::single(code));
-    }
+    let shared = shared_modules(error_types_code)
+        .into_iter()
+        .map(|(module, code)| (module, Module::single(code)))
+        .collect();
 
-    Ok(schema_code)
+    Ok((schema_code, shared))
 }
 
 /// The head of one schema module: imports of the schema modules it refers
@@ -777,7 +779,7 @@ fn generate_unified_errors(
 ) -> TokenStream {
     // Collect all custom exceptions from functions
     let mut all_exceptions: BTreeSet<PgException> = BTreeSet::new();
-    for pg_fn in fn_index.codegen_fns() {
+    for pg_fn in fn_index.values() {
         all_exceptions.extend(pg_fn.exceptions.iter().cloned());
     }
 
@@ -1263,30 +1265,12 @@ fn generate_query_code(
             };
             (return_type, execution, row_struct)
         }
-        // A row-returning query without result columns should not happen.
-        (QueryType::One, None) => (
-            quote! { Result<(), #error_enum_name> },
-            quote! {
-                client.execute(&stmt, &params).await?;
-                Ok(())
-            },
-            quote! {},
-        ),
-        (QueryType::Opt, None) => (
-            quote! { Result<Option<()>, #error_enum_name> },
-            quote! {
-                client.execute(&stmt, &params).await?;
-                Ok(Some(()))
-            },
-            quote! {},
-        ),
-        (QueryType::Many, None) => (
-            quote! { Result<Vec<()>, #error_enum_name> },
-            quote! {
-                let rows = client.query(&stmt, &params).await?;
-                Ok(vec![(); rows.len()])
-            },
-            quote! {},
+        (QueryType::One | QueryType::Opt | QueryType::Many, None) => anyhow::bail!(
+            "query `{}` ({}:{}) is declared to return rows but its statement returns none; \
+             use :exec or :execrows",
+            query.name,
+            query.file_path,
+            query.line_number
         ),
         (QueryType::Exec, _) => (
             quote! { Result<(), #error_enum_name> },
@@ -1333,7 +1317,7 @@ fn generate_query_code(
     let doc_comment = format!("Query: {}\n\nSQL:\n```sql\n{}\n```", query.name, sql);
 
     // Check if tracing is enabled
-    let tracing_enabled = config.tracing.as_ref().map(|t| t.enabled).unwrap_or(false);
+    let tracing_enabled = config.tracing;
 
     // Generate the tracing::instrument attribute if enabled
     let tracing_attr = if tracing_enabled {

@@ -40,7 +40,6 @@ fn generate(project: &Path, conn_string: &str, main_queries: &str) {
     std::fs::write(sql.join("owned/owned.sql"), TARGET_QUERIES).unwrap();
     regenerate_test_cargo_project(project, conn_string, |builder| {
         builder
-            .schema("public")
             // Matches the target's file too: the target takes it.
             .query_path(sql.join("**/*.sql").to_string_lossy())
             .query_target(
@@ -55,7 +54,7 @@ fn generate(project: &Path, conn_string: &str, main_queries: &str) {
 fn each_object_gets_a_file_and_removed_ones_lose_theirs() {
     with_isolated_database_and_container(|client, _container, conn_string| {
         setup(client);
-        let project = create_test_cargo_project(conn_string, vec!["public"]);
+        let project = create_test_cargo_project(conn_string);
         generate(project.path(), conn_string, MAIN_QUERIES);
         let generated = project.path().join("src/generated");
 
@@ -95,7 +94,7 @@ fn each_object_gets_a_file_and_removed_ones_lose_theirs() {
 fn query_target_is_generated_apart_and_compiles_against_the_main_output() {
     with_isolated_database_and_container(|client, _container, conn_string| {
         setup(client);
-        let project = create_test_cargo_project(conn_string, vec!["public"]);
+        let project = create_test_cargo_project(conn_string);
         generate(project.path(), conn_string, MAIN_QUERIES);
         let src = project.path().join("src");
 

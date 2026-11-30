@@ -316,7 +316,6 @@ fn test_trigger_exception_integration() {
 
         let builder = PgrpcBuilder::new()
             .connection_string(conn_string)
-            .schema("trigger_api")
             .queries_config(queries)
             .output_path(&output_path);
 
@@ -423,7 +422,6 @@ fn test_multiple_triggers_same_table() {
 
         let builder = PgrpcBuilder::new()
             .connection_string(conn_string)
-            .schema("trigger_api")
             .queries_config(queries)
             .output_path(&output_path);
 
@@ -560,7 +558,6 @@ fn test_trigger_events_specificity() {
 
         let builder = PgrpcBuilder::new()
             .connection_string(conn_string)
-            .schema("trigger_api")
             .queries_config(queries)
             .output_path(&output_path);
 
@@ -655,7 +652,6 @@ fn test_trigger_exception_error_codes() {
 
         let builder = PgrpcBuilder::new()
             .connection_string(conn_string)
-            .schema("trigger_api")
             .output_path(&output_path);
 
         builder.build().expect("Should build successfully");
@@ -762,7 +758,6 @@ fn triggers_on_views_and_partitioned_tables_are_indexed() {
         let output_path = temp_dir.path().join("generated");
         PgrpcBuilder::new()
             .connection_string(conn_string)
-            .schema("trg_api")
             .queries_config(queries)
             .output_path(&output_path)
             .build()

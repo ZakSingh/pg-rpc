@@ -63,7 +63,7 @@ select id, owner, "owner__val", "owner__Val" from gd.outs();
 select id, "g__val", "g__Val" from gd.tabled();
 "#,
         );
-        let project = generate_project(conn_string, |b| b.schema("gd").queries_config(queries));
+        let project = generate_project(conn_string, |b| b.queries_config(queries));
         run_binary(
             &project,
             conn_string,

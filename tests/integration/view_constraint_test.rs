@@ -49,7 +49,6 @@ fn test_no_constraint_enums_for_views() {
 
         pgrpc::PgrpcBuilder::new()
             .connection_string(conn_string)
-            .schema("constraint_test")
             .output_path(output_path)
             .build()
             .expect("Should generate code");

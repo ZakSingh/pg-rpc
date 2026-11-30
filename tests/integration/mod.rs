@@ -17,7 +17,6 @@ use uuid::Uuid;
 const HARNESS_LABEL: &str = "pgrpc-test-harness=1";
 
 pub mod call_following_tests;
-pub mod check_enum_tests;
 pub mod check_predicate_nullability_tests;
 pub mod codegen_tests;
 pub mod compile_helpers;
@@ -48,7 +47,6 @@ pub mod view_constraint_test;
 pub mod view_nullability_tests;
 pub mod view_query_nullability_test;
 pub mod workflow_tests;
-pub mod prepared_cache_bench;
 pub mod constraint_scope_tests;
 pub mod function_signature_tests;
 pub mod group_field_dedupe_tests;

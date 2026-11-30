@@ -77,8 +77,7 @@ fn awkward_sql_names_generate_and_run() {
         let query_file = queries.paths[0].clone();
 
         let project = generate_project(conn_string, |b| {
-            b.schema("my-schema")
-                .schema("idn")
+            b
                 .queries_config(queries)
                 .query_builders([query_file])
         });

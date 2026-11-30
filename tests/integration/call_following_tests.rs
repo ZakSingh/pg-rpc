@@ -223,7 +223,6 @@ fn callee_errors_surface_on_callers() {
         let output_path = temp_dir.path().join("generated");
         PgrpcBuilder::new()
             .connection_string(conn_string)
-            .schema("call_api")
             .queries_config(pgrpc::QueriesConfig {
                 paths: vec![sql_path.to_string_lossy().to_string()],
             })
@@ -331,7 +330,6 @@ fn query_files_follow_calls_too() {
         let output_path = temp_dir.path().join("generated");
         PgrpcBuilder::new()
             .connection_string(conn_string)
-            .schema("call_api")
             .queries_config(pgrpc::QueriesConfig {
                 paths: vec![sql_path.to_string_lossy().to_string()],
             })

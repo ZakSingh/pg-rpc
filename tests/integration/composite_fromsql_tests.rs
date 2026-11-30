@@ -33,6 +33,9 @@ fn test_composite_type_fromsql_generation() {
                 RETURN ROW('John Doe', 30, ROW('555-1234', 'john@example.com')::contact)::person;
             END;
             $$ LANGUAGE plpgsql;
+
+            -- Without a query, a view is what makes the types part of the output
+            CREATE VIEW api.people AS SELECT NULL::person AS person, NULL::contact AS contact;
         "};
 
         execute_sql(client, schema_sql).expect("Should create test schema");
@@ -44,8 +47,6 @@ fn test_composite_type_fromsql_generation() {
         PgrpcBuilder::new()
             .connection_string(conn_string)
             .output_path(output_path)
-            .schema("public")
-            .schema("api")
             .build()
             .expect("Code generation should succeed");
 
@@ -93,8 +94,7 @@ fn test_composite_type_fromsql_generation() {
         "});
         let query_file = queries.paths[0].clone();
         let project_dir = create_test_cargo_project_with(conn_string, |b| {
-            b.schema("public")
-                .schema("api")
+            b
                 .queries_config(queries)
                 .query_builders([query_file])
         });
@@ -219,8 +219,6 @@ fn test_nested_composite_extraction() {
         PgrpcBuilder::new()
             .connection_string(conn_string)
             .output_path(output_path)
-            .schema("public")
-            .schema("api")
             .build()
             .expect("Code generation should succeed");
 
@@ -234,8 +232,7 @@ fn test_nested_composite_extraction() {
         "});
         let query_file = queries.paths[0].clone();
         let project_dir = create_test_cargo_project_with(conn_string, |b| {
-            b.schema("public")
-                .schema("api")
+            b
                 .queries_config(queries)
                 .query_builders([query_file])
         });

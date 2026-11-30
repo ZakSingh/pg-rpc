@@ -53,7 +53,7 @@ fn timestamp_oid_and_char_round_trip() {
         let query_file = queries.paths[0].clone();
 
         let project = generate_project(conn_string, |b| {
-            b.schema("tm")
+            b
                 .queries_config(queries)
                 .query_builders([query_file])
         });
@@ -182,7 +182,7 @@ fn unsupported_types_are_skipped() {
             select p_a, p_b from un.out_money();
         "});
 
-        let project = generate_project(conn_string, |b| b.schema("un").queries_config(queries));
+        let project = generate_project(conn_string, |b| b.queries_config(queries));
         let un_rs = read_pretty(project.path().join("src/generated/un.rs"));
         let queries_rs = read_pretty(project.path().join("src/generated/queries.rs"));
 
@@ -246,15 +246,15 @@ fn domain_derives_follow_the_inner_type() {
             create domain dd.lexemes as tsvector;
             create domain dd.started as time;
 
-            create function dd.f(
-                p_a dd.weights, p_b dd.ratios, p_c dd.points, p_d dd.palette,
-                p_e dd.tags, p_f dd.doc, p_g dd.lexemes, p_h dd.started
-            ) returns int language sql as $$ select 1 $$;
+            create view dd.v as select
+                null::dd.weights as a, null::dd.ratios as b, null::dd.points as c,
+                null::dd.palette as d, null::dd.tags as e, null::dd.doc as f,
+                null::dd.lexemes as g, null::dd.started as h;
             "#,
         )
         .expect("schema");
 
-        let project = generate_project(conn_string, |b| b.schema("dd"));
+        let project = generate_project(conn_string, |b| b);
         add_derive_checks(project.path());
         assert_compilation_success(compile_project(project.path()));
     });
@@ -316,7 +316,6 @@ fn configured_type_mapping_is_used() {
             configure(
                 pgrpc::PgrpcBuilder::new()
                     .connection_string(conn_string)
-                    .schema("tmap")
                     .queries_config(query_file(&queries_dir))
                     .output_path(out.path()),
             )
@@ -343,7 +342,6 @@ fn configured_type_mapping_is_used() {
         let out = tempfile::TempDir::new().expect("temp dir");
         let err = pgrpc::PgrpcBuilder::new()
             .connection_string(conn_string)
-            .schema("tmap")
             .queries_config(query_file(&queries_dir))
             .type_mapping("macaddr", "not a type!")
             .output_path(out.path())

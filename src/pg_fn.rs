@@ -4,7 +4,6 @@ use crate::call_graph::{self, CallTarget};
 use crate::constraint_analysis::RelDep;
 use crate::exceptions::{get_exceptions_from_deps, PgException};
 use crate::rel_index::RelIndex;
-use itertools::Itertools;
 use log::warn;
 use pg_query::parse_plpgsql;
 use postgres::Row;
@@ -80,14 +79,6 @@ fn parse_out_param_not_null_annotations(comment: &Option<String>) -> BTreeSet<St
 }
 
 impl PgFn {
-    /// Get all type OIDs in the function signature (args + return type)
-    pub fn ty_oids(&self) -> Vec<OID> {
-        let mut oids = self.args.iter().map(|a| a.type_oid).collect_vec();
-        oids.extend(self.out_args.iter().map(|a| a.type_oid));
-        oids.push(self.return_type_oid);
-        oids
-    }
-
     /// What the function's comment is attached to, for checking its
     /// annotations: bare `@pgrpc_not_null` needs a single returned value,
     /// the list form names OUT / TABLE parameters.

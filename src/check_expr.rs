@@ -1,5 +1,4 @@
-//! Helpers shared by the CHECK-constraint readers
-//! ([`crate::parse_check_enum`], [`crate::parse_check_facts`]).
+//! Helpers for reading CHECK constraints ([`crate::parse_check_facts`]).
 
 use pg_query::protobuf::ConstrType;
 use pg_query::{Node, NodeEnum};

@@ -74,7 +74,7 @@ fn violations_are_matched_by_schema_table_and_constraint() {
         "});
 
         let project = generate_project(conn_string, |b| {
-            b.schema("ca").schema("cb").queries_config(queries)
+            b.queries_config(queries)
         });
 
         let errors_rs = read_pretty(project.path().join("src/generated/errors.rs"));

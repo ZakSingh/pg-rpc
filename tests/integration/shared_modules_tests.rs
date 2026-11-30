@@ -33,7 +33,7 @@ fn tsvector_is_one_type_across_schemas_and_queries() {
              -- name: doc_rows :many\nselect tb.docs();\n",
         );
         let project =
-            generate_project(conn_string, |b| b.schema("ta").schema("tb").queries_config(queries));
+            generate_project(conn_string, |b| b.queries_config(queries));
         run_binary(
             &project,
             conn_string,
@@ -75,18 +75,21 @@ fn tsvector_is_one_type_across_schemas_and_queries() {
 #[test]
 fn schema_named_like_a_shared_module_is_rejected() {
     with_isolated_database_and_container(|client, _container, conn_string| {
-        execute_sql(client, "create schema tsvector; create schema datetime_serde;")
-            .expect("schema");
-
+        // A view gives the schema a type, and so a module, of its own.
         for schema in ["tsvector", "datetime_serde"] {
+            execute_sql(
+                client,
+                &format!("create schema {schema}; create view {schema}.v as select 1 as x;"),
+            )
+            .expect("schema");
             let out = tempfile::TempDir::new().expect("temp dir");
             let error = pgrpc::PgrpcBuilder::new()
                 .connection_string(conn_string)
-                .schema(schema)
                 .output_path(out.path())
                 .build()
                 .expect_err("a reserved module name");
             assert!(format!("{error:#}").contains("is reserved"), "{error:#}");
+            execute_sql(client, &format!("drop schema {schema} cascade;")).expect("drop");
         }
     });
 }

@@ -689,14 +689,14 @@ impl<'a> QueryIntrospector<'a> {
 
             let nullable = context_nullable || column_nullable;
 
-            // Priority 1: an explicit spec (`:name`, `$N`, `$N?`)
+            // Priority 1: an explicit spec (`:name`, `$N`)
             let spec = param_specs.iter().find(|s| match s {
                 ParameterSpec::Named { position: pos, .. } => *pos == position,
                 ParameterSpec::Positional { position: pos, .. } => *pos == position,
             });
             let (name, explicit_nullable, inferred) = match spec {
                 Some(ParameterSpec::Named { name, nullable, .. }) => (Some(name.clone()), *nullable, false),
-                Some(ParameterSpec::Positional { nullable, .. }) => (None, *nullable, true),
+                Some(ParameterSpec::Positional { .. }) => (None, false, true),
                 None => (None, false, true),
             };
 
@@ -1521,7 +1521,7 @@ mod tests {
         }
 
         fn with_functions(mut self, fns: impl IntoIterator<Item = crate::pg_fn::PgFn>) -> Self {
-            self.functions = Some(FunctionIndex::from_fns(fns, &["public"]));
+            self.functions = Some(FunctionIndex::from_fns(fns));
             self
         }
 
@@ -1970,10 +1970,7 @@ mod tests {
     fn insert_param_nullability_and_defaults() {
         // id: NOT NULL DEFAULT; name: NOT NULL; bio: nullable; status: NOT NULL DEFAULT
         let specs: Vec<ParameterSpec> = (1..=8)
-            .map(|position| ParameterSpec::Positional {
-                position,
-                nullable: false,
-            })
+            .map(|position| ParameterSpec::Positional { position })
             .collect();
         let info = param_info(
             "INSERT INTO users (id, name, bio, status) VALUES ($1, $2, $3, $4), ($5, $6, $7, $8::text)",
@@ -2001,10 +1998,7 @@ mod tests {
     #[test]
     fn insert_select_params_are_never_default_eligible() {
         let specs: Vec<ParameterSpec> = (1..=3)
-            .map(|position| ParameterSpec::Positional {
-                position,
-                nullable: false,
-            })
+            .map(|position| ParameterSpec::Positional { position })
             .collect();
         let info = param_info("INSERT INTO users (id, name, bio) SELECT $1, $2, $3", &specs, 3);
         let flags: Vec<(bool, bool)> = info.iter().map(|i| (i.1, i.3)).collect();
@@ -2014,10 +2008,7 @@ mod tests {
 
     #[test]
     fn param_written_to_several_columns_needs_all_of_them_nullable() {
-        let specs = [ParameterSpec::Positional {
-            position: 1,
-            nullable: false,
-        }];
+        let specs = [ParameterSpec::Positional { position: 1 }];
         let info = param_info("INSERT INTO users (name, bio) VALUES ($1, $1)", &specs, 1);
         assert!(!info[0].1, "name is NOT NULL");
         let info = param_info("INSERT INTO teams (name, slug) VALUES ($1, $1)", &specs, 1);
@@ -2026,10 +2017,7 @@ mod tests {
 
     #[test]
     fn write_targets_resolve_by_schema() {
-        let specs = [ParameterSpec::Positional {
-            position: 1,
-            nullable: false,
-        }];
+        let specs = [ParameterSpec::Positional { position: 1 }];
         // audit.widget.label is nullable, core.widget.label is not.
         assert!(param_info("INSERT INTO audit.widget (label) VALUES ($1)", &specs, 1)[0].1);
         assert!(!param_info("INSERT INTO core.widget (label) VALUES ($1)", &specs, 1)[0].1);
