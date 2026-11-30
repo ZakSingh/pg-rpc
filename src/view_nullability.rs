@@ -1,5 +1,7 @@
 use crate::codegen::OID;
 use crate::composite_index::{CompositeIndex, ResolvedAttr};
+use crate::fn_index::FunctionIndex;
+use crate::pg_fn::PgFn;
 use crate::pg_constraint::Constraint;
 use crate::pg_rel::PgRel;
 use crate::rel_index::RelIndex;
@@ -56,10 +58,31 @@ pub type ColumnMap = IndexMap<String, ColumnNullability>;
 /// resolves to relation `rel_oid`, column `column`". Carried through CTEs,
 /// subqueries and aliases as long as the value stays a plain column
 /// reference, so its declared type (a domain, say) is the value's type.
+///
+/// A value returned by a user function has a declared type in the same way.
+/// With `of_function`, `rel_oid` is the function's OID and `column` is its
+/// OUT / TABLE column, or empty for the value it returns.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub struct ColumnSource {
     pub rel_oid: OID,
     pub column: Ustr,
+    pub of_function: bool,
+}
+
+impl ColumnSource {
+    /// The value a call of function `oid` returns.
+    fn function_result(oid: OID) -> Self {
+        Self::function_column(oid, "")
+    }
+
+    /// OUT / TABLE column `column` of function `oid`.
+    fn function_column(oid: OID, column: &str) -> Self {
+        ColumnSource {
+            rel_oid: oid,
+            column: Ustr::from(column),
+            of_function: true,
+        }
+    }
 }
 
 /// What is known about one column in scope or in a result.
@@ -419,6 +442,8 @@ pub struct ViewNullabilityAnalyzer<'a> {
     /// NOT NULL. Without it every attribute projection stays conservatively
     /// nullable. Attached with [`Self::with_composite_index`].
     composite_index: Option<&'a CompositeIndex>,
+    /// User functions, when calls of them should be looked into.
+    fn_index: Option<&'a FunctionIndex>,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq)]
@@ -729,7 +754,17 @@ impl<'a> ViewNullabilityAnalyzer<'a> {
             cte_columns: HashMap::new(),
             relation_facts_cache: HashMap::new(),
             composite_index: None,
+            fn_index: None,
         }
+    }
+
+    /// Attach the user functions, so that a call of one contributes what its
+    /// signature and analysis say about the result: the declared types and
+    /// nullability of its OUT / TABLE columns in FROM, and of the value it
+    /// returns in an expression.
+    pub fn with_fn_index(mut self, fn_index: Option<&'a FunctionIndex>) -> Self {
+        self.fn_index = fn_index;
+        self
     }
 
     /// Attach composite-type metadata so attribute projections
@@ -1066,12 +1101,17 @@ impl<'a> ViewNullabilityAnalyzer<'a> {
                 } else {
                     self.extract_column_name(val).unwrap_or_default()
                 };
-                // Only a plain column reference hands its source on: a cast
-                // or any other expression has a type of its own.
+                // Only a plain column reference or a call of a user
+                // function hands its source on: a cast or any other
+                // expression has a type of its own.
                 let source = match &val.node {
                     Some(N::ColumnRef(col_ref)) => {
                         self.resolve_column_ref(col_ref).and_then(|col| col.source)
                     }
+                    Some(N::FuncCall(func)) => self
+                        .user_function(func)
+                        .filter(|f| !f.is_procedure)
+                        .map(|f| ColumnSource::function_result(f.oid)),
                     _ => None,
                 };
                 columns.push((name, Col { cn, source }));
@@ -1112,9 +1152,28 @@ impl<'a> ViewNullabilityAnalyzer<'a> {
             .collect()
     }
 
-    /// Declared type of a catalog column.
+    /// Declared type of a catalog column or function result.
     fn source_type(&self, source: ColumnSource) -> Option<OID> {
-        self.rel_index.column_type(source.rel_oid, &source.column)
+        if source.of_function {
+            self.fn_index?.result_type(source.rel_oid, &source.column)
+        } else {
+            self.rel_index.column_type(source.rel_oid, &source.column)
+        }
+    }
+
+    /// The user function a call resolves to, when exactly one function has
+    /// that name (an overloaded name does not say which signature is meant).
+    /// A name with a builtin rule is the builtin.
+    fn user_function(&self, func: &protobuf::FuncCall) -> Option<&'a PgFn> {
+        let fn_index = self.fn_index?;
+        if builtin_function_name(func).is_some_and(|name| builtin_function_rule(name).is_some()) {
+            return None;
+        }
+        let target = crate::call_graph::call_target(&func.funcname)?;
+        if target.schema.as_deref() == Some("pg_catalog") {
+            return None;
+        }
+        fn_index.resolve_unique(&target)
     }
 
     /// The source two merged values share: the left one's, when both are
@@ -1225,6 +1284,83 @@ impl<'a> ViewNullabilityAnalyzer<'a> {
         }
     }
 
+    /// Output columns of a user function called in FROM, as `(name, column)`
+    /// with a `None` name for a scalar result (see [`builtin_srf_columns`]).
+    /// `None` when the function is not known or returns a composite, whose
+    /// attributes are the columns.
+    ///
+    /// OUT / TABLE columns have the nullability the function's annotations
+    /// and, for a SQL function, its body give them. A function that does not
+    /// return a set produces exactly one row, so that holds for it as well;
+    /// a STRICT one produces a row of NULLs when given a NULL argument, and
+    /// nothing is claimed for it.
+    fn user_function_columns(&self, func: &protobuf::FuncCall) -> Option<Vec<(Option<String>, Col)>> {
+        let f = self.user_function(func)?;
+        if f.is_procedure {
+            return None;
+        }
+        if f.out_args.is_empty() {
+            if self.returns_composite(f) {
+                return None;
+            }
+            let cn = match self.is_user_call_nullable(f, func) {
+                Ok(false) => NOT_NULL,
+                _ => NULLABLE,
+            };
+            return Some(vec![(
+                None,
+                Col {
+                    cn,
+                    source: Some(ColumnSource::function_result(f.oid)),
+                },
+            )]);
+        }
+        let may_skip_body = f.is_strict && !f.args.is_empty();
+        Some(
+            f.out_args
+                .iter()
+                .map(|arg| {
+                    let cn = if may_skip_body {
+                        NULLABLE
+                    } else {
+                        ColumnNullability {
+                            nullable_due_to_join: arg.nullable_due_to_join,
+                            nullable_on_base: arg.nullable,
+                        }
+                    };
+                    let source = Some(ColumnSource::function_column(f.oid, &arg.name));
+                    (Some(arg.name.clone()), Col { cn, source })
+                })
+                .collect(),
+        )
+    }
+
+    fn returns_composite(&self, f: &PgFn) -> bool {
+        self.composite_index
+            .is_some_and(|index| index.is_composite(f.return_type_oid))
+    }
+
+    /// Whether the value of a call of user function `f` can be NULL.
+    ///
+    /// It cannot when the function's comment says so (`@pgrpc_not_null`) or,
+    /// for a SQL function, its body proves it. The rows of a set-returning
+    /// function that returns a composite are rows, not NULL. A STRICT
+    /// function returns NULL for a NULL argument whatever its body does.
+    fn is_user_call_nullable(&self, f: &PgFn, func: &protobuf::FuncCall) -> anyhow::Result<bool> {
+        let not_null = if f.returns_set {
+            f.out_args.is_empty() && self.returns_composite(f)
+        } else {
+            f.result_not_null()
+        };
+        if !not_null {
+            return Ok(true);
+        }
+        if f.is_strict {
+            return self.check_function_args_nullable(&func.args);
+        }
+        Ok(false)
+    }
+
     /// Determine the columns produced by a `RangeFunction` (set-returning
     /// function in FROM), and the name the item goes by when it has no alias.
     ///
@@ -1272,7 +1408,7 @@ impl<'a> ViewNullabilityAnalyzer<'a> {
             .unwrap_or_default();
 
         // The functions' output columns in order, if we know them all.
-        let mut outputs: Option<Vec<(String, ColumnNullability)>> = Some(Vec::new());
+        let mut outputs: Option<Vec<(String, Col)>> = Some(Vec::new());
         if !range_fn.coldeflist.is_empty() {
             // `AS t(col1 type1, col2 type2, …)`: named, but nothing proves a
             // value non-null.
@@ -1280,16 +1416,21 @@ impl<'a> ViewNullabilityAnalyzer<'a> {
                 .coldeflist
                 .iter()
                 .map(|col| match &col.node {
-                    Some(N::ColumnDef(def)) => Some((def.colname.clone(), NULLABLE)),
+                    Some(N::ColumnDef(def)) => Some((def.colname.clone(), NULLABLE.into())),
                     _ => None,
                 })
                 .collect();
         } else {
             for (func, has_coldefs) in &calls {
                 let known = match func {
-                    Some(func) if !has_coldefs => {
-                        builtin_srf_columns(func).map(|cols| (function_name(func), cols))
-                    }
+                    Some(func) if !has_coldefs => builtin_srf_columns(func)
+                        .map(|cols| {
+                            cols.into_iter()
+                                .map(|(name, cn)| (name.map(str::to_string), Col::from(cn)))
+                                .collect()
+                        })
+                        .or_else(|| self.user_function_columns(func))
+                        .map(|cols: Vec<(Option<String>, Col)>| (function_name(func), cols)),
                     _ => None,
                 };
                 match (outputs.as_mut(), known) {
@@ -1299,7 +1440,7 @@ impl<'a> ViewNullabilityAnalyzer<'a> {
                             // when the function stands alone, else after the
                             // function.
                             let name = match name {
-                                Some(name) => name.to_string(),
+                                Some(name) => name,
                                 None if calls.len() == 1 => item_name.clone(),
                                 None => fn_name.clone(),
                             };
@@ -1314,14 +1455,10 @@ impl<'a> ViewNullabilityAnalyzer<'a> {
         let columns = match outputs {
             Some(mut outputs) => {
                 if range_fn.ordinality {
-                    outputs.push(("ordinality".to_string(), NOT_NULL));
+                    outputs.push(("ordinality".to_string(), NOT_NULL.into()));
                 }
                 // Rename before building the map: several functions' columns
                 // share a default name until the alias list tells them apart.
-                let outputs = outputs
-                    .into_iter()
-                    .map(|(name, cn)| (name, Col::from(cn)))
-                    .collect();
                 DerivedColumns::from_positional(rename_positional(outputs, colnames))
             }
             None => {
@@ -1388,6 +1525,7 @@ impl<'a> ViewNullabilityAnalyzer<'a> {
             cte_columns: self.cte_columns.clone(),
             relation_facts_cache: HashMap::new(),
             composite_index: self.composite_index,
+            fn_index: self.fn_index,
         }
     }
 
@@ -1983,6 +2121,7 @@ impl<'a> ViewNullabilityAnalyzer<'a> {
                     source: Some(ColumnSource {
                         rel_oid: *oid,
                         column: name,
+                        of_function: false,
                     }),
                 })
             }
@@ -2002,6 +2141,7 @@ impl<'a> ViewNullabilityAnalyzer<'a> {
                     source: Some(ColumnSource {
                         rel_oid: *oid,
                         column: Ustr::from(column),
+                        of_function: false,
                     }),
                 })
             }
@@ -2353,9 +2493,13 @@ impl<'a> ViewNullabilityAnalyzer<'a> {
         self.relation_facts_cache.insert(oid, facts);
     }
 
-    /// Nullability of a function call. Only builtins have rules; a call that
-    /// may resolve to a user function is nullable.
+    /// Nullability of a function call: by rule for a builtin, by what is
+    /// known of the function for a user function (when the functions are
+    /// attached), and nullable otherwise.
     fn is_function_nullable(&self, func: &protobuf::FuncCall) -> anyhow::Result<bool> {
+        if let Some(f) = self.user_function(func) {
+            return self.is_user_call_nullable(f, func);
+        }
         let Some(name) = builtin_function_name(func) else {
             return Ok(true);
         };

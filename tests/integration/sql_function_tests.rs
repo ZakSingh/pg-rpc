@@ -1,6 +1,36 @@
+//! `LANGUAGE sql` functions called through queries: their errors and the
+//! nullability inferred from their bodies reach the query.
+
 use super::*;
-use tempfile::TempDir;
 use crate::integration::compile_helpers::read_pretty;
+use crate::integration::run_helpers::queries_config;
+use indoc::indoc;
+use tempfile::TempDir;
+
+/// Generate `queries` against `schema`; returns the output directory and the
+/// prettified queries module.
+fn generate_queries(conn_string: &str, schema: &str, queries: &str) -> (TempDir, String) {
+    let (_queries_dir, config) = queries_config(queries);
+    let out = TempDir::new().expect("Should create temp directory");
+    pgrpc::PgrpcBuilder::new()
+        .connection_string(conn_string)
+        .schema(schema)
+        .queries_config(config)
+        .output_path(out.path())
+        .build()
+        .expect("Should generate code");
+    let content = read_pretty(out.path().join("queries.rs"));
+    (out, content)
+}
+
+/// The text of `pub struct <name> { ... }` in `content`.
+fn struct_def<'a>(content: &'a str, name: &str) -> &'a str {
+    let start = content
+        .find(&format!("pub struct {name} {{"))
+        .unwrap_or_else(|| panic!("no struct {name} in:\n{content}"));
+    let end = content[start..].find("\n}").expect("struct end") + start;
+    &content[start..end]
+}
 
 #[test]
 fn test_sql_language_function_parsing() {
@@ -73,48 +103,40 @@ fn test_sql_language_function_parsing() {
         )
         .expect("Should create PL/pgSQL function");
 
-        // Now generate code using pgrpc to verify SQL functions are processed
-        let temp_dir = TempDir::new().expect("Should create temp directory");
-        let output_path = temp_dir.path();
+        // One query per function: SQL functions are analyzed like PL/pgSQL ones.
+        let (_out, generated) = generate_queries(
+            _conn_string,
+            "test_sql",
+            indoc! {"
+                -- name: get_user_by_email :many
+                select id, name from test_sql.get_user_by_email(:email);
 
-        // Build and generate code
-        pgrpc::PgrpcBuilder::new()
-            .connection_string(_conn_string)
-            .schema("test_sql")
-            .output_path(output_path)
-            .build()
-            .expect("Should generate code");
+                -- name: update_user_name :one
+                select test_sql.update_user_name(:id, :name);
 
-        // Read the generated code
-        let generated = read_pretty(output_path.join("test_sql.rs"));
-
-        println!("Generated code:\n{}", generated);
-
-        // Check that all 3 functions were generated
-        assert!(
-            generated.contains("get_user_by_email"),
-            "Should contain SQL SELECT function"
-        );
-        assert!(
-            generated.contains("update_user_name"),
-            "Should contain SQL UPDATE function"
-        );
-        assert!(
-            generated.contains("insert_user"),
-            "Should contain PL/pgSQL function"
+                -- name: insert_user :one
+                select test_sql.insert_user(:email, :name);
+            "},
         );
 
-        // Count how many functions have error enums (indicates exception handling)
-        let error_enum_count = generated.matches("pub enum").count();
-        println!("\nFound {} error enums in generated code", error_enum_count);
-
-        // SQL functions should now have error handling if they touch tables with constraints
         assert!(
-            error_enum_count >= 1,
-            "Should have at least one error enum for functions touching constrained tables"
+            generated.contains("pub async fn get_user_by_email"),
+            "Should contain SQL SELECT function:\n{generated}"
+        );
+        assert!(
+            generated.contains("pub async fn update_user_name"),
+            "Should contain SQL UPDATE function:\n{generated}"
+        );
+        assert!(
+            generated.contains("pub async fn insert_user"),
+            "Should contain PL/pgSQL function:\n{generated}"
         );
 
-        println!("\nSQL function parsing test completed successfully!");
+        // The functions that write the constrained table carry its constraints
+        // in their error enums, the SQL one as much as the PL/pgSQL one.
+        for variant in ["UpdateUserNameError::UsersConstraint", "InsertUserError::UsersConstraint"] {
+            assert!(generated.contains(variant), "missing {variant} in:\n{generated}");
+        }
     });
 }
 
@@ -196,38 +218,31 @@ fn test_sql_function_with_triggers() {
         )
         .expect("Should create SQL delete function");
 
-        // Generate code to verify SQL functions get trigger exceptions
-        let temp_dir = TempDir::new().expect("Should create temp directory");
-        let output_path = temp_dir.path();
-
-        pgrpc::PgrpcBuilder::new()
-            .connection_string(_conn_string)
-            .schema("test_triggers")
-            .output_path(output_path)
-            .build()
-            .expect("Should generate code");
-
-        // Read the generated code
-        let generated = read_pretty(output_path.join("test_triggers.rs"));
-
-        println!(
-            "Generated code for SQL function with triggers:\n{}",
-            generated
+        let (_out, generated) = generate_queries(
+            _conn_string,
+            "test_triggers",
+            indoc! {"
+                -- name: delete_user :one
+                select test_triggers.delete_user(:id);
+            "},
         );
+        println!("{generated}");
 
-        // Check that the SQL delete function was generated
         assert!(
-            generated.contains("delete_user"),
-            "Should contain SQL delete function"
+            generated.contains("pub async fn delete_user"),
+            "Should contain SQL delete function:\n{generated}"
         );
 
-        // The delete function should have error handling due to the trigger that raises exceptions
+        // The trigger's RAISE is among the errors of the query that calls the
+        // SQL function that deletes from the table.
         assert!(
-            generated.contains("DeleteUserError") || generated.contains("delete_user_error"),
-            "SQL function with triggers should have error handling"
+            generated.contains("pub enum DeleteUserError"),
+            "SQL function with triggers should have error handling:\n{generated}"
         );
-
-        println!("SQL function with triggers test completed successfully!");
+        assert!(
+            generated.contains("DeleteUserError::RaiseException"),
+            "the trigger's RAISE should be a variant:\n{generated}"
+        );
     });
 }
 
@@ -308,43 +323,41 @@ fn test_sql_function_constraint_exceptions() {
         )
         .expect("Should create delete function");
 
-        // Generate code
-        let temp_dir = TempDir::new().expect("Should create temp directory");
-        let output_path = temp_dir.path();
+        let (out, generated) = generate_queries(
+            conn_string,
+            "test_constraints",
+            indoc! {"
+                -- name: create_user :one
+                select test_constraints.create_user(:email, :name, :age);
 
-        pgrpc::PgrpcBuilder::new()
-            .connection_string(conn_string)
-            .schema("test_constraints")
-            .output_path(output_path)
-            .build()
-            .expect("Should generate code");
+                -- name: update_user_age :one
+                select test_constraints.update_user_age(:id, :age);
 
-        // Read the generated code
-        let generated = read_pretty(output_path.join("test_constraints.rs"));
-
-        println!(
-            "Generated code for SQL functions with constraints:\n{}",
-            generated
+                -- name: delete_user :one
+                select test_constraints.delete_user(:id);
+            "},
         );
+        let output_path = out.path();
 
         // Verify that error enums are generated for SQL functions
         assert!(
-            generated.contains("CreateUserError"),
+            generated.contains("pub enum CreateUserError"),
             "Should have error enum for create_user"
         );
         assert!(
-            generated.contains("UpdateUserAgeError"),
+            generated.contains("pub enum UpdateUserAgeError"),
             "Should have error enum for update_user_age"
         );
         assert!(
-            generated.contains("DeleteUserError"),
+            generated.contains("pub enum DeleteUserError"),
             "Should have error enum for delete_user"
         );
 
         // Verify that constraint variants are included
         assert!(
-            generated.contains("UsersConstraint"),
-            "Should have users constraint enum"
+            generated.contains("CreateUserError::UsersConstraint")
+                && generated.contains("UpdateUserAgeError::UsersConstraint"),
+            "Should have users constraint variants:\n{generated}"
         );
 
         // Read the errors module to check constraint handling
@@ -460,111 +473,57 @@ fn test_sql_function_nullability_inference() {
         )
         .expect("Should create get_user_name function");
 
-        // Generate code
-        let temp_dir = TempDir::new().expect("Should create temp directory");
-        let output_path = temp_dir.path();
+        let (_out, content) = generate_queries(
+            conn_string,
+            "nullability_test",
+            indoc! {"
+                -- name: get_user_info :many
+                select user_id, email, age from nullability_test.get_user_info(:user_id);
 
-        pgrpc::PgrpcBuilder::new()
-            .connection_string(conn_string)
-            .schema("nullability_test")
-            .output_path(output_path)
-            .build()
-            .expect("Should generate code");
+                -- name: get_user_with_posts :many
+                select user_email, post_title from nullability_test.get_user_with_posts(:user_id);
 
-        let content = read_pretty(output_path.join("nullability_test.rs"));
+                -- name: get_user_posts_inner :many
+                select user_email, post_title from nullability_test.get_user_posts_inner(:user_id);
 
-        println!("Generated code for nullability inference:\n{}", content);
-
-        // Verify get_user_info struct has correct nullability
-        // user_id and email should be NOT NULL (i32/String), age should be NOT NULL (i32)
-        assert!(
-            content.contains("pub struct GetUserInfoRow"),
-            "Should generate GetUserInfoRow struct"
+                -- name: get_user_name :many
+                select user_name from nullability_test.get_user_name(:user_id);
+            "},
         );
 
-        // Check that the struct fields have correct types
-        // user_id should be i32 (not Option<i32>)
-        // email should be String (not Option<String>)
-        // age should be i32 (not Option<i32>)
+        // id is the PRIMARY KEY, email and age are NOT NULL.
+        let def = struct_def(&content, "GetUserInfoRow");
+        assert!(def.contains("pub user_id: i32"), "user_id should be i32 (NOT NULL):\n{def}");
+        assert!(def.contains("pub email: String"), "email should be String (NOT NULL):\n{def}");
+        assert!(def.contains("pub age: i32"), "age should be i32 (NOT NULL):\n{def}");
 
-        // Find the struct definition
-        if let Some(struct_start) = content.find("pub struct GetUserInfoRow") {
-            let struct_end = content[struct_start..].find('}').unwrap() + struct_start;
-            let struct_def = &content[struct_start..struct_end];
+        // LEFT JOIN makes the joined column nullable.
+        let def = struct_def(&content, "GetUserWithPostsRow");
+        assert!(
+            def.contains("pub user_email: String"),
+            "user_email should be String (NOT NULL):\n{def}"
+        );
+        assert!(
+            def.contains("pub post_title: Option<String>"),
+            "post_title should be Option<String> (nullable due to LEFT JOIN):\n{def}"
+        );
 
-            println!("GetUserInfoRow struct:\n{}", struct_def);
+        // INNER JOIN preserves NOT NULL.
+        let def = struct_def(&content, "GetUserPostsInnerRow");
+        assert!(
+            def.contains("pub user_email: String"),
+            "user_email should be String (NOT NULL):\n{def}"
+        );
+        assert!(
+            def.contains("pub post_title: String"),
+            "post_title should be String (NOT NULL from INNER JOIN):\n{def}"
+        );
 
-            // user_id comes from id column which is PRIMARY KEY (NOT NULL)
-            assert!(
-                struct_def.contains("pub user_id: i32") || struct_def.contains("pub user_id : i32"),
-                "user_id should be i32 (NOT NULL)"
-            );
-
-            // email has NOT NULL constraint
-            assert!(
-                struct_def.contains("pub email: String") || struct_def.contains("pub email : String"),
-                "email should be String (NOT NULL)"
-            );
-
-            // age has NOT NULL constraint
-            assert!(
-                struct_def.contains("pub age: i32") || struct_def.contains("pub age : i32"),
-                "age should be i32 (NOT NULL)"
-            );
-        }
-
-        // Verify get_user_with_posts struct (LEFT JOIN should make post_title nullable)
-        if let Some(struct_start) = content.find("pub struct GetUserWithPostsRow") {
-            let struct_end = content[struct_start..].find('}').unwrap() + struct_start;
-            let struct_def = &content[struct_start..struct_end];
-
-            println!("GetUserWithPostsRow struct:\n{}", struct_def);
-
-            // user_email should be NOT NULL (from users table with NOT NULL constraint)
-            assert!(
-                struct_def.contains("pub user_email: String") || struct_def.contains("pub user_email : String"),
-                "user_email should be String (NOT NULL)"
-            );
-
-            // post_title should be nullable due to LEFT JOIN
-            assert!(
-                struct_def.contains("pub post_title: Option<String>") || struct_def.contains("pub post_title : Option < String >"),
-                "post_title should be Option<String> (nullable due to LEFT JOIN)"
-            );
-        }
-
-        // Verify get_user_posts_inner struct (INNER JOIN preserves NOT NULL)
-        if let Some(struct_start) = content.find("pub struct GetUserPostsInnerRow") {
-            let struct_end = content[struct_start..].find('}').unwrap() + struct_start;
-            let struct_def = &content[struct_start..struct_end];
-
-            println!("GetUserPostsInnerRow struct:\n{}", struct_def);
-
-            // Both columns should be NOT NULL (INNER JOIN + NOT NULL constraints)
-            assert!(
-                struct_def.contains("pub user_email: String") || struct_def.contains("pub user_email : String"),
-                "user_email should be String (NOT NULL)"
-            );
-
-            assert!(
-                struct_def.contains("pub post_title: String") || struct_def.contains("pub post_title : String"),
-                "post_title should be String (NOT NULL from INNER JOIN)"
-            );
-        }
-
-        // Verify get_user_name struct (nullable column)
-        if let Some(struct_start) = content.find("pub struct GetUserNameRow") {
-            let struct_end = content[struct_start..].find('}').unwrap() + struct_start;
-            let struct_def = &content[struct_start..struct_end];
-
-            println!("GetUserNameRow struct:\n{}", struct_def);
-
-            // name column is nullable in the table
-            assert!(
-                struct_def.contains("pub user_name: Option<String>") || struct_def.contains("pub user_name : Option < String >"),
-                "user_name should be Option<String> (nullable column)"
-            );
-        }
+        // A single column is the value itself; `name` is nullable in the table.
+        assert!(
+            content.contains("-> Result<Vec<Option<String>>, GetUserNameError>"),
+            "user_name should be Option<String> (nullable column):\n{content}"
+        );
 
         println!("SQL function nullability inference test completed successfully!");
     });

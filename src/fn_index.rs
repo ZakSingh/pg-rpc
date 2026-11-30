@@ -147,6 +147,23 @@ impl FunctionIndex {
         }
     }
 
+    /// Like [`Self::resolve`] for a call outside any function, but `None` for
+    /// an overloaded name: the name alone does not say which signature, and
+    /// so which result, is meant.
+    pub fn resolve_unique(&self, target: &CallTarget) -> Option<&PgFn> {
+        self.resolve(target, None).filter(|f| !f.overloaded)
+    }
+
+    /// The declared type of what function `oid` returns: of its OUT / TABLE
+    /// column `column`, or of its return value when `column` is empty.
+    pub fn result_type(&self, oid: OID, column: &str) -> Option<OID> {
+        let f = self.fns.get(&oid)?;
+        if column.is_empty() {
+            return Some(f.return_type_oid);
+        }
+        f.out_args.iter().find(|a| a.name == column).map(|a| a.type_oid)
+    }
+
     /// Whether Rust code is generated for this function.
     pub fn is_codegen(&self, f: &PgFn) -> bool {
         self.codegen_schemas.contains(&f.schema)

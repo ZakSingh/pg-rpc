@@ -1888,7 +1888,7 @@ mod tests {
             is_strict: false,
             return_not_null: false,
             is_procedure: false,
-            has_table_params: false,
+            overloaded: false,
             definition: String::new(),
             language: "sql".to_string(),
             comment: None,

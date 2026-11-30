@@ -83,12 +83,26 @@ fn test_composite_type_fromsql_generation() {
         // Create a test project to verify compilation
         use crate::integration::compile_helpers::*;
 
-        let project_dir = create_test_cargo_project(conn_string, vec!["public", "api"]);
+        // The functions are called through a query file.
+        let (_queries_dir, queries) = crate::integration::run_helpers::queries_config(indoc! {"
+            -- name: get_test_contact :one
+            select api.get_test_contact();
+
+            -- name: get_test_person :one
+            select api.get_test_person();
+        "});
+        let query_file = queries.paths[0].clone();
+        let project_dir = create_test_cargo_project_with(conn_string, |b| {
+            b.schema("public")
+                .schema("api")
+                .queries_config(queries)
+                .query_builders([query_file])
+        });
 
         // Create a simple test that uses the generated types
         let test_code = indoc! {r#"
             use test_project::*;
-            use test_project::api::*;
+            use test_project::queries::*;
             use deadpool_postgres::{Config, Runtime};
             
             #[tokio::main]
@@ -105,7 +119,7 @@ fn test_composite_type_fromsql_generation() {
                 let client = pool.get().await.expect("Failed to get client");
                 
                 // Test calling function that returns composite type.
-                // Generated functions use the bon builder pattern: `f().exec(&client).await`.
+                // The query file is listed in `query_builders`: `f().exec(&client).await`.
                 let contact = get_test_contact()
                     .exec(&client)
                     .await
@@ -213,12 +227,23 @@ fn test_nested_composite_extraction() {
         // Create test project
         use crate::integration::compile_helpers::*;
 
-        let project_dir = create_test_cargo_project(conn_string, vec!["public", "api"]);
+        // The function is called through a query file.
+        let (_queries_dir, queries) = crate::integration::run_helpers::queries_config(indoc! {"
+            -- name: get_test_employee :one
+            select api.get_test_employee();
+        "});
+        let query_file = queries.paths[0].clone();
+        let project_dir = create_test_cargo_project_with(conn_string, |b| {
+            b.schema("public")
+                .schema("api")
+                .queries_config(queries)
+                .query_builders([query_file])
+        });
 
         // Create test that extracts nested composite values
         let test_code = indoc! {r#"
             use test_project::*;
-            use test_project::api::*;
+            use test_project::queries::*;
             use deadpool_postgres::{Config, Runtime};
             
             #[tokio::main]

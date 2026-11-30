@@ -46,6 +46,21 @@ fn clashing_names_inside_groups_get_distinct_fields() {
             r#"
 -- name: Grouped :one
 select t.id, t.id as owner, t.a as "owner__val", t.b as "owner__Val" from gd.t t;
+
+-- name: rows :many
+select gd.rows();
+
+-- name: packed :one
+select gd.packed();
+
+-- name: echo :one
+select gd.echo(:v);
+
+-- name: outs :one
+select id, owner, "owner__val", "owner__Val" from gd.outs();
+
+-- name: tabled :many
+select id, "g__val", "g__Val" from gd.tabled();
 "#,
         );
         let project = generate_project(conn_string, |b| b.schema("gd").queries_config(queries));
@@ -61,7 +76,7 @@ select t.id, t.id as owner, t.a as "owner__val", t.b as "owner__Val" from gd.t t
 
     // Fields are read through their distinct Rust names; views and queries
     // still serialize each under its column name.
-    let rows = gd::rows().exec(&client).await.expect("rows");
+    let rows = queries::rows(&client).await.expect("rows");
     let row = &rows[0];
     let pair = serde_json::json!([row.owner2.val, row.owner2.val2]);
     assert_eq!(pair, serde_json::json!([10, 20]));
@@ -73,18 +88,18 @@ select t.id, t.id as owner, t.a as "owner__val", t.b as "owner__Val" from gd.t t
     assert_eq!(json(as_json.clone(), &["owner2", "Val"]), 20);
 
     // The same shape through the composite codec, both ways.
-    let packed = gd::packed().exec(&client).await.expect("packed").expect("a row");
+    let packed = queries::packed(&client).await.expect("packed").expect("a row");
     assert_eq!(serde_json::json!([packed.owner2.val, packed.owner2.val2]), serde_json::json!([10, 20]));
-    let echoed = gd::echo().v(&packed).exec(&client).await.expect("echo").expect("a row");
+    let echoed = queries::echo(&client, &packed).await.expect("echo").expect("a row");
     assert_eq!(serde_json::to_value(&echoed).expect("json"), as_json);
 
-    let outs = gd::outs().exec(&client).await.expect("outs");
+    let outs = queries::outs(&client).await.expect("outs");
     assert_eq!(
         serde_json::json!([outs.id, outs.owner, outs.owner2.val, outs.owner2.val2]),
         serde_json::json!([1, 1, 10, 20])
     );
 
-    let tabled = gd::tabled().exec(&client).await.expect("tabled");
+    let tabled = queries::tabled(&client).await.expect("tabled");
     assert_eq!(serde_json::json!([tabled[0].g.val, tabled[0].g.val2]), serde_json::json!([10, 20]));
 
     let grouped = queries::grouped(&client).await.expect("grouped");

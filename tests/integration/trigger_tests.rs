@@ -3,6 +3,16 @@ use indoc::indoc;
 use pgrpc::*;
 use tempfile::TempDir;
 use crate::integration::compile_helpers::read_pretty;
+use crate::integration::run_helpers::queries_config;
+
+/// The `pub enum <name> { … }` block of a prettified file.
+fn error_enum<'a>(src: &'a str, name: &str) -> &'a str {
+    let start = src
+        .find(&format!("pub enum {name} {{"))
+        .unwrap_or_else(|| panic!("enum {name} not found"));
+    let end = src[start..].find("\n}\n").unwrap() + start;
+    &src[start..end]
+}
 
 /// Create test triggers and trigger functions for testing
 fn setup_trigger_test_data(client: &mut Client) -> Result<(), postgres::Error> {
@@ -287,19 +297,33 @@ fn test_trigger_exception_integration() {
         setup_trigger_test_data(client).expect("Should set up trigger test data");
         setup_trigger_test_functions(client).expect("Should set up trigger test functions");
 
-        // Generate code including trigger API
+        // Generate code including queries that call the trigger API
+        let (_queries_dir, queries) = queries_config(indoc! {"
+            -- name: insert_test_record :one
+            select trigger_api.insert_test_record(:name, :value);
+
+            -- name: update_test_record :one
+            select trigger_api.update_test_record(:id, :name, :value);
+
+            -- name: delete_test_record :one
+            select trigger_api.delete_test_record(:id);
+
+            -- name: insert_with_conflict :one
+            select trigger_api.insert_with_conflict(:name, :value);
+        "});
         let temp_dir = TempDir::new().expect("Failed to create temp directory");
         let output_path = temp_dir.path().join("generated");
 
         let builder = PgrpcBuilder::new()
             .connection_string(conn_string)
             .schema("trigger_api")
+            .queries_config(queries)
             .output_path(&output_path);
 
         builder.build().expect("Should build successfully");
 
         // Check that generated functions include trigger exceptions
-        let api_content = read_pretty(output_path.join("trigger_api.rs"));
+        let api_content = read_pretty(output_path.join("queries.rs"));
 
         // Functions should still use unified error type
         assert!(api_content.contains("super::errors::PgRpcError"));
@@ -390,19 +414,28 @@ fn test_multiple_triggers_same_table() {
         .expect("Should create function");
 
         // Generate code and verify trigger exceptions are captured
+        let (_queries_dir, queries) = queries_config(indoc! {"
+            -- name: insert_multi_trigger :one
+            select trigger_api.insert_multi_trigger(:name, :status);
+        "});
         let temp_dir = TempDir::new().expect("Failed to create temp directory");
         let output_path = temp_dir.path().join("generated");
 
         let builder = PgrpcBuilder::new()
             .connection_string(conn_string)
             .schema("trigger_api")
+            .queries_config(queries)
             .output_path(&output_path);
 
         builder.build().expect("Should build successfully");
 
         // The generated code should account for exceptions from both triggers
-        assert!(output_path.join("trigger_api.rs").exists());
+        assert!(output_path.join("queries.rs").exists());
         assert!(output_path.join("errors.rs").exists());
+        let queries_content = read_pretty(output_path.join("queries.rs"));
+        let block = error_enum(&queries_content, "InsertMultiTriggerError");
+        assert!(block.contains("\"P0001\""), "validate_name's raise: {block}");
+        assert!(block.contains("\"22003\""), "validate_status's raise: {block}");
     });
 }
 
@@ -512,22 +545,47 @@ fn test_trigger_events_specificity() {
         .expect("Should create operation-specific functions");
 
         // Generate code and verify event-specific trigger exceptions
+        let (_queries_dir, queries) = queries_config(indoc! {"
+            -- name: insert_only :one
+            select trigger_api.insert_only(:data);
+
+            -- name: update_only :one
+            select trigger_api.update_only(:id, :data);
+
+            -- name: delete_only :one
+            select trigger_api.delete_only(:id);
+        "});
         let temp_dir = TempDir::new().expect("Failed to create temp directory");
         let output_path = temp_dir.path().join("generated");
 
         let builder = PgrpcBuilder::new()
             .connection_string(conn_string)
             .schema("trigger_api")
+            .queries_config(queries)
             .output_path(&output_path);
 
         builder.build().expect("Should build successfully");
 
         // Verify the files were generated
-        assert!(output_path.join("trigger_api.rs").exists());
+        assert!(output_path.join("queries.rs").exists());
         assert!(output_path.join("errors.rs").exists());
 
         // Each function should only include exceptions from relevant triggers
-        // (This would require more detailed inspection of the generated exception analysis)
+        let queries_content = read_pretty(output_path.join("queries.rs"));
+        for (name, own) in [
+            ("InsertOnlyError", "P0001"),
+            ("UpdateOnlyError", "P0002"),
+            ("DeleteOnlyError", "P0003"),
+        ] {
+            let block = error_enum(&queries_content, name);
+            for code in ["P0001", "P0002", "P0003"] {
+                assert_eq!(
+                    block.contains(&format!("\"{code}\"")),
+                    code == own,
+                    "{name} and {code}: {block}"
+                );
+            }
+        }
     });
 }
 
@@ -690,15 +748,26 @@ fn triggers_on_views_and_partitioned_tables_are_indexed() {
         )
         .expect("setup");
 
+        let (_queries_dir, queries) = queries_config(indoc! {"
+            -- name: add_summary :exec
+            select trg_api.add_summary(:id, :title);
+
+            -- name: add_log :exec
+            select trg_api.add_log(:id, :at);
+
+            -- name: clear_docs :exec
+            select trg_api.clear_docs();
+        "});
         let temp_dir = TempDir::new().unwrap();
         let output_path = temp_dir.path().join("generated");
         PgrpcBuilder::new()
             .connection_string(conn_string)
             .schema("trg_api")
+            .queries_config(queries)
             .output_path(&output_path)
             .build()
             .expect("build");
-        let api = read_pretty(output_path.join("trg_api.rs"));
+        let api = read_pretty(output_path.join("queries.rs"));
 
         let enum_block = |name: &str| -> String {
             let start = api

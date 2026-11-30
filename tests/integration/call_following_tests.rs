@@ -180,11 +180,53 @@ fn callee_errors_surface_on_callers() {
     with_isolated_database_and_container(|client, _container, conn_string| {
         setup(client).expect("setup");
 
+        // One query per `call_api` function, named after it: the function's
+        // errors are those of the query that calls it.
         let temp_dir = TempDir::new().unwrap();
+        let sql_path = temp_dir.path().join("queries.sql");
+        std::fs::write(
+            &sql_path,
+            indoc! {"
+                -- name: renumber_widget :exec
+                select call_api.renumber_widget(:id, :new_id);
+
+                -- name: rename_widget :exec
+                select call_api.rename_widget(:id, :name);
+
+                -- name: log_widget :exec
+                select call_api.log_widget(:widget_id, :note);
+
+                -- name: delete_widget :exec
+                select call_api.delete_widget(:id);
+
+                -- name: via_perform :exec
+                select call_api.via_perform(:name);
+
+                -- name: via_assign :one
+                select call_api.via_assign(:name);
+
+                -- name: via_dynamic :exec
+                select call_api.via_dynamic(:code);
+
+                -- name: untouched :one
+                select call_api.untouched();
+
+                -- name: recursive_a :one
+                select call_api.recursive_a(:n);
+
+                -- name: recursive_b :one
+                select call_api.recursive_b(:n);
+            "},
+        )
+        .unwrap();
+
         let output_path = temp_dir.path().join("generated");
         PgrpcBuilder::new()
             .connection_string(conn_string)
             .schema("call_api")
+            .queries_config(pgrpc::QueriesConfig {
+                paths: vec![sql_path.to_string_lossy().to_string()],
+            })
             .output_path(&output_path)
             .build()
             .expect("build");
@@ -195,7 +237,7 @@ fn callee_errors_surface_on_callers() {
             "helpers is not a codegen schema"
         );
 
-        let api = read_pretty(output_path.join("call_api.rs"));
+        let api = read_pretty(output_path.join("queries.rs"));
 
         // One level: PERFORM helpers.insert_widget(...)
         let via_perform = enum_block(&api, "ViaPerformError");

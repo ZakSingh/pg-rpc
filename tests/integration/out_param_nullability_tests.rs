@@ -1,6 +1,27 @@
+//! `@pgrpc_not_null(...)` on a function or procedure comment reaches the
+//! result of a query that calls it.
+
 use super::*;
-use tempfile::TempDir;
 use crate::integration::compile_helpers::read_pretty;
+use crate::integration::run_helpers::queries_config;
+use indoc::indoc;
+use tempfile::TempDir;
+
+/// Generate `queries` against `schema`; returns the output directory and the
+/// prettified queries module.
+fn generate_queries(conn_string: &str, schema: &str, queries: &str) -> (TempDir, String) {
+    let (_queries_dir, config) = queries_config(queries);
+    let out = TempDir::new().expect("Should create temp directory");
+    pgrpc::PgrpcBuilder::new()
+        .connection_string(conn_string)
+        .schema(schema)
+        .queries_config(config)
+        .output_path(out.path())
+        .build()
+        .expect("Should generate code");
+    let content = read_pretty(out.path().join("queries.rs"));
+    (out, content)
+}
 
 /// Tests @pgrpc_not_null annotations for INOUT parameters in procedures
 #[test]
@@ -67,38 +88,26 @@ fn test_procedure_out_param_nullability() {
         )
         .expect("Should create test schema");
 
-        // Generate code
-        let temp_dir = TempDir::new().expect("Should create temp directory");
-        let output_path = temp_dir.path();
+        let (_out, content) = generate_queries(
+            conn_string,
+            "out_param_test",
+            indoc! {"
+                -- name: get_user_email :one
+                call out_param_test.get_user_email(:user_id);
 
-        pgrpc::PgrpcBuilder::new()
-            .connection_string(conn_string)
-            .schema("out_param_test")
-            .output_path(output_path)
-            .build()
-            .expect("Should generate code");
+                -- name: get_user_name :one
+                call out_param_test.get_user_name(:user_id);
 
-        let content = read_pretty(output_path.join("out_param_test.rs"));
-            
-        // Debug: Print the generated function for get_user_name
-        if content.contains("get_user_name") {
-            let start = content.find("get_user_name").unwrap();
-            let snippet = &content[start.saturating_sub(100)..std::cmp::min(start + 300, content.len())];
-            println!("Generated code around get_user_name:\n{}", snippet);
-        }
-        
-        // Also look for get_user_email
-        if content.contains("get_user_email") {
-            let start = content.find("get_user_email").unwrap();
-            let snippet = &content[start.saturating_sub(100)..std::cmp::min(start + 300, content.len())];
-            println!("Generated code around get_user_email:\n{}", snippet);
-        }
+                -- name: get_user_details :one
+                call out_param_test.get_user_details(:user_id);
+            "},
+        );
 
         // Test single INOUT parameter - default nullable
         assert!(
-            content.contains("pub async fn get_user_email") && 
-            content.contains("-> Result<Option<String>,"),
-            "Single INOUT parameter should be wrapped in Option by default"
+            content.contains("pub async fn get_user_email")
+                && content.contains("-> Result<Option<String>, GetUserEmailError>"),
+            "Single INOUT parameter should be wrapped in Option by default:\n{content}"
         );
 
         // Test single INOUT parameter - marked as not null
@@ -107,15 +116,17 @@ fn test_procedure_out_param_nullability() {
         let get_user_name_end = get_user_name_start + content[get_user_name_start..].find("\n}").expect("Should find function end") + 2;
         let get_user_name_fn = &content[get_user_name_start..get_user_name_end];
         
+        // `@pgrpc_not_null(...)` in a procedure's comment reaches the result
+        // of a `call` query.
         assert!(
             get_user_name_fn.contains("-> Result<String, GetUserNameError>") &&
             !get_user_name_fn.contains("-> Result<Option<String>,"),
-            "Single INOUT parameter marked with @pgrpc_not_null should not be wrapped in Option"
+            "Single INOUT parameter marked with @pgrpc_not_null should not be wrapped in Option:\n{get_user_name_fn}"
         );
 
         // Test multiple INOUT parameters struct
         assert!(
-            content.contains("pub struct GetUserDetailsOut"),
+            content.contains("pub struct GetUserDetailsRow"),
             "Should generate struct for multiple INOUT parameters"
         );
 
@@ -123,7 +134,7 @@ fn test_procedure_out_param_nullability() {
         assert!(
             content.contains("pub user_name: String") &&
             !content.contains("pub user_name: Option<String>"),
-            "user_name should not be wrapped in Option due to @pgrpc_not_null"
+            "user_name should not be wrapped in Option due to @pgrpc_not_null:\n{content}"
         );
         
         assert!(
@@ -210,18 +221,19 @@ fn test_returns_table_nullability() {
         )
         .expect("Should create test schema");
 
-        // Generate code
-        let temp_dir = TempDir::new().expect("Should create temp directory");
-        let output_path = temp_dir.path();
+        let (_out, content) = generate_queries(
+            conn_string,
+            "returns_table_test",
+            indoc! {"
+                -- name: search_products :many
+                select product_id, product_name, description, price, in_stock, category
+                from returns_table_test.search_products(:query);
 
-        pgrpc::PgrpcBuilder::new()
-            .connection_string(conn_string)
-            .schema("returns_table_test")
-            .output_path(output_path)
-            .build()
-            .expect("Should generate code");
-
-        let content = read_pretty(output_path.join("returns_table_test.rs"));
+                -- name: get_product_stats :many
+                select category, total_products, avg_price
+                from returns_table_test.get_product_stats();
+            "},
+        );
 
         // Test RETURNS TABLE with annotations
         assert!(
@@ -233,7 +245,7 @@ fn test_returns_table_nullability() {
         assert!(
             content.contains("pub product_id: i32") &&
             !content.contains("pub product_id: Option<i32>"),
-            "product_id should not be wrapped in Option due to @pgrpc_not_null"
+            "product_id should not be wrapped in Option due to @pgrpc_not_null:\n{content}"
         );
         
         assert!(
@@ -328,30 +340,29 @@ fn test_out_param_annotation_edge_cases() {
         )
         .expect("Should create test schema");
 
-        // Generate code
-        let temp_dir = TempDir::new().expect("Should create temp directory");
-        let output_path = temp_dir.path();
+        let (_out, content) = generate_queries(
+            conn_string,
+            "edge_case_test",
+            indoc! {"
+                -- name: test_multiple_annotations :one
+                call edge_case_test.test_multiple_annotations();
 
-        pgrpc::PgrpcBuilder::new()
-            .connection_string(conn_string)
-            .schema("edge_case_test")
-            .output_path(output_path)
-            .build()
-            .expect("Should generate code");
-
-        let content = read_pretty(output_path.join("edge_case_test.rs"));
+                -- name: test_invalid_annotation :one
+                call edge_case_test.test_invalid_annotation();
+            "},
+        );
 
         // Test multiple annotations
         assert!(
             content.contains("pub param1: String") &&
             content.contains("pub param2: i32") &&
             content.contains("pub param3: bool"),
-            "All three parameters should be non-nullable"
+            "All three parameters should be non-nullable:\n{content}"
         );
 
         assert!(
-            content.contains("-> Result<String,"),
-            "real_param should be non-nullable"
+            content.contains("-> Result<String, TestInvalidAnnotationError>"),
+            "real_param should be non-nullable:\n{content}"
         );
 
         println!("✅ Edge cases handled correctly!");

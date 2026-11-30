@@ -4,8 +4,9 @@
 
 use super::*;
 use crate::integration::compile_helpers::{
-    assert_compilation_success, compile_project, create_test_cargo_project, read_pretty,
+    assert_compilation_success, compile_project, create_test_cargo_project_with, read_pretty,
 };
+use crate::integration::run_helpers::queries_config;
 use indoc::indoc;
 
 /// Strip whitespace, trailing commas and braces so substring checks survive
@@ -82,7 +83,13 @@ fn constraint_messages_are_generated_and_compile() {
     with_isolated_database_and_container(|client, _container, conn_string| {
         setup(client).expect("setup");
 
-        let project = create_test_cargo_project(conn_string, vec!["msg_api"]);
+        let (_queries_dir, queries) = queries_config(indoc! {"
+            -- name: create_submission :one
+            select msg_api.create_submission(:title, :token, :postcode);
+        "});
+        let project = create_test_cargo_project_with(conn_string, |b| {
+            b.schema("msg_api").queries_config(queries)
+        });
         let generated = project.path().join("src").join("generated");
         let errors = read_pretty(generated.join("errors.rs"));
         let errors_c = compact(&errors);
@@ -130,8 +137,8 @@ fn constraint_messages_are_generated_and_compile() {
         assert!(errors_c.contains(&compact("impl AsDbError for tokio_postgres::error::DbError")), "{errors}");
         assert!(errors_c.contains(&compact("fn is_typed_error(&self) -> bool")), "{errors}");
 
-        // The function's own enum still routes the typed variants.
-        let api = read_pretty(generated.join("msg_api.rs"));
+        // The enum of a query calling the function still routes the typed variants.
+        let api = read_pretty(generated.join("queries.rs"));
         assert!(api.contains("SubmissionConstraint::TitleLength"), "{api}");
 
         assert_compilation_success(compile_project(project.path()));

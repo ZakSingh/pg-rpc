@@ -99,6 +99,47 @@ const QUERIES: &str = indoc! {"
     where v.id = :id;
 "};
 
+/// One query per function, each with the function's name. They name the
+/// columns they read and the arguments they pass, so what the migration adds
+/// (a `TABLE` column, a defaulted parameter) does not change them.
+const FUNCTION_QUERIES: &str = indoc! {r#"
+    -- name: evo_get_mood :one
+    select api.evo_get_mood(:id);
+
+    -- name: evo_set_mood :one
+    select api.evo_set_mood(:id, :mood);
+
+    -- name: evo_get_contact :one
+    select api.evo_get_contact(:id);
+
+    -- name: evo_get_checked :one
+    select api.evo_get_checked(:id);
+
+    -- name: evo_get_envelope :one
+    select api.evo_get_envelope(:id);
+
+    -- name: evo_set_contact :one
+    select api.evo_set_contact(:id, :contact);
+
+    -- name: evo_set_checked :one
+    select api.evo_set_checked(:id, :contact);
+
+    -- name: evo_count_contacts :one
+    select api.evo_count_contacts(:contacts);
+
+    -- name: evo_people :many
+    select api.evo_people(:id);
+
+    -- name: evo_people_table :many
+    select id, name from api.evo_people_table();
+
+    -- name: evo_greet :one
+    select api.evo_greet(:name);
+
+    -- name: evo_shout :one
+    select api."evoShout"("pName" => :p_name, "pSuffix" => :p_suffix);
+"#};
+
 /// The additive migration, one statement per entry: a new enum label cannot
 /// be used in the transaction that adds it.
 const MIGRATION: &[&str] = &[
@@ -124,11 +165,21 @@ fn old_client_survives_additive_schema_changes() {
         let queries_dir = tempfile::TempDir::new().expect("temp dir");
         let queries_path = queries_dir.path().join("queries.sql");
         std::fs::write(&queries_path, QUERIES).expect("write queries");
+        // The calls of functions are builders; the star queries stay positional.
+        let function_queries_path = queries_dir.path().join("functions.sql");
+        std::fs::write(&function_queries_path, FUNCTION_QUERIES).expect("write queries");
+        let function_queries = function_queries_path.to_string_lossy().to_string();
 
         let project = create_test_cargo_project_with(conn_string, |b| {
-            b.schema("public").schema("api").queries_config(pgrpc::QueriesConfig {
-                paths: vec![queries_path.to_string_lossy().to_string()],
-            })
+            b.schema("public")
+                .schema("api")
+                .queries_config(pgrpc::QueriesConfig {
+                    paths: vec![
+                        queries_path.to_string_lossy().to_string(),
+                        function_queries.clone(),
+                    ],
+                })
+                .query_builders([function_queries])
         });
 
         let migration = MIGRATION
@@ -138,7 +189,7 @@ fn old_client_survives_additive_schema_changes() {
 
         let test_code = indoc! {r#"
             use deadpool_postgres::{Config, Pool, Runtime};
-            use test_project::api::*;
+            use test_project::generated::queries::*;
             use test_project::generated::{queries, schema_cache};
             use test_project::public::{EvoCheckedContact, EvoContact, EvoMood};
 
@@ -371,16 +422,6 @@ fn old_client_survives_additive_schema_changes() {
         assert!(
             !public_rs.contains("type Error = tokio_postgres::Error"),
             "rows of a composite should decode with a DecodeError"
-        );
-        let api_rs = read_pretty(project.path().join("src/generated/api.rs"));
-        assert!(
-            !api_rs.contains("select * from"),
-            "row-returning calls should name their columns, not select *"
-        );
-        assert!(
-            api_rs.contains(r#"select \"id\", \"name\", \"mood\", \"contact\" from \"api\".\"evo_people\""#),
-            "evo_people should select the columns known at generation time. Got:\n{}",
-            api_rs
         );
     });
 }

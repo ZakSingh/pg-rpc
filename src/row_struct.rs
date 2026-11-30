@@ -118,9 +118,6 @@ pub enum RowMember {
 /// How the generated decoder finds a column in a row.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Decode {
-    /// At its generation-time position: the statement names its columns, so
-    /// the positions are fixed (function calls).
-    Position,
     /// By name, resolved to positions once per result set: emits `COLUMNS`,
     /// `decode_all` and `decode(row, at)` next to `TryFrom<Row>` (queries).
     ResolvedName,
@@ -431,7 +428,7 @@ impl RowShape {
         let (at, err) = self.locate(f, decode);
         let key = match decode {
             Decode::Name { .. } => quote! { &str },
-            Decode::Position | Decode::ResolvedName => quote! { usize },
+            Decode::ResolvedName => quote! { usize },
         };
         quote! {
             row.try_get::<#key, super::nullable::NullProbe>(#at)
@@ -445,7 +442,6 @@ impl RowShape {
         let RowField { index, column, label, .. } = f;
         let item = &self.item;
         let (at, position) = match decode {
-            Decode::Position => (quote! { #index }, quote! { #index }),
             Decode::ResolvedName => (quote! { at[#index] }, quote! { at[#index] }),
             Decode::Name { .. } => (quote! { #column }, quote! { #index }),
         };
@@ -506,10 +502,6 @@ mod tests {
     fn optional_group_is_probed_before_it_is_read() {
         let shape = shape(&[("id", false), ("o__a", true), ("o__b", true)]);
         assert!(compact(shape.emit_structs(&quote! {}, &quote! {})).contains("pubo:Option<RowO>"));
-
-        let by_position = compact(shape.emit_decoder(Decode::Position));
-        assert!(by_position.contains("o:ifrow.try_get::<usize,super::nullable::NullProbe>(1usize)"));
-        assert!(by_position.contains("a:row.try_get(1usize)"));
 
         let resolved = compact(shape.emit_decoder(Decode::ResolvedName));
         assert!(resolved.contains(r#"constCOLUMNS:[&'staticstr;3usize]=["id","o__a","o__b"];"#));

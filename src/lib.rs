@@ -289,6 +289,16 @@ impl PgrpcBuilder {
         self
     }
 
+    /// Give the functions generated from the query files in `paths` (paths
+    /// or globs) their parameters by name, through a `bon` builder:
+    /// `f().account_id(1).exec(client)` instead of `f(client, 1)`. A
+    /// nullable parameter can then be left out. The files must also be
+    /// covered by [`Self::query_path`] or a [`Self::query_target`].
+    pub fn query_builders(mut self, paths: impl IntoIterator<Item = impl Into<String>>) -> Self {
+        self.config.query_builders.extend(paths.into_iter().map(Into::into));
+        self
+    }
+
     /// Enable or disable tracing spans around generated functions
     ///
     /// When enabled, generated functions will be wrapped with tracing spans
@@ -398,6 +408,17 @@ impl PgrpcBuilder {
             view_nullability::ViewNullabilityCache::new()
         };
 
+        // Infer what SQL language functions can return NULL in. Before the
+        // queries are looked at: a query that calls a function takes the
+        // nullability of its result from here.
+        if config.infer_view_nullability {
+            fn_index.apply_sql_function_nullability(
+                &rel_index,
+                &view_nullability_cache,
+                &composite_index,
+            )?;
+        }
+
         // If queries are configured, parse and introspect to collect type OIDs
         // We need a temporary TypeIndex for introspection, then rebuild with all OIDs
         // One index over the main query files and every target's: a type
@@ -461,15 +482,6 @@ impl PgrpcBuilder {
             ty_index.apply_view_nullability_from_cache(&view_nullability_cache)?;
         }
 
-        // Apply nullability inference to SQL language functions with OUT parameters
-        if config.infer_view_nullability {
-            fn_index.apply_sql_function_nullability(
-                &rel_index,
-                &view_nullability_cache,
-                &composite_index,
-            )?;
-        }
-
         let schema_files = codegen_split(&fn_index, &ty_index, &rel_index, config)?;
 
         // Every generated module, keyed by module name, in the order mod.rs
@@ -500,6 +512,7 @@ impl PgrpcBuilder {
             .iter()
             .map(|target| sql_parser::matching_files(&target.paths))
             .collect::<anyhow::Result<_>>()?;
+        let builder_files = sql_parser::matching_files(&config.query_builders)?;
         let mut main_queries = Vec::new();
         let mut target_queries: Vec<Vec<&query_introspector::IntrospectedQuery>> =
             vec![Vec::new(); config.query_targets.len()];
@@ -514,7 +527,8 @@ impl PgrpcBuilder {
         }
 
         if !main_queries.is_empty() {
-            let query_code = generate_query_code(&main_queries, &ty_index, &rel_index, config)
+            let query_code =
+                generate_query_code(&main_queries, &ty_index, &rel_index, config, &builder_files)
                 .context("failed to generate query code")?;
             modules.insert(QUERIES_MODULE.to_string(), query_code);
         }
@@ -549,7 +563,8 @@ impl PgrpcBuilder {
         write_modules(output_path, &modules, &generate_mod_file(&modules))?;
 
         for (target, queries) in config.query_targets.iter().zip(&target_queries) {
-            let query_code = generate_query_code(queries, &ty_index, &rel_index, config)
+            let query_code =
+                generate_query_code(queries, &ty_index, &rel_index, config, &builder_files)
                 .context("failed to generate query code")?;
             let mod_file = generate_target_mod_file(target, &modules)?;
             let target_modules = BTreeMap::from([(QUERIES_MODULE.to_string(), query_code)]);
@@ -930,6 +945,7 @@ fn generate_query_code(
     ty_index: &TypeIndex,
     rel_index: &rel_index::RelIndex,
     config: &Config,
+    builder_files: &std::collections::HashSet<PathBuf>,
 ) -> anyhow::Result<Module> {
     let date_serde_module = datetime_serde_reexport();
 
@@ -940,7 +956,9 @@ fn generate_query_code(
 
         #date_serde_module
     });
-    for (name, tokens) in codegen::codegen_queries(queries, ty_index, rel_index, config)? {
+    for (name, tokens) in
+        codegen::codegen_queries(queries, ty_index, rel_index, config, builder_files)?
+    {
         module.add_unit(&name, tokens);
     }
     Ok(module)

@@ -1,6 +1,9 @@
 # PgRPC
 
-PgRPC generates type-safe Rust bindings for PostgreSQL functions, allowing you to call database functions as if they were native Rust code.
+PgRPC generates type-safe Rust bindings for a PostgreSQL database: a Rust type for every
+type, view and domain you use, and an async Rust function for every query in your SQL
+query files. A query may be a single call of a database function, and then it takes that
+function's errors, types and nullability with it.
 
 ## Installation
 
@@ -30,6 +33,9 @@ connection_string = "postgres://postgres:postgres@localhost:5432/mydb"
 output_path = "src/generated"  # Optional - directory for generated files
 schemas = ["public", "api"]
 
+[queries]
+paths = ["sql/queries/**/*.sql"]
+
 [types]
 ltree = "String"
 
@@ -51,7 +57,8 @@ pgrpc_cli -c pgrpc.toml
 pgrpc_cli -c pgrpc.toml -o src/custom_path/
 ```
 
-This will create a module per schema, with a file for each type, function and query:
+This will create a module per schema for its types, and a `queries` module, with a file
+for each type and query:
 ```
 src/generated/
 ├── mod.rs
@@ -59,15 +66,15 @@ src/generated/
 ├── public/
 │   ├── account.rs
 │   └── ...
-├── api.rs
-├── api/
+├── queries.rs
+├── queries/
 │   ├── create_account.rs
 │   └── ...
 └── ...
 ```
 
 Each directory belongs to pgrpc: a `.rs` file in one that the current run did not
-produce (its function or query was removed or renamed) is deleted. Ignore or commit the
+produce (its type or query was removed or renamed) is deleted. Ignore or commit the
 whole output directory, not just `*.rs` at its top level.
 
 ### Library Usage
@@ -101,6 +108,7 @@ PgrpcBuilder::new()
     .connection_string("postgres://postgres:postgres@localhost:5432/mydb")
     .schema("public")
     .schema("api")
+    .query_path("sql/queries/**/*.sql")
     .type_mapping("ltree", "String")
     .exception("P0001", "Custom error")
     .output_path("src/generated")
@@ -113,8 +121,8 @@ PgrpcBuilder::new()
 // Include the generated module
 include!(concat!(env!("OUT_DIR"), "/pgrpc/mod.rs"));
 
-// Use the functions
-let result = api::my_function(&client, arg1, arg2).await?;
+// `-- name: account_by_email :opt` in a query file
+let account = queries::account_by_email(&client, email).await?;
 ```
 
 ### Rebuild times
@@ -125,11 +133,14 @@ recompiling more than it has to:
 
 - **One file per object.** rustc's incremental cache is keyed on source positions. Were a
   module one file, editing a query would move every item after it and invalidate them
-  all, in that crate and in each crate that calls them. With a file per type, function
-  and query, an edit changes one file, and files whose content did not change are not
+  all, in that crate and in each crate that calls them. With a file per type and query,
+  an edit changes one file, and files whose content did not change are not
   rewritten.
 - **[Query targets](#query-targets)** put a crate's queries in that crate, so editing one
   recompiles that crate instead of the shared one and all its dependents.
+- **Nothing is generated for a database function by itself.** A function is called
+  through a [query that calls it](#calling-functions), so the code for it exists only
+  if something calls it, and lives in the crate that does.
 
 ## Configuration reference
 
@@ -140,7 +151,7 @@ rejected, so a typo fails loudly instead of being ignored.
 |---|---|---|
 | `connection_string` | `DATABASE_URL` env var | Database to introspect |
 | `output_path` | required (or `-o`) | Directory for the generated files |
-| `schemas` | required | Schemas to generate bindings for. Every user schema is still *analyzed*, so calls into helpers elsewhere are followed |
+| `schemas` | required | Schemas whose types are generated: their views, and every type in the signature of one of their functions. (A type a query uses is generated wherever it lives.) Every user schema is still *analyzed*, so calls into helpers elsewhere are followed |
 | `infer_view_nullability` | `true` | Infer NOT NULL for view columns, query results, and the `OUT` columns and return values of `LANGUAGE sql` functions |
 | `disable_deserialize` | `[]` | `"schema.type"` names that should not derive `serde::Deserialize` |
 | `strict_domains` | `[]` | `"schema.domain"` names generated as validated newtypes (see [Strict domain types](#strict-domain-types)) |
@@ -148,10 +159,14 @@ rejected, so a typo fails loudly instead of being ignored.
 | `[types]` | | Map a Postgres type name to a Rust type path, e.g. `ltree = "String"` |
 | `[exceptions]` | | Name a SQLSTATE: `P0001 = "Custom application error"` |
 | `[queries] paths` | | Glob patterns of SQL query files (see [SQL Query Files](#sql-query-files)) |
+| `query_builders` | `[]` | Glob patterns of query files whose functions take their parameters by name: `f().id(1).exec(client)` |
 | `[task_queue]` | | `schema`, `task_name_column`, `payload_column`, optional `table_schema`/`table_name` (see [Task Queue Integration](#task-queue-integration)) |
 | `[errors]` | | `schema` and optional `raise_function` (see [Typed errors](#typed-errors)) |
 | `[[query_targets]]` | | `paths`, `output_path`, `types`: query files generated into another crate (see [Query targets](#query-targets)) |
-| `[tracing] enabled` | `false` | Wrap generated functions in `tracing` spans named `schema.function` / `queries.name`. Arguments are never recorded. Requires `tracing = "0.1"` |
+| `[tracing] enabled` | `false` | Wrap generated functions in `tracing` spans named `queries.name`. Arguments are never recorded. Requires `tracing = "0.1"` |
+
+A schema module exists for the schema's types: a schema in `schemas` that has none
+(functions only, say) gets no module.
 
 A schema whose module name collides with a module pgrpc generates itself (`errors`,
 `nullable`, `composite`, `schema_cache`, `tsvector`, `datetime_serde`, and `tasks` /
@@ -204,6 +219,81 @@ changed any file, and that would bring back the rebuild the target avoids.
 Unqualified table, view and function names in analyzed SQL are resolved along the
 connection's `search_path`, as Postgres does. A function's own `SET search_path` clause is
 not taken into account.
+
+### Calling functions
+
+pgrpc generates no Rust function for a database function. To call one, write a query
+that calls it. The query exists only because something needs it, and a
+[query target](#query-targets) puts it in the crate that calls it, so changing a
+function's signature recompiles its callers and nothing else:
+
+```sql
+-- name: create_offer :one
+-- @pgrpc_nullable(note)
+select api.create_offer(
+    p_account_id => :account_id,
+    p_price      => :price,
+    p_quantity   => coalesce(:quantity::integer, 1),
+    p_note       => :note
+);
+```
+
+Such a query takes from the function:
+
+- **Errors.** Everything the function can raise, and the constraints of the tables it
+  writes, are in the query's error enum (see [Error analysis scope](#error-analysis-scope)).
+- **Declared types.** A result column that is a call of a user function, or an `OUT` /
+  `TABLE` column of one called in `FROM`, has the type the function declares, a domain
+  included. (Statement metadata alone reports a domain's base type.)
+- **Nullability.** The value a function returns is NOT NULL when its comment says so
+  (`@pgrpc_not_null`) or its SQL body proves it, and its `OUT` / `TABLE` columns are
+  as annotated or inferred. The rows of a set-returning function that returns a
+  composite are rows. A `STRICT` function returns NULL for a NULL argument, so it is only
+  NOT NULL when every argument provably is, which a query parameter is not. A `call`
+  returns the procedure's `OUT` / `INOUT` parameters as declared and annotated, under
+  their own names: a `call` has nowhere to alias them.
+
+None of this applies to an overloaded function: the name does not say which signature
+is meant, so its result has the reported type and is nullable.
+
+How to write the call depends on what the function returns:
+
+| The function | Query | Rust result |
+|---|---|---|
+| returns a value | `select f(...)` `:one` | the value |
+| returns a set | `select f(...)` `:many` | `Vec` of the value or composite |
+| has several `OUT` parameters, or `RETURNS TABLE` | `select o_a as a, o_b as b from f(...)` | `<Query>Row` (`Vec` of it for a set) |
+| returns `void` | `select f(...)` `:exec` | `()` |
+| is a procedure | `call p(...)` `:exec` | `()` |
+
+Name the `OUT` columns rather than writing `select *`: the result type of the statement
+then stays fixed when a column is added to the function (see
+[Schema changes under a running client](#schema-changes-under-a-running-client)), and the
+alias is where an `o_` prefix comes off.
+
+**Arguments with defaults.** Leave an argument out of the query and the function's
+default applies. To let the caller decide, pass a parameter: `@pgrpc_nullable(note)`
+makes it an `Option`, and for an argument whose default is NULL, passing NULL is the
+same as leaving it out. For any other default, write the fallback in the query,
+`coalesce(:quantity::integer, 1)`; the cast keeps the parameter the argument's type.
+
+**Parameters by name.** A function with a dozen arguments is not something to call by
+position. List the query files in `query_builders` and their functions are `bon`
+builders (the crate needs `bon = "3"`), in which a nullable parameter can simply be left
+out:
+
+```toml
+query_builders = ["crates/*/sql/queries/api/*.sql"]
+```
+
+```rust
+let nanoid = queries::create_offer()
+    .account_id(account_id)
+    .price(&price)
+    .maybe_quantity(form.quantity)   // Option<i32>; None is the fallback
+    .exec(&client)
+    .await?;
+```
 
 ### Annotations
 
@@ -669,8 +759,7 @@ SQLSTATE variants the statement can raise, plus `Other(PgRpcError)`.
 ### Column groups
 
 Result columns named `{prefix}__{field}` (double underscore) are grouped into a nested
-struct. This works for query rows, views, and `OUT`/`RETURNS TABLE` columns of SQL
-functions:
+struct. This works for query rows and views:
 
 ```sql
 select i.title,
@@ -723,7 +812,6 @@ println!("Deleted {} rows", deleted);
 - **View Composition:** Queries on views get correct nullability transitively
 - **SQL First:** Write idiomatic SQL, not ORM abstractions
 - **Documentation:** SQL queries included in generated doc comments
-- **Incremental:** Works alongside function-based approach
 
 ## Decode errors
 
@@ -752,7 +840,7 @@ serving:
 |---|---|
 | Enum label | Reads and writes the labels it knows. A value carrying the new label fails to decode, as a `DecodeError`. |
 | Composite attribute | Reads ignore it. Writes send it as NULL. |
-| Column appended to a view or table that a function returns rows of | Never receives it: generated calls select the columns known at generation time, by name. |
+| `OUT` column added to a function a query selects from by column name | Never receives it. |
 | Column added to a table or view behind a `*` in a query file | Ignored wherever it lands, once the statement is re-prepared (see the limits below). |
 | Column added to a `RETURNS TABLE` result | Same. |
 | Parameter with a default | Unaffected. |
@@ -796,9 +884,9 @@ composite, changes it and writes it back clears the new attribute.
 
 ## Error analysis scope
 
-Every PL/pgSQL and SQL function in every user schema is introspected, but Rust
-bindings are only written for the schemas listed in `schemas`. The rest exist so
-that error analysis can see through calls:
+Every PL/pgSQL and SQL function in every user schema is introspected, whatever
+`schemas` lists, so that the error analysis of a query can see through the calls
+it makes:
 
 ```sql
 create function core.reserve_stock(p_listing_id int, p_qty int) returns void
@@ -817,9 +905,9 @@ begin
 end $$;
 ```
 
-With `schemas = ["api"]`, `CheckoutError` carries both a `ListingConstraint`
-variant (for the `update` inside the helper) and the `M0404` variant, exactly as
-if the statements were written in `api.checkout` itself. Calls are followed
+The error enum of a query that calls `api.checkout` carries both a
+`ListingConstraint` variant (for the `update` inside the helper) and the `M0404`
+variant, exactly as if the statements were written in the query itself. Calls are followed
 transitively and through SQL-language helpers; recursion is fine.
 
 A call is followed when it is a static, direct call: `perform s.f(...)`,
@@ -828,12 +916,10 @@ A call is followed when it is a static, direct call: `perform s.f(...)`,
 resolved by name: a schema-qualified call directly, an unqualified call first in
 the caller's schema and then along the connection's `search_path`. Dynamic SQL
 (`execute`), overload selection by argument type, and functions from extensions
-are not followed. When a function is overloaded, one overload is bound (fewest
+are not followed. When a function is overloaded, one overload is analyzed (fewest
 arguments first) and a warning names the ones skipped.
 
-The same applies to [SQL query files](#sql-query-files): a query such as
-`select core.reserve_stock(:listing_id, :qty)` gets the helper's variants on its
-error enum. An unqualified call in a query file resolves along the `search_path`.
+An unqualified call in a query file resolves along the `search_path`.
 
 Triggers are followed the same way: the triggers that fire for a function's
 DML contribute their raises, the raises of the functions they call, and the
@@ -973,7 +1059,7 @@ through any function it calls) gets a variant holding both the deserialized
 payload and the `DbError`:
 
 ```rust
-match api::reserve(&client, item_id, qty).await {
+match queries::reserve(&client, item_id, qty).await {
     Err(ReserveError::InsufficientInventory(payload, db)) => {
         // payload.available, db.column(), …
     }
@@ -1010,7 +1096,7 @@ This often means that you're reduced to using the 'lowest common denominator' fe
 means CRUD and little else.
 
 The motivation behind this library is to experiment with what a PL/PgSql 'repository layer' could look like. Anything
-that interacts with the database can only do so through postgres functions. This has numerous benefits, and also some
+that interacts with the database can only do so through postgres functions and checked queries. This has numerous benefits, and also some
 notable downsides. I think the trade-offs are highly worth it if you're a small team, and you have the ability and
 tooling in place to perform database migrations easily and at will.
 
@@ -1060,7 +1146,8 @@ join, when there is no evidence for the attribute, or when it is subscripted
 ### SQL function results
 
 For a `LANGUAGE sql` function the `OUT` columns, or the single returned value, are
-inferred from the body's last statement. A function that does not return a set yields
+inferred from the body's last statement, and a [query that calls the
+function](#calling-functions) takes the result from there. A function that does not return a set yields
 NULL when that statement returns no row, so its result is only inferred NOT NULL when
 the statement provably returns exactly one row (an ungrouped aggregate, a `SELECT`
 without `FROM`). `select name from t where id = p_id` stays `Option` however `name` is

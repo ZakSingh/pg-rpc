@@ -27,7 +27,10 @@ fn tsvector_is_one_type_across_schemas_and_queries() {
         .expect("schema");
 
         let (_dir, queries) = queries_config(
-            "-- name: Docs :many\nselect id, body, day, at from tb.doc order by id;\n",
+            "-- name: Docs :many\nselect id, body, day, at from tb.doc order by id;\n\n\
+             -- name: make :one\nselect ta.make(:text);\n\n\
+             -- name: shown :one\nselect tb.shown(:vector);\n\n\
+             -- name: doc_rows :many\nselect tb.docs();\n",
         );
         let project =
             generate_project(conn_string, |b| b.schema("ta").schema("tb").queries_config(queries));
@@ -38,14 +41,15 @@ fn tsvector_is_one_type_across_schemas_and_queries() {
             "",
             r#"
     // A value read through one schema is accepted by another.
-    let made = ta::make().text("fat:1 cat:2").exec(&client).await.expect("make").expect("vector");
-    let shown = tb::shown().vector(&made).exec(&client).await.expect("shown").expect("text");
+    let made = queries::make(&client, "fat:1 cat:2").await.expect("make").expect("vector");
+    let shown = queries::shown(&client, &made).await.expect("shown").expect("text");
     assert_eq!(shown, "'cat':2 'fat':1");
 
     // The paths that existed when each schema had its own copy still resolve,
     // and all name the shared type.
     let _: &test_project::generated::tsvector::TsVector = &made;
-    let _: &ta::tsvector::TsVector = &made;
+    // (`ta` holds nothing but a function, so it has no module: a schema
+    // module exists for the schema's types.)
     let _: &tb::tsvector::TsVector = &made;
 
     // Query rows and composite rows carry it too, and serialize their dates
@@ -56,7 +60,7 @@ fn tsvector_is_one_type_across_schemas_and_queries() {
     assert_eq!(json["day"], "2024-05-06");
     assert_eq!(json["at"], "2024-05-06T07:08:09.0");
 
-    let docs = tb::docs().exec(&client).await.expect("docs");
+    let docs = queries::doc_rows(&client).await.expect("docs");
     assert_eq!(docs[0].body.as_ref(), Some(&made));
     let json = serde_json::to_value(&docs[0]).expect("json");
     assert_eq!(json["day"], "2024-05-06");

@@ -48,7 +48,24 @@ fn violations_are_matched_by_schema_table_and_constraint() {
         )
         .expect("schema");
 
+        // Each function is called through a query; the two `add_item`s need
+        // distinct query names.
         let (_queries_dir, queries) = queries_config(indoc! {"
+            -- name: ca_add_item :exec
+            select ca.add_item(:id, :qty);
+
+            -- name: cb_add_item :exec
+            select cb.add_item(:id, :qty);
+
+            -- name: add_both :exec
+            select ca.add_both(:id, :qty, :other_qty);
+
+            -- name: book :exec
+            select ca.book(:id, :start, :end);
+
+            -- name: add_score :exec
+            select ca.add_score(:id, :pct);
+
             -- name: insert_b_item :exec
             insert into cb.item (id, qty) values (:id, :qty);
 
@@ -77,37 +94,37 @@ fn violations_are_matched_by_schema_table_and_constraint() {
             "constraint_scope",
             "",
             r#"
-    ca::add_item().id(1).qty(5).exec(&client).await.expect("ca.item");
-    cb::add_item().id(1).qty(50).exec(&client).await.expect("cb.item");
+    queries::ca_add_item(&client, 1, 5).await.expect("ca.item");
+    queries::cb_add_item(&client, 1, 50).await.expect("cb.item");
 
     // Same table name, same constraint name, different schemas.
-    match ca::add_item().id(2).qty(0).exec(&client).await {
-        Err(ca::AddItemError::CaItemConstraint(errors::CaItemConstraint::Positive, _)) => {}
+    match queries::ca_add_item(&client, 2, 0).await {
+        Err(queries::CaAddItemError::CaItemConstraint(errors::CaItemConstraint::Positive, _)) => {}
         other => panic!("ca.item check: {other:?}"),
     }
-    match cb::add_item().id(2).qty(5).exec(&client).await {
-        Err(cb::AddItemError::CbItemConstraint(errors::CbItemConstraint::Positive, _)) => {}
+    match queries::cb_add_item(&client, 2, 5).await {
+        Err(queries::CbAddItemError::CbItemConstraint(errors::CbItemConstraint::Positive, _)) => {}
         other => panic!("cb.item check: {other:?}"),
     }
-    match ca::add_item().id(1).qty(5).exec(&client).await {
-        Err(ca::AddItemError::CaItemConstraint(errors::CaItemConstraint::PrimaryKey, _)) => {}
+    match queries::ca_add_item(&client, 1, 5).await {
+        Err(queries::CaAddItemError::CaItemConstraint(errors::CaItemConstraint::PrimaryKey, _)) => {}
         other => panic!("ca.item primary key: {other:?}"),
     }
 
     // One function, two tables, one constraint name: the table decides.
-    match ca::add_both().id(3).qty(0).other_qty(5).exec(&client).await {
-        Err(ca::AddBothError::CaItemConstraint(errors::CaItemConstraint::Positive, _)) => {}
+    match queries::add_both(&client, 3, 0, 5).await {
+        Err(queries::AddBothError::CaItemConstraint(errors::CaItemConstraint::Positive, _)) => {}
         other => panic!("add_both on item: {other:?}"),
     }
-    match ca::add_both().id(3).qty(5).other_qty(0).exec(&client).await {
-        Err(ca::AddBothError::OtherConstraint(errors::OtherConstraint::Positive, _)) => {}
+    match queries::add_both(&client, 3, 5, 0).await {
+        Err(queries::AddBothError::OtherConstraint(errors::OtherConstraint::Positive, _)) => {}
         other => panic!("add_both on other: {other:?}"),
     }
 
     // Exclusion constraints get a typed variant.
-    ca::book().id(1).start(1).end(5).exec(&client).await.expect("first booking");
-    match ca::book().id(2).start(3).end(8).exec(&client).await {
-        Err(ca::BookError::BookingConstraint(errors::BookingConstraint::NoOverlap, db)) => {
+    queries::book(&client, 1, 1, 5).await.expect("first booking");
+    match queries::book(&client, 2, 3, 8).await {
+        Err(queries::BookError::BookingConstraint(errors::BookingConstraint::NoOverlap, db)) => {
             assert_eq!(db.code(), &tokio_postgres::error::SqlState::EXCLUSION_VIOLATION);
         }
         other => panic!("exclusion: {other:?}"),
@@ -115,8 +132,8 @@ fn violations_are_matched_by_schema_table_and_constraint() {
 
     // A domain CHECK is reported against the domain, and mapped to the
     // table whose column has that domain.
-    match ca::add_score().id(1).pct(150).exec(&client).await {
-        Err(ca::AddScoreError::ScoreConstraint(errors::ScoreConstraint::PercentRange, db)) => {
+    match queries::add_score(&client, 1, 150).await {
+        Err(queries::AddScoreError::ScoreConstraint(errors::ScoreConstraint::PercentRange, db)) => {
             assert_eq!(db.datatype(), Some("percent"));
         }
         other => panic!("domain check: {other:?}"),

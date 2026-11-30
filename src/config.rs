@@ -19,6 +19,10 @@ pub struct Config {
     pub queries: Option<QueriesConfig>,
     /// Query files whose generated functions go to another crate.
     pub query_targets: Vec<QueryTarget>,
+    /// Query files (paths or globs) whose generated functions take their
+    /// parameters by name, through a `bon` builder:
+    /// `f().account_id(1).exec(client)`.
+    pub query_builders: Vec<String>,
     pub tracing: Option<TracingConfig>,
 }
 
@@ -88,6 +92,7 @@ impl Default for Config {
             builders: Vec::new(),
             queries: None,
             query_targets: Vec::new(),
+            query_builders: Vec::new(),
             tracing: None,
         }
     }

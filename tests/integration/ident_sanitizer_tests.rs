@@ -4,7 +4,8 @@
 
 use super::*;
 use crate::integration::compile_helpers::read_pretty;
-use crate::integration::run_helpers::{generate_project, run_binary};
+use crate::integration::run_helpers::{generate_project, queries_config, run_binary};
+use indoc::indoc;
 
 #[test]
 fn awkward_sql_names_generate_and_run() {
@@ -55,9 +56,36 @@ fn awkward_sql_names_generate_and_run() {
         )
         .expect("schema");
 
-        let project = generate_project(conn_string, |b| b.schema("my-schema").schema("idn"));
-        let idn_rs = read_pretty(project.path().join("src/generated/idn.rs"));
-        assert!(idn_rs.contains("use super::my_schema;"), "{idn_rs}");
+        // The functions are called through queries. The parameters of `make`
+        // have the names of the function's arguments.
+        let (_queries_dir, queries) = queries_config(indoc! {r#"
+            -- name: pick :one
+            select idn.pick(:grade);
+
+            -- name: make :one
+            select "my-schema".make(:p_id, :id, :p_, :Self);
+
+            -- name: things :many
+            select "my-schema".things();
+
+            -- name: outs :one
+            select o_id, id, "type" from "my-schema".outs();
+
+            -- name: add_thing :exec
+            select "my-schema".add_thing(:id, :qty);
+        "#});
+        let query_file = queries.paths[0].clone();
+
+        let project = generate_project(conn_string, |b| {
+            b.schema("my-schema")
+                .schema("idn")
+                .queries_config(queries)
+                .query_builders([query_file])
+        });
+        // The module of the queries has to name the schema's module by its
+        // Rust name (it writes the path out where a schema module had a `use`).
+        let queries_rs = read_pretty(project.path().join("src/generated/queries.rs"));
+        assert!(queries_rs.contains("grade: super::my_schema::Grade"), "{queries_rs}");
 
         run_binary(
             &project,
@@ -76,12 +104,12 @@ fn awkward_sql_names_generate_and_run() {
     ];
     for (grade, label) in grades {
         assert_eq!(serde_json::to_value(grade).unwrap(), label);
-        let echoed = idn::pick().grade(grade).exec(&client).await.expect("enum round trip");
+        let echoed = queries::pick().grade(grade).exec(&client).await.expect("enum round trip");
         assert_eq!(echoed, Some(grade), "{label}");
     }
 
     // Arguments keep distinct names; the composite's fields do too.
-    let made: Weird = my_schema::make().p_id(1).id(2).p(3).self_(4).exec(&client).await
+    let made: Weird = queries::make().p_id(1).id(2).p(3).self_(4).exec(&client).await
         .expect("make");
     assert_eq!(made.self_, Some(1));
     assert_eq!(made.my_col.as_deref(), Some("x"));
@@ -97,19 +125,19 @@ fn awkward_sql_names_generate_and_run() {
     assert_eq!(json["1st"], 4);
 
     // A view whose grouped columns have quoted names.
-    let things = my_schema::things().exec(&client).await.expect("view rows");
+    let things = queries::things().exec(&client).await.expect("view rows");
     assert_eq!(things.len(), 2);
     assert!(things[0].other.is_none());
     assert_eq!(things[1].self_, Some(1));
     let other = things[1].other.as_ref().expect("thing 2 points at thing 1");
     assert_eq!((other.my_id, other.self_), (Some(1), Some(5)));
 
-    let outs = my_schema::outs().exec(&client).await.expect("out params");
+    let outs = queries::outs().exec(&client).await.expect("out params");
     assert_eq!((outs.o_id, outs.id, outs.r#type.as_deref()), (Some(1), Some(2), Some("t")));
 
     // A constraint whose name starts with a digit.
-    match my_schema::add_thing().id(3).qty(0).exec(&client).await {
-        Err(my_schema::AddThingError::ThingConstraint(errors::ThingConstraint::_1Positive, _)) => {}
+    match queries::add_thing().id(3).qty(0).exec(&client).await {
+        Err(queries::AddThingError::ThingConstraint(errors::ThingConstraint::_1Positive, _)) => {}
         other => panic!("expected the CHECK as a typed variant, got {other:?}"),
     }
 "#,
