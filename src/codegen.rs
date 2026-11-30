@@ -24,7 +24,9 @@ use std::collections::{BTreeMap, BTreeSet};
 use std::ops::Deref;
 
 pub trait ToRust {
-    fn to_rust(&self, types: &BTreeMap<OID, PgType>, config: &Config) -> TokenStream;
+    /// The Rust definition of the type. `to_sql`: whether values of it are
+    /// sent to Postgres, so that a composite needs a `ToSql` impl.
+    fn to_rust(&self, types: &BTreeMap<OID, PgType>, config: &Config, to_sql: bool) -> TokenStream;
 }
 
 /// Module of the shared serde codecs for date and timestamp fields.
@@ -356,7 +358,7 @@ pub fn codegen_split(
         }
     }
 
-    let shared = shared_modules(error_types_code)
+    let shared = shared_modules(error_types_code, config)
         .into_iter()
         .map(|(module, code)| (module, Module::single(code)))
         .collect();
@@ -396,8 +398,14 @@ fn schema_header(schema: &SchemaName, referenced_schemas: BTreeSet<SchemaName>) 
 
 /// The modules generated once and shared by every schema module, `queries`,
 /// `tasks` and `custom_errors`, by module name.
-fn shared_modules(error_types_code: TokenStream) -> Vec<(&'static str, TokenStream)> {
+fn shared_modules(
+    error_types_code: TokenStream,
+    config: &Config,
+) -> Vec<(&'static str, TokenStream)> {
     vec![
+        // Prepares and runs a statement. Every query function goes through
+        // it, as `super::runtime::*`.
+        ("runtime", generate_runtime_module(config)),
         // The unified error types.
         ("errors", error_types_code),
         // Null-probe helper. Used by the optional-group row decoder to
@@ -417,6 +425,82 @@ fn shared_modules(error_types_code: TokenStream) -> Vec<(&'static str, TokenStre
         // `super::tsvector::TsVector`.
         (TSVECTOR_MODULE, generate_tsvector_module()),
     ]
+}
+
+/// Codegen for the shared `runtime` module: what every query function does
+/// with the database, so that it is compiled once per client type instead of
+/// once per query.
+///
+/// Each function prepares `sql` through the connection's statement cache and
+/// runs it. `types` are the parameter types, or empty to let Postgres infer
+/// them. With tracing, both round trips happen inside the caller's span; the
+/// span is created by the query function, because a span's name is fixed
+/// where the macro is written.
+fn generate_runtime_module(config: &Config) -> TokenStream {
+    let (span_param, instrument, instrument_use) = if config.tracing {
+        (
+            quote! { span: tracing::Span, },
+            quote! { .instrument(span) },
+            quote! { use tracing::Instrument; },
+        )
+    } else {
+        (quote! {}, quote! {}, quote! {})
+    };
+
+    quote! {
+        use deadpool_postgres::GenericClient;
+        use postgres_types::{ToSql, Type};
+        use tokio_postgres::{Error, Row};
+        #instrument_use
+
+        /// Every row `sql` returns.
+        pub async fn query<C: GenericClient>(
+            client: &C,
+            #span_param
+            sql: &str,
+            types: &[Type],
+            params: &[&(dyn ToSql + Sync)],
+        ) -> Result<Vec<Row>, Error> {
+            async {
+                let stmt = client.prepare_typed_cached(sql, types).await?;
+                client.query(&stmt, params).await
+            }
+            #instrument
+            .await
+        }
+
+        /// The row `sql` returns, if it returns one. More than one is an error.
+        pub async fn query_opt<C: GenericClient>(
+            client: &C,
+            #span_param
+            sql: &str,
+            types: &[Type],
+            params: &[&(dyn ToSql + Sync)],
+        ) -> Result<Option<Row>, Error> {
+            async {
+                let stmt = client.prepare_typed_cached(sql, types).await?;
+                client.query_opt(&stmt, params).await
+            }
+            #instrument
+            .await
+        }
+
+        /// Run `sql`, for the number of rows it affected.
+        pub async fn execute<C: GenericClient>(
+            client: &C,
+            #span_param
+            sql: &str,
+            types: &[Type],
+            params: &[&(dyn ToSql + Sync)],
+        ) -> Result<u64, Error> {
+            async {
+                let stmt = client.prepare_typed_cached(sql, types).await?;
+                client.execute(&stmt, params).await
+            }
+            #instrument
+            .await
+        }
+    }
 }
 
 /// Codegen for the shared `schema_cache` module.
@@ -555,10 +639,13 @@ fn generate_composite_module() -> TokenStream {
         /// A value may carry more attributes than `ty` lists: the connection
         /// caches a type's definition, so one opened before an attribute was
         /// appended still has the shorter list. The extra values are skipped.
+        ///
+        /// `visit` is a trait object so that this is compiled once, not once
+        /// per composite type.
         pub fn read<'a>(
             ty: &Type,
             mut buf: &'a [u8],
-            mut visit: impl FnMut(&Field, Option<&'a [u8]>) -> Result<(), BoxError>,
+            visit: &mut dyn FnMut(&Field, Option<&'a [u8]>) -> Result<(), BoxError>,
         ) -> Result<(), BoxError> {
             let fields = fields(ty).ok_or("not a composite type")?;
             let count = read_i32(&mut buf)?;
@@ -608,7 +695,7 @@ fn generate_composite_module() -> TokenStream {
         pub fn write(
             ty: &Type,
             out: &mut BytesMut,
-            mut visit: impl FnMut(&Field, &mut BytesMut) -> Option<Result<IsNull, BoxError>>,
+            visit: &mut dyn FnMut(&Field, &mut BytesMut) -> Option<Result<IsNull, BoxError>>,
         ) -> Result<IsNull, BoxError> {
             let fields = fields(ty).ok_or("not a composite type")?;
             out.extend_from_slice(&(fields.len() as i32).to_be_bytes());
@@ -689,10 +776,12 @@ fn codegen_types_with_refs(
 
     let type_code: BTreeMap<SchemaName, Vec<(String, TokenStream, BTreeSet<String>)>> = type_index
         .deref()
-        .values()
-        .map(|t| {
+        .iter()
+        // Only what a query, a task or an error uses.
+        .filter(|(oid, _)| type_index.is_used(**oid))
+        .map(|(oid, t)| {
             let schema = t.schema();
-            let tokens = t.to_rust(type_index, config);
+            let tokens = t.to_rust(type_index, config, type_index.is_written(*oid));
             let refs = collect_type_refs(t, type_index);
             (schema, (t.name().to_string(), tokens, refs))
         })
@@ -1094,13 +1183,13 @@ fn build_prepared_types_slice(
 }
 
 /// Generate code for SQL query files. The functions of the queries defined
-/// in `builder_files` (canonical paths) take their parameters by name.
+/// in `named_files` (canonical paths) take their parameters by name.
 pub fn codegen_queries(
     queries: &[&crate::query_introspector::IntrospectedQuery],
     type_index: &TypeIndex,
     rel_index: &RelIndex,
     config: &Config,
-    builder_files: &std::collections::HashSet<std::path::PathBuf>,
+    named_files: &std::collections::HashSet<std::path::PathBuf>,
 ) -> anyhow::Result<Vec<(String, TokenStream)>> {
     // Collect table constraints for error generation
     let table_constraints = unified_error::collect_table_constraints(rel_index);
@@ -1109,8 +1198,8 @@ pub fn codegen_queries(
         .iter()
         .map(|query| {
             let file = crate::sql_parser::canonical(std::path::Path::new(&query.file_path));
-            let style = if builder_files.contains(&file) {
-                CallStyle::Builder
+            let style = if named_files.contains(&file) {
+                CallStyle::Named
             } else {
                 CallStyle::Positional
             };
@@ -1160,18 +1249,40 @@ fn query_uses_unsupported_type(
     skip
 }
 
-/// Generate code for a single query
 /// How a generated query function takes its parameters.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum CallStyle {
     /// `f(client, a, b)`. A nullable parameter is `impl Into<Option<T>>`.
     Positional,
-    /// `f().a(a).b(b).exec(client)`, through a `bon` builder. A nullable
-    /// parameter is `Option<T>`, which the builder makes optional: leaving
-    /// it out, or `maybe_a(None)`, passes NULL.
-    Builder,
+    /// `f(client, FParams { a, b })`: the parameters are the fields of a
+    /// struct. A nullable parameter is `Option<T>`.
+    Named,
 }
 
+/// `ty` with every reference in it given the lifetime `'a`, as a struct
+/// field needs. Sets `borrows` if there was one.
+fn with_lifetime(ty: TokenStream, borrows: &mut bool) -> TokenStream {
+    use proc_macro2::{Group, TokenTree};
+    ty.into_iter()
+        .flat_map(|tree| match tree {
+            TokenTree::Punct(punct) if punct.as_char() == '&' => {
+                *borrows = true;
+                quote! { &'a }
+            }
+            TokenTree::Group(group) => {
+                let mut inner = Group::new(
+                    group.delimiter(),
+                    with_lifetime(group.stream(), borrows),
+                );
+                inner.set_span(group.span());
+                TokenTree::Group(inner).into()
+            }
+            other => other.into(),
+        })
+        .collect()
+}
+
+/// Generate code for a single query
 fn generate_query_code(
     query: &crate::query_introspector::IntrospectedQuery,
     type_index: &TypeIndex,
@@ -1204,6 +1315,40 @@ fn generate_query_code(
             quote! { #param_name: #param_type }
         })
         .collect();
+
+    // Identify default-eligible params: nullable params where the column is NOT NULL but has DEFAULT
+    // These should emit DEFAULT instead of NULL when None is passed
+    let default_eligible_params: Vec<(usize, &crate::query_introspector::QueryParam)> = query
+        .params
+        .iter()
+        .enumerate()
+        .filter(|(_, p)| p.nullable && p.has_default)
+        .collect();
+
+    // The statement is prepared and run by the shared `runtime` module, so
+    // that code, and the span around it, is compiled once and not once per
+    // query. Its arguments: the client, the span (with tracing), the SQL,
+    // the parameter types and the parameters.
+    //
+    // The types are given when the SQL is static (no default-eligible
+    // params) and every parameter is a builtin type, which saves a describe
+    // round-trip on the first prepare. Otherwise the slice is empty and
+    // Postgres infers them; the statement cache keys on the SQL, so each
+    // default-arm variant is still cached on its own.
+    let run = quote! { super::runtime };
+    let prepared_types = match build_prepared_types_slice(&query.params) {
+        Some(types) if default_eligible_params.is_empty() => types,
+        _ => quote! { &[] },
+    };
+    // The span is named `queries.<query_name>`, at INFO like
+    // `#[tracing::instrument]`'s. It covers the round trips to the database.
+    let span_arg = if config.tracing {
+        let span_name = format!("queries.{}", query.name);
+        quote! { tracing::info_span!(#span_name), }
+    } else {
+        quote! {}
+    };
+    let run_args = quote! { client, #span_arg query, #prepared_types, params };
 
     // Generate return type and query execution code
     let (return_type, query_execution, row_struct) = match (&query.query_type, &query.return_columns) {
@@ -1239,7 +1384,7 @@ fn generate_query_code(
                 QueryType::One => (
                     quote! { Result<#row_type, #error_enum_name> },
                     quote! {
-                        let row = client.query_opt(&stmt, &params).await
+                        let row = #run::query_opt(#run_args).await
                             .map_err(#error_enum_name::from)?
                             .ok_or(super::errors::PgRpcError::NoRows { item: #item })?;
                         #decode_row
@@ -1248,7 +1393,7 @@ fn generate_query_code(
                 QueryType::Opt => (
                     quote! { Result<Option<#row_type>, #error_enum_name> },
                     quote! {
-                        client.query_opt(&stmt, &params).await
+                        #run::query_opt(#run_args).await
                             .map_err(#error_enum_name::from)?
                             .map(|row| #decode_row)
                             .transpose()
@@ -1257,7 +1402,7 @@ fn generate_query_code(
                 _ => (
                     quote! { Result<Vec<#row_type>, #error_enum_name> },
                     quote! {
-                        let rows = client.query(&stmt, &params).await
+                        let rows = #run::query(#run_args).await
                             .map_err(#error_enum_name::from)?;
                         #decode_rows
                     },
@@ -1275,7 +1420,7 @@ fn generate_query_code(
         (QueryType::Exec, _) => (
             quote! { Result<(), #error_enum_name> },
             quote! {
-                client.execute(&stmt, &params).await?;
+                #run::execute(#run_args).await.map_err(#error_enum_name::from)?;
                 Ok(())
             },
             quote! {},
@@ -1283,21 +1428,12 @@ fn generate_query_code(
         (QueryType::ExecRows, _) => (
             quote! { Result<u64, #error_enum_name> },
             quote! {
-                let rows_affected = client.execute(&stmt, &params).await?;
-                Ok(rows_affected)
+                #run::execute(#run_args).await.map_err(#error_enum_name::from)
             },
             quote! {},
         ),
     };
 
-    // Identify default-eligible params: nullable params where the column is NOT NULL but has DEFAULT
-    // These should emit DEFAULT instead of NULL when None is passed
-    let default_eligible_params: Vec<(usize, &crate::query_introspector::QueryParam)> = query
-        .params
-        .iter()
-        .enumerate()
-        .filter(|(_, p)| p.nullable && p.has_default)
-        .collect();
     if default_eligible_params.len() > MAX_DEFAULT_PARAMS {
         anyhow::bail!(
             "query `{}` ({}:{}) has {} optional parameters that fall back to a column DEFAULT ({}). \
@@ -1315,20 +1451,6 @@ fn generate_query_code(
 
     // Generate doc comment with SQL
     let doc_comment = format!("Query: {}\n\nSQL:\n```sql\n{}\n```", query.name, sql);
-
-    // Check if tracing is enabled
-    let tracing_enabled = config.tracing;
-
-    // Generate the tracing::instrument attribute if enabled
-    let tracing_attr = if tracing_enabled {
-        // Use "queries.<query_name>" as the span name for SQL queries
-        let span_name = format!("queries.{}", query.name);
-        quote! {
-            #[tracing::instrument(name = #span_name, skip_all)]
-        }
-    } else {
-        quote! {}
-    };
 
     // Generate .into() conversions for nullable parameters (impl Into<Option<T>> -> Option<T>)
     let param_conversions: Vec<TokenStream> = query
@@ -1357,41 +1479,60 @@ fn generate_query_code(
         // to the parameters must be taken before the name means the SQL.
         quote! {
             #(#nullable_domain_bindings)*
-            let params: Vec<&(dyn postgres_types::ToSql + Sync)> = vec![#(#param_refs),*];
+            let params: &[&(dyn postgres_types::ToSql + Sync)] = &[#(#param_refs),*];
             let query = #sql;
         }
     } else {
         // Generate match arms for all 2^N combinations of default-eligible params
-        generate_default_match_arms(query, &default_eligible_params, sql, type_index)
-            .map_err(|e| e.context(format!("query `{}` ({}:{})", query.name, query.file_path, query.line_number)))?
+        let arms = generate_default_match_arms(query, &default_eligible_params, sql, type_index)
+            .map_err(|e| e.context(format!("query `{}` ({}:{})", query.name, query.file_path, query.line_number)))?;
+        quote! {
+            #arms
+            let params = params.as_slice();
+        }
     };
 
-    // Prepare the statement using the per-connection cache.
-    //
-    // When the SQL is static (no default-eligible params) AND all params are builtin
-    // postgres types, pass the type slice so prepare_typed_cached can skip an extra
-    // describe round-trip on first prepare. Otherwise fall back to untyped
-    // prepare_cached — the cache key includes the (rewritten) SQL string, so each
-    // default-match-arm SQL variant still gets cached on its own.
-    let has_default_arms = !default_eligible_params.is_empty();
-    let prepare_step = match (has_default_arms, build_prepared_types_slice(&query.params)) {
-        (false, Some(types_slice)) => quote! {
-            let stmt = client.prepare_typed_cached(query, #types_slice).await
-                .map_err(#error_enum_name::from)?;
-        },
-        _ => quote! {
-            let stmt = client.prepare_cached(query).await
-                .map_err(#error_enum_name::from)?;
-        },
-    };
-
-    // `bon` by path: the queries module does not import it.
-    let (builder_attr, client_attr) = match style {
-        CallStyle::Positional => (quote! {}, quote! {}),
-        CallStyle::Builder => (
-            quote! { #[bon::builder(finish_fn = exec)] },
-            quote! { #[builder(finish_fn)] },
-        ),
+    // By name, the parameters are the fields of a struct, unpacked into the
+    // locals the body uses. A query without parameters has nothing to name.
+    let (params_struct, params_decl, params_unpack) = match style {
+        CallStyle::Named if !query.params.is_empty() => {
+            let struct_name = quote::format_ident!(
+                "{}Params",
+                crate::ident::sql_to_rs_string(&query.name, CaseType::Pascal)
+                    .trim_start_matches("r#")
+            );
+            let names: Vec<TokenStream> = query
+                .params
+                .iter()
+                .map(|param| sql_to_rs_ident(&param.name, CaseType::Snake))
+                .collect();
+            let mut borrows = false;
+            let types: Vec<TokenStream> = query
+                .params
+                .iter()
+                .map(|param| {
+                    let ty = get_param_type(param.type_oid, type_index, param.nullable, style);
+                    with_lifetime(ty, &mut borrows)
+                })
+                .collect();
+            let (decl_lifetime, use_lifetime) = if borrows {
+                (quote! { <'a> }, quote! { <'_> })
+            } else {
+                (quote! {}, quote! {})
+            };
+            let doc = format!("The parameters of [`{}`].", fn_name);
+            (
+                quote! {
+                    #[doc = #doc]
+                    pub struct #struct_name #decl_lifetime {
+                        #(pub #names: #types),*
+                    }
+                },
+                vec![quote! { args: #struct_name #use_lifetime }],
+                quote! { let #struct_name { #(#names),* } = args; },
+            )
+        }
+        _ => (quote! {}, params, quote! {}),
     };
 
     Ok(quote! {
@@ -1399,17 +1540,16 @@ fn generate_query_code(
 
         #error_enum
 
+        #params_struct
+
         #[doc = #doc_comment]
-        #tracing_attr
-        #builder_attr
         pub async fn #fn_name(
-            #client_attr
             client: &impl deadpool_postgres::GenericClient,
-            #(#params),*
+            #(#params_decl),*
         ) -> #return_type {
+            #params_unpack
             #(#param_conversions)*
             #query_and_params_setup
-            #prepare_step
 
             #query_execution
         }
@@ -1677,7 +1817,7 @@ fn get_param_type(
     match (nullable, style) {
         (false, _) => base_type,
         (true, CallStyle::Positional) => quote! { impl Into<Option<#base_type>> },
-        (true, CallStyle::Builder) => quote! { Option<#base_type> },
+        (true, CallStyle::Named) => quote! { Option<#base_type> },
     }
 }
 

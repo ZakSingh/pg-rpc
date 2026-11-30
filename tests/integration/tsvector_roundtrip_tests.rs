@@ -71,7 +71,6 @@ fn tsvector_and_tsquery_round_trip() {
         let project = generate_project(conn_string, |b| {
             b
                 .queries_config(queries)
-                .query_builders([query_file])
         });
         run_binary(
             &project,
@@ -103,22 +102,22 @@ fn tsvector_and_tsquery_round_trip() {
         "'back\\\\slash'",
     ];
     for text in query_texts {
-        let expected = queries::query_text().text(text).exec(&client).await.expect("server text").expect("text");
+        let expected = queries::query_text(&client, text).await.expect("server text").expect("text");
 
         // Decoding: what the server sends in binary reads as its own text form.
-        let parsed = queries::parse_query().text(text).exec(&client).await
+        let parsed = queries::parse_query(&client, text).await
             .unwrap_or_else(|e| panic!("decode tsquery {text:?}: {e:?}"))
             .expect("tsquery");
         assert_eq!(parsed.0, expected, "decoded tsquery for {text:?}");
 
         // Encoding: sending that text form back yields the same query.
         let sent = TsQuery::from(text);
-        let shown = queries::shown_query().query(&sent).exec(&client).await
+        let shown = queries::shown_query(&client, &sent).await
             .unwrap_or_else(|e| panic!("encode tsquery {text:?}: {e:?}"))
             .expect("text");
         assert_eq!(shown, expected, "encoded tsquery for {text:?}");
 
-        let echoed = queries::echo_query().query(&parsed).exec(&client).await
+        let echoed = queries::echo_query(&client, &parsed).await
             .unwrap_or_else(|e| panic!("echo tsquery {text:?}: {e:?}"))
             .expect("tsquery");
         assert_eq!(echoed, parsed, "echoed tsquery for {text:?}");
@@ -133,33 +132,33 @@ fn tsvector_and_tsquery_round_trip() {
         "",
     ];
     for text in vectors {
-        let expected = queries::vector_text().text(text).exec(&client).await.expect("server text").expect("text");
+        let expected = queries::vector_text(&client, text).await.expect("server text").expect("text");
 
-        let parsed = queries::parse_vector().text(text).exec(&client).await
+        let parsed = queries::parse_vector(&client, text).await
             .unwrap_or_else(|e| panic!("decode tsvector {text:?}: {e:?}"))
             .expect("tsvector");
         assert_eq!(parsed.0, expected, "decoded tsvector for {text:?}");
 
         let sent = TsVector::from(text);
-        let shown = queries::shown_vector().vector(&sent).exec(&client).await
+        let shown = queries::shown_vector(&client, &sent).await
             .unwrap_or_else(|e| panic!("encode tsvector {text:?}: {e:?}"))
             .expect("text");
         assert_eq!(shown, expected, "encoded tsvector for {text:?}");
 
-        let echoed = queries::echo_vector().vector(&parsed).exec(&client).await
+        let echoed = queries::echo_vector(&client, &parsed).await
             .unwrap_or_else(|e| panic!("echo tsvector {text:?}: {e:?}"))
             .expect("tsvector");
         assert_eq!(echoed, parsed, "echoed tsvector for {text:?}");
     }
 
     let vector = TsVector::from("fat:1 cat:2 sat:3");
-    let hit = queries::matches().vector(&vector).query(&TsQuery::from("fat <-> cat & !dog")).exec(&client).await.expect("match");
+    let hit = queries::matches(&client, &vector, &TsQuery::from("fat <-> cat & !dog")).await.expect("match");
     assert_eq!(hit, Some(true));
-    let miss = queries::matches().vector(&vector).query(&TsQuery::from("cat <-> fat")).exec(&client).await.expect("match");
+    let miss = queries::matches(&client, &vector, &TsQuery::from("cat <-> fat")).await.expect("match");
     assert_eq!(miss, Some(false));
 
     // Malformed text is rejected on the client, before anything is sent.
-    let bad = queries::shown_query().query(&TsQuery::from("cat &")).exec(&client).await;
+    let bad = queries::shown_query(&client, &TsQuery::from("cat &")).await;
     assert!(bad.is_err(), "a dangling operator should not encode: {bad:?}");
 "#,
         );

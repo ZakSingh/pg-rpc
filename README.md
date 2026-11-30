@@ -90,7 +90,7 @@ Everything is set through `PgrpcBuilder`.
 | `output_path` | required | Directory for the generated files |
 | `query_path` | | Glob pattern of SQL query files; may be repeated (see [SQL Query Files](#sql-query-files)) |
 | `query_target` | | Query files generated into another crate (see [Query targets](#query-targets)) |
-| `query_builders` | | Glob patterns of query files whose functions take their parameters by name: `f().id(1).exec(client)` |
+| `named_params` | | Glob patterns of query files whose functions take their parameters by name, as a struct: `f(client, FParams { id: 1 })` |
 | `type_mapping` | | Map a Postgres type name to a Rust type path: `("ltree", "String")` |
 | `exception` | | Name a SQLSTATE: `("P0001", "Custom application error")` |
 | `disable_deserialize` | | A `"schema.type"` that should not derive `serde::Deserialize` |
@@ -98,14 +98,22 @@ Everything is set through `PgrpcBuilder`.
 | `builder_type` | | A `"schema.type"` composite type or view that also derives `bon::Builder` |
 | `enable_task_queue` | off | Schema of the task payload types; `task_queue_table_schema`, `task_queue_table_name`, `task_queue_task_name_column` and `task_queue_payload_column` override the `mq.task` / `task_name` / `payload` defaults (see [Task Queue Integration](#task-queue-integration)) |
 | `enable_errors` | off | Schema of the typed error payloads; `raise_function` overrides `core.raise_error` (see [Typed errors](#typed-errors)) |
-| `enable_tracing` | `false` | Wrap generated functions in `tracing` spans named `queries.name`. Arguments are never recorded. Requires `tracing = "0.1"` |
+| `enable_tracing` | `false` | Run each query inside a `tracing` span named `queries.name` (INFO), covering its round trips to the database. Arguments are never recorded. Requires `tracing = "0.1"` |
 
-There is no list of schemas to generate. A type is generated when something uses it: every
-view's row type, every type a query takes or returns (wherever it lives), and the task and
-error payload types. Each schema that has such a type gets a module.
+There is no list of schemas to generate. A type is generated when something uses it:
+every type a query takes or returns (wherever it lives, and the types it is made of), and
+the task and error payload types. Each schema that has such a type gets a module. A
+view's row type is generated when a query returns it as a value (`select v from
+some_view v`); a query that selects the view's columns gets a row struct of its own and
+does not need it.
+
+A composite type or view can be decoded from Postgres wherever it is generated, but it
+implements `ToSql` only if a query takes it as a parameter, directly or inside another
+type, or it is inside a domain (`create domain points as point[]`). Enums and domains
+always implement both.
 
 A schema whose module name collides with a module pgrpc generates itself (`errors`,
-`nullable`, `composite`, `schema_cache`, `tsvector`, `datetime_serde`, and `tasks` /
+`runtime`, `nullable`, `composite`, `schema_cache`, `tsvector`, `datetime_serde`, and `tasks` /
 `queries` / `custom_errors` when those features are on) is rejected, as are two schemas
 that map to the same module name. The errors and tasks schemas are the exception: their
 payload types live in `custom_errors` and `tasks`. The generated modules refer to each
@@ -214,21 +222,25 @@ being told. For any other default, write the fallback in the query,
 `coalesce(:quantity::integer, 1)`; the cast keeps the parameter the argument's type.
 
 **Parameters by name.** A function with a dozen arguments is not something to call by
-position. Pass the query files to `query_builders` and their functions are `bon`
-builders (the crate needs `bon = "3"`), in which a nullable parameter can simply be left
-out:
+position. Pass the query files to `named_params` and each of their functions takes a
+struct, `<Query>Params`, with one field per parameter. A nullable parameter is an
+`Option` field; every field is written out, `None` included. A query without parameters
+is still `f(client)`.
 
 ```rust
-.query_builders(["crates/*/sql/queries/api/*.sql"])
+.named_params(["crates/*/sql/queries/api/*.sql"])
 ```
 
 ```rust
-let nanoid = queries::create_offer()
-    .account_id(account_id)
-    .price(&price)
-    .maybe_quantity(form.quantity)   // Option<i32>; None is the fallback
-    .exec(&client)
-    .await?;
+let nanoid = queries::create_offer(
+    &client,
+    queries::CreateOfferParams {
+        account_id,
+        price: &price,
+        quantity: form.quantity,   // Option<i32>; None is the fallback
+    },
+)
+.await?;
 ```
 
 ### Annotations
@@ -283,12 +295,12 @@ time = { version = "0.3", features = ["serde", "macros", "formatting", "parsing"
 rust_decimal = "1"
 uuid = { version = "1", features = ["serde"] }
 thiserror = "2"
-bon = "3"
 derive_more = { version = "2", features = ["full"] }
 # only if used by your schema:
 # postgis-butmaintained = "0.12"   # geometry / geography
 # pgvector = { version = "0.4", features = ["postgres"] }
 # tracing = "0.1"                  # with enable_tracing(true)
+# bon = "3"                        # with builder_type(...)
 ```
 
 ### Type support

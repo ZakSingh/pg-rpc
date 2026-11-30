@@ -12,6 +12,14 @@ const TYPES_INTROSPECTION_QUERY: &str = include_str!("./queries/type_introspecti
 #[derive(Debug)]
 pub struct TypeIndex {
     types: BTreeMap<OID, PgType>,
+    /// The types something uses: a query takes or returns them, or a task or
+    /// error payload is made of them. Only these are generated. The index
+    /// holds more (every view), because annotations are checked and
+    /// nullability is inferred for all of them.
+    used: BTreeSet<OID>,
+    /// The types a query sends to Postgres: its parameters' types and
+    /// everything those are made of. Only these get a `ToSql` impl.
+    written: BTreeSet<OID>,
 }
 
 impl Deref for TypeIndex {
@@ -72,7 +80,7 @@ impl TypeIndex {
             .collect::<Result<_, postgres::Error>>()
             .context("Failed to read a row of the type introspection query")?;
 
-        let mut index = Self { types };
+        let mut index = Self { types, used: BTreeSet::new(), written: BTreeSet::new() };
         index.drop_unsupported();
         Ok(index)
     }
@@ -80,9 +88,78 @@ impl TypeIndex {
     /// Build an index from already-introspected types (tests).
     #[cfg(test)]
     pub fn from_types(types: BTreeMap<OID, PgType>) -> Self {
-        let mut index = Self { types };
+        let mut index = Self { types, used: BTreeSet::new(), written: BTreeSet::new() };
         index.drop_unsupported();
         index
+    }
+
+    /// `oids` and the types they are made of: an array's element, a domain's
+    /// base type, a composite's attributes.
+    fn with_parts(&self, oids: impl IntoIterator<Item = OID>) -> BTreeSet<OID> {
+        let mut all = BTreeSet::new();
+        let mut pending: Vec<OID> = oids.into_iter().collect();
+        while let Some(oid) = pending.pop() {
+            if !all.insert(oid) {
+                continue;
+            }
+            match self.types.get(&oid) {
+                Some(PgType::Array { element_type_oid, .. }) => pending.push(*element_type_oid),
+                Some(PgType::Domain { type_oid, .. }) => pending.push(*type_oid),
+                Some(PgType::Composite { fields, .. }) => {
+                    pending.extend(fields.iter().map(|f| f.type_oid))
+                }
+                _ => {}
+            }
+        }
+        all
+    }
+
+    /// Record that the types `oids` are used, along with the types they are
+    /// made of. A type that is never marked is not generated.
+    pub fn mark_used(&mut self, oids: impl IntoIterator<Item = OID>) {
+        let used = self.with_parts(oids);
+        self.used.extend(used);
+    }
+
+    /// Whether the type `oid` is to be generated, see [`Self::mark_used`].
+    pub fn is_used(&self, oid: OID) -> bool {
+        self.used.contains(&oid)
+    }
+
+    /// Record that values of the types `oids` are sent to Postgres (they are
+    /// the types of query parameters), along with the types they are made of.
+    pub fn mark_written(&mut self, oids: impl IntoIterator<Item = OID>) {
+        let written = self.with_parts(oids);
+        self.written.extend(written);
+    }
+
+    /// Mark what a used newtype domain is made of as written, whether or not
+    /// a query sends it: the `FromSql` that `postgres-types` derives for a
+    /// domain asks its base type for `ToSql::accepts`, so a composite inside
+    /// one (`create domain points as point[]`) needs the impl to be read.
+    /// A domain directly over a composite is a struct of its own, with no
+    /// derive, and is left alone.
+    pub fn mark_domain_parts_written(&mut self) {
+        let bases: Vec<OID> = self
+            .types
+            .iter()
+            .filter(|(oid, _)| self.used.contains(oid))
+            .filter_map(|(_, pg_type)| match pg_type {
+                PgType::Domain { type_oid, .. }
+                    if !matches!(self.types.get(type_oid), Some(PgType::Composite { .. })) =>
+                {
+                    Some(*type_oid)
+                }
+                _ => None,
+            })
+            .collect();
+        self.mark_written(bases);
+    }
+
+    /// Whether values of the type `oid` are sent to Postgres, see
+    /// [`Self::mark_written`].
+    pub fn is_written(&self, oid: OID) -> bool {
+        self.written.contains(&oid)
     }
 
     /// Removes the attributes of composites (tables, views, composite types)

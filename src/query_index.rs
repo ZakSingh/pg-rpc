@@ -107,6 +107,14 @@ impl QueryIndex {
         Ok(Self { queries })
     }
 
+    /// The types of every query's parameters: what is sent to Postgres.
+    pub fn get_param_type_oids(&self) -> Vec<OID> {
+        self.queries
+            .values()
+            .flat_map(|query| query.params.iter().map(|param| param.type_oid))
+            .collect()
+    }
+
     /// Get all type OIDs used by queries
     pub fn get_type_oids(&self) -> Vec<OID> {
         let mut oids = Vec::new();

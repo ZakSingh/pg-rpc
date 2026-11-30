@@ -65,7 +65,6 @@ fn test_array_of_composites_codegen_and_runtime() {
         let configure = |b: PgrpcBuilder| {
             b
                 .queries_config(pgrpc::QueriesConfig { paths: vec![query_file.clone()] })
-                .query_builders([query_file.clone()])
         };
 
         let temp_dir = tempfile::TempDir::new().expect("Failed to create temp directory");
@@ -122,8 +121,7 @@ fn test_array_of_composites_codegen_and_runtime() {
                 let client = pool.get().await.expect("Failed to get client");
 
                 // 1. Function returning composite[]
-                let contacts = get_contacts()
-                    .exec(&client)
+                let contacts = get_contacts(&client)
                     .await
                     .expect("get_contacts call should succeed")
                     .expect("get_contacts should return non-null array");
@@ -139,17 +137,14 @@ fn test_array_of_composites_codegen_and_runtime() {
                     Contact { phone: Some("222".into()), email: Some("p@q.r".into()) },
                     Contact { phone: Some("333".into()), email: Some("m@n.o".into()) },
                 ];
-                let n = count_contacts()
-                    .cs(&payload)
-                    .exec(&client)
+                let n = count_contacts(&client, &payload)
                     .await
                     .expect("count_contacts call should succeed")
                     .expect("count_contacts should return a value");
                 assert_eq!(n, 3, "expected count 3, got {}", n);
 
                 // 3. SETOF row containing composite[]
-                let rows = contacts_with_label()
-                    .exec(&client)
+                let rows = contacts_with_label(&client)
                     .await
                     .expect("contacts_with_label call should succeed");
                 assert_eq!(rows.len(), 1);

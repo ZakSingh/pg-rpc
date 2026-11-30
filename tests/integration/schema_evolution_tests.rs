@@ -165,7 +165,6 @@ fn old_client_survives_additive_schema_changes() {
         let queries_dir = tempfile::TempDir::new().expect("temp dir");
         let queries_path = queries_dir.path().join("queries.sql");
         std::fs::write(&queries_path, QUERIES).expect("write queries");
-        // The calls of functions are builders; the star queries stay positional.
         let function_queries_path = queries_dir.path().join("functions.sql");
         std::fs::write(&function_queries_path, FUNCTION_QUERIES).expect("write queries");
         let function_queries = function_queries_path.to_string_lossy().to_string();
@@ -178,7 +177,6 @@ fn old_client_survives_additive_schema_changes() {
                         function_queries.clone(),
                     ],
                 })
-                .query_builders([function_queries])
         });
 
         let migration = MIGRATION
@@ -220,26 +218,26 @@ fn old_client_survives_additive_schema_changes() {
             /// Every call that must work the same before and after the
             /// migration, on any connection.
             async fn reads(client: &deadpool_postgres::Client, when: &str) {
-                let mood = evo_get_mood().id(1).exec(client).await
+                let mood = evo_get_mood(client, 1).await
                     .unwrap_or_else(|e| panic!("[{when}] read enum: {e:?}"));
                 assert_eq!(mood, Some(EvoMood::Happy), "[{when}] read enum");
 
-                let set = evo_set_mood().id(1).mood(EvoMood::Happy).exec(client).await
+                let set = evo_set_mood(client, 1, EvoMood::Happy).await
                     .unwrap_or_else(|e| panic!("[{when}] write enum: {e:?}"));
                 assert_eq!(set, Some(1), "[{when}] write enum");
 
-                let c = evo_get_contact().id(1).exec(client).await
+                let c = evo_get_contact(client, 1).await
                     .unwrap_or_else(|e| panic!("[{when}] read composite: {e:?}"))
                     .expect("contact");
                 assert_eq!(c.phone.as_deref(), Some("111"), "[{when}] read composite");
                 assert_eq!(c.email.as_deref(), Some("ann@example.com"), "[{when}] read composite");
 
-                let c = evo_get_checked().id(1).exec(client).await
+                let c = evo_get_checked(client, 1).await
                     .unwrap_or_else(|e| panic!("[{when}] read domain over composite: {e:?}"))
                     .expect("checked contact");
                 assert_eq!(c.phone, "111", "[{when}] read domain over composite");
 
-                let e = evo_get_envelope().id(1).exec(client).await
+                let e = evo_get_envelope(client, 1).await
                     .unwrap_or_else(|e| panic!("[{when}] read nested domain: {e:?}"))
                     .expect("envelope");
                 assert_eq!(e.label.as_deref(), Some("ann"), "[{when}] read nested domain");
@@ -249,7 +247,7 @@ fn old_client_survives_additive_schema_changes() {
                     "[{when}] read nested domain"
                 );
 
-                let rows = evo_people().id(1).exec(client).await
+                let rows = evo_people(client, 1).await
                     .unwrap_or_else(|e| panic!("[{when}] read view rows: {e:?}"));
                 assert_eq!(rows.len(), 1, "[{when}] read view rows");
                 assert_eq!(rows[0].name, "ann", "[{when}] read view rows");
@@ -259,19 +257,19 @@ fn old_client_survives_additive_schema_changes() {
                     "[{when}] composite nested in a view row"
                 );
 
-                let table = evo_people_table().exec(client).await
+                let table = evo_people_table(client).await
                     .unwrap_or_else(|e| panic!("[{when}] returns table: {e:?}"));
                 assert_eq!(table.len(), 2, "[{when}] returns table");
                 assert_eq!(table[1].name, "bob", "[{when}] returns table");
 
-                let hello = evo_greet().name("ann").exec(client).await
+                let hello = evo_greet(client, "ann").await
                     .unwrap_or_else(|e| panic!("[{when}] defaulted parameter: {e:?}"));
                 assert!(
                     hello.as_deref().is_some_and(|h| h.starts_with("hello ann")),
                     "[{when}] defaulted parameter: {hello:?}"
                 );
 
-                let shout = evo_shout().p_name("ann").p_suffix("?").exec(client).await
+                let shout = evo_shout(client, "ann", "?").await
                     .unwrap_or_else(|e| panic!("[{when}] quoted names: {e:?}"));
                 assert_eq!(shout.as_deref(), Some("ANN?"), "[{when}] quoted names");
             }
@@ -281,11 +279,11 @@ fn old_client_survives_additive_schema_changes() {
             async fn composite_writes(
                 client: &deadpool_postgres::Client,
             ) -> Result<(), test_project::PgRpcError> {
-                evo_set_contact().id(2).contact(&contact("999")).exec(client).await?;
+                evo_set_contact(client, 2, &contact("999")).await?;
                 let checked = EvoCheckedContact { phone: "999".into(), email: None };
-                evo_set_checked().id(2).contact(&checked).exec(client).await?;
+                evo_set_checked(client, 2, &checked).await?;
                 let payload = vec![contact("1"), contact("2")];
-                let n = evo_count_contacts().contacts(&payload).exec(client).await?;
+                let n = evo_count_contacts(client, &payload).await?;
                 assert_eq!(n, Some(2));
                 Ok(())
             }
@@ -317,7 +315,7 @@ fn old_client_survives_additive_schema_changes() {
                 reads(&warm, "warm, before").await;
                 composite_writes(&warm).await.expect("composite writes before the migration");
                 star_queries(&warm).await.expect("star queries before the migration");
-                let mood = evo_get_mood().id(2).exec(&warm).await.expect("read enum");
+                let mood = evo_get_mood(&warm, 2).await.expect("read enum");
                 assert_eq!(mood, Some(EvoMood::Sad));
 
                 // Migrate through a separate connection.
@@ -361,7 +359,7 @@ fn old_client_survives_additive_schema_changes() {
                 // A label the client has never heard of fails at the value,
                 // with an error rather than a panic, on either connection.
                 for (when, client) in [("warm", &warm), ("fresh", &fresh)] {
-                    let err = evo_get_mood().id(2).exec(client).await
+                    let err = evo_get_mood(client, 2).await
                         .expect_err("an unknown enum label cannot be decoded");
                     println!("unknown label on {when} connection: {err:?}");
                     // The connection is still usable afterwards.

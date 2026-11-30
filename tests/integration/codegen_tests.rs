@@ -31,15 +31,18 @@ fn generate_with(
     let temp_dir = TempDir::new().expect("Failed to create temp directory");
     let output_path = temp_dir.path();
 
-    let mut builder = PgrpcBuilder::new()
-        .connection_string(conn_string)
-        .output_path(output_path);
-
+    // Views are generated when a query returns them as a value.
+    let (_views_dir, mut config) = crate::integration::run_helpers::view_values(conn_string);
     let _queries_dir = queries.map(|queries| {
-        let (dir, config) = crate::integration::run_helpers::queries_config(queries);
-        builder = std::mem::take(&mut builder).queries_config(config);
+        let (dir, queries) = crate::integration::run_helpers::queries_config(queries);
+        config.paths.extend(queries.paths);
         dir
     });
+
+    let builder = PgrpcBuilder::new()
+        .connection_string(conn_string)
+        .output_path(output_path)
+        .queries_config(config);
 
     // Execute the build
     builder.build().expect("Code generation should succeed");

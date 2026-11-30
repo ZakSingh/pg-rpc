@@ -51,6 +51,7 @@ pub mod constraint_scope_tests;
 pub mod function_signature_tests;
 pub mod group_field_dedupe_tests;
 pub mod ident_sanitizer_tests;
+pub mod lean_output_tests;
 pub mod query_runtime_tests;
 pub mod run_helpers;
 pub mod search_path_tests;

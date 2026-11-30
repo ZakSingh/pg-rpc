@@ -67,3 +67,33 @@ pub fn run_binary(project: &TempDir, conn_string: &str, name: &str, imports: &st
         );
     }
 }
+
+/// Queries that return a value of every view's row type, so that pgrpc
+/// generates them: a type is generated when a query, a task or an error uses
+/// it, and a view's row type is used by a query that returns the row as one
+/// value. Tests that look at the struct of a view pass this to
+/// `queries_config`. The directory keeps the query file alive.
+pub fn view_values(conn_string: &str) -> (TempDir, pgrpc::QueriesConfig) {
+    let mut client =
+        postgres::Client::connect(conn_string, postgres::NoTls).expect("connect to list views");
+    let views = client
+        .query(
+            "select format('%I.%I', n.nspname, c.relname)
+             from pg_class c join pg_namespace n on n.oid = c.relnamespace
+             where c.relkind in ('v', 'm')
+               and n.nspname not in ('pg_catalog', 'information_schema')
+               and n.nspname !~ '^pg_'
+             order by 1",
+            &[],
+        )
+        .expect("list views");
+    let queries: String = views
+        .iter()
+        .enumerate()
+        .map(|(i, row)| {
+            let view: String = row.get(0);
+            format!("-- name: view_value_{i} :one\nselect null::{view} as v;\n\n")
+        })
+        .collect();
+    queries_config(&queries)
+}

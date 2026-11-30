@@ -254,12 +254,12 @@ impl PgrpcBuilder {
     }
 
     /// Give the functions generated from the query files in `paths` (paths
-    /// or globs) their parameters by name, through a `bon` builder:
-    /// `f().account_id(1).exec(client)` instead of `f(client, 1)`. A
-    /// nullable parameter can then be left out. The files must also be
-    /// covered by [`Self::query_path`] or a [`Self::query_target`].
-    pub fn query_builders(mut self, paths: impl IntoIterator<Item = impl Into<String>>) -> Self {
-        self.config.query_builders.extend(paths.into_iter().map(Into::into));
+    /// or globs) their parameters by name, as the fields of a struct:
+    /// `f(client, FParams { account_id: 1 })` instead of `f(client, 1)`.
+    /// The files must also be covered by [`Self::query_path`] or a
+    /// [`Self::query_target`].
+    pub fn named_params(mut self, paths: impl IntoIterator<Item = impl Into<String>>) -> Self {
+        self.config.named_params.extend(paths.into_iter().map(Into::into));
         self
     }
 
@@ -320,21 +320,25 @@ impl PgrpcBuilder {
         )?;
         fn_index.apply_triggers(&trigger_index);
 
-        // The types to generate: every view's row type, the task and error
-        // payload types, and (below) whatever a query uses.
+        // The types to look at: every view's row type, the task and error
+        // payload types, and (below) whatever a query takes or returns. All
+        // but the first are also `used_oids`, the types to generate: a
+        // view's row type is one of those only when a query returns it as a
+        // value (`select v from some_view v`), not for existing.
         let mut type_oids = rel_index.get_view_type_oids(&mut db.client)?;
+        let mut used_oids: Vec<codegen::OID> = Vec::new();
 
         // If task queue is configured, collect task type OIDs as well
         if let Some(task_config) = &config.task_queue {
             let task_type_oids = task_index::collect_task_type_oids(&mut db.client, task_config)?;
-            type_oids.extend(task_type_oids);
+            used_oids.extend(task_type_oids);
         }
 
         // If errors are configured, collect error type OIDs as well
         if let Some(errors_config) = &config.errors {
             let error_type_oids =
                 error_type_index::collect_error_type_oids(&mut db.client, errors_config)?;
-            type_oids.extend(error_type_oids);
+            used_oids.extend(error_type_oids);
         }
 
         // Shared between TypeIndex (for view types) and QueryIndex (for query analysis)
@@ -389,14 +393,20 @@ impl PgrpcBuilder {
 
             // Collect query type OIDs
             let query_type_oids = query_index.get_type_oids();
-            type_oids.extend(query_type_oids);
+            used_oids.extend(query_type_oids);
 
             Some(query_index)
         } else {
             None
         };
 
+        type_oids.extend(used_oids.iter().copied());
         let mut ty_index = TypeIndex::new(&mut db.client, type_oids.as_slice(), &config.types)?;
+        ty_index.mark_used(used_oids);
+        if let Some(query_index) = &query_index_opt {
+            ty_index.mark_written(query_index.get_param_type_oids());
+        }
+        ty_index.mark_domain_parts_written();
 
         // Apply view nullability inference using the pre-built cache
         ty_index.apply_view_nullability_from_cache(&view_nullability_cache)?;
@@ -461,7 +471,7 @@ impl PgrpcBuilder {
             .iter()
             .map(|target| sql_parser::matching_files(&target.paths))
             .collect::<anyhow::Result<_>>()?;
-        let builder_files = sql_parser::matching_files(&config.query_builders)?;
+        let named_files = sql_parser::matching_files(&config.named_params)?;
         let mut main_queries = Vec::new();
         let mut target_queries: Vec<Vec<&query_introspector::IntrospectedQuery>> =
             vec![Vec::new(); config.query_targets.len()];
@@ -477,7 +487,7 @@ impl PgrpcBuilder {
 
         if !main_queries.is_empty() {
             let query_code =
-                generate_query_code(&main_queries, &ty_index, &rel_index, config, &builder_files)
+                generate_query_code(&main_queries, &ty_index, &rel_index, config, &named_files)
                 .context("failed to generate query code")?;
             add_own_module(QUERIES_MODULE, query_code)?;
         }
@@ -513,7 +523,7 @@ impl PgrpcBuilder {
 
         for (target, queries) in config.query_targets.iter().zip(&target_queries) {
             let query_code =
-                generate_query_code(queries, &ty_index, &rel_index, config, &builder_files)
+                generate_query_code(queries, &ty_index, &rel_index, config, &named_files)
                 .context("failed to generate query code")?;
             let mod_file = generate_target_mod_file(target, &modules)?;
             let target_modules = BTreeMap::from([(QUERIES_MODULE.to_string(), query_code)]);
@@ -851,7 +861,7 @@ fn generate_query_code(
     ty_index: &TypeIndex,
     rel_index: &rel_index::RelIndex,
     config: &Config,
-    builder_files: &std::collections::HashSet<PathBuf>,
+    named_files: &std::collections::HashSet<PathBuf>,
 ) -> anyhow::Result<Module> {
     let date_serde_module = datetime_serde_reexport();
 
@@ -863,7 +873,7 @@ fn generate_query_code(
         #date_serde_module
     });
     for (name, tokens) in
-        codegen::codegen_queries(queries, ty_index, rel_index, config, builder_files)?
+        codegen::codegen_queries(queries, ty_index, rel_index, config, named_files)?
     {
         module.add_unit(&name, tokens);
     }

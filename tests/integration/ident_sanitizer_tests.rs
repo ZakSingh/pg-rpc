@@ -79,7 +79,7 @@ fn awkward_sql_names_generate_and_run() {
         let project = generate_project(conn_string, |b| {
             b
                 .queries_config(queries)
-                .query_builders([query_file])
+                .named_params([query_file])
         });
         // The module of the queries has to name the schema's module by its
         // Rust name (it writes the path out where a schema module had a `use`).
@@ -103,12 +103,12 @@ fn awkward_sql_names_generate_and_run() {
     ];
     for (grade, label) in grades {
         assert_eq!(serde_json::to_value(grade).unwrap(), label);
-        let echoed = queries::pick().grade(grade).exec(&client).await.expect("enum round trip");
+        let echoed = queries::pick(&client, queries::PickParams { grade }).await.expect("enum round trip");
         assert_eq!(echoed, Some(grade), "{label}");
     }
 
     // Arguments keep distinct names; the composite's fields do too.
-    let made: Weird = queries::make().p_id(1).id(2).p(3).self_(4).exec(&client).await
+    let made: Weird = queries::make(&client, queries::MakeParams { p_id: 1, id: 2, p: 3, self_: 4 }).await
         .expect("make");
     assert_eq!(made.self_, Some(1));
     assert_eq!(made.my_col.as_deref(), Some("x"));
@@ -124,18 +124,18 @@ fn awkward_sql_names_generate_and_run() {
     assert_eq!(json["1st"], 4);
 
     // A view whose grouped columns have quoted names.
-    let things = queries::things().exec(&client).await.expect("view rows");
+    let things = queries::things(&client).await.expect("view rows");
     assert_eq!(things.len(), 2);
     assert!(things[0].other.is_none());
     assert_eq!(things[1].self_, Some(1));
     let other = things[1].other.as_ref().expect("thing 2 points at thing 1");
     assert_eq!((other.my_id, other.self_), (Some(1), Some(5)));
 
-    let outs = queries::outs().exec(&client).await.expect("out params");
+    let outs = queries::outs(&client).await.expect("out params");
     assert_eq!((outs.o_id, outs.id, outs.r#type.as_deref()), (Some(1), Some(2), Some("t")));
 
     // A constraint whose name starts with a digit.
-    match queries::add_thing().id(3).qty(0).exec(&client).await {
+    match queries::add_thing(&client, queries::AddThingParams { id: 3, qty: 0 }).await {
         Err(queries::AddThingError::ThingConstraint(errors::ThingConstraint::_1Positive, _)) => {}
         other => panic!("expected the CHECK as a typed variant, got {other:?}"),
     }
