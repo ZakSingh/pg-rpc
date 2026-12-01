@@ -53,10 +53,6 @@ pub mod sql_parser;
 mod sql_state;
 pub(crate) mod task_index;
 pub mod trigger_index;
-// Copied into the output as text (see `codegen`); compiled here only for
-// its tests.
-#[cfg(test)]
-mod tsvector;
 mod ty_index;
 mod unified_error;
 pub mod view_nullability;
@@ -412,16 +408,6 @@ impl PgrpcBuilder {
         // same name. That is how the payload types of the errors and tasks
         // schemas end up in `custom_errors` and `tasks` only; for any other
         // schema it would lose the schema's types.
-        // `tsvector` is only generated when a type in use needs it, but the
-        // name is taken either way: a schema must not become ungeneratable
-        // the day a query returns a `tsvector`.
-        if let Some(schema) = schema_of_module.get(codegen::TSVECTOR_MODULE) {
-            anyhow::bail!(
-                "schema \"{schema}\" cannot be generated: its module name `{}` is \
-                 reserved for a module pgrpc generates itself",
-                codegen::TSVECTOR_MODULE
-            );
-        }
         let mut add_own_module = |name: &str, code: Module| -> anyhow::Result<()> {
             if let Some(schema) = schema_of_module.get(name) {
                 let payload_schema = config.errors.as_ref().is_some_and(|e| &e.schema == schema)

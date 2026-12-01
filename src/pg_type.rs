@@ -98,8 +98,6 @@ pub enum PgType {
     },
     Geography,
     Geometry,
-    TsVector,
-    TsQuery,
     Vector,
 }
 
@@ -406,8 +404,6 @@ impl PgType {
             PgType::Void => "void",
             PgType::Geography => "geography",
             PgType::Geometry => "geometry",
-            PgType::TsVector => "tsvector",
-            PgType::TsQuery => "tsquery",
             PgType::Vector => "vector",
             PgType::Uuid => "uuid",
             PgType::Time => "time",
@@ -467,9 +463,6 @@ impl PgType {
             PgType::Record => quote! { tokio_postgres::Row },
             PgType::Geography => quote! { postgis_butmaintained::ewkb::Geometry },
             PgType::Geometry => quote! { postgis_butmaintained::ewkb::Geometry },
-            // One definition, shared by every generated module.
-            PgType::TsVector => quote! { super::tsvector::TsVector },
-            PgType::TsQuery => quote! { super::tsvector::TsQuery },
             PgType::Vector => quote! { pgvector::Vector },
             PgType::Uuid => quote! { uuid::Uuid },
             PgType::Time => quote! { time::Time },
@@ -897,12 +890,10 @@ impl TryFrom<Row> for PgType {
                 "json" | "jsonb" => PgType::Json,
                 "geography" => PgType::Geography,
                 "geometry" => PgType::Geometry,
-                "tsvector" => PgType::TsVector,
-                "tsquery" => PgType::TsQuery,
                 "vector" => PgType::Vector,
                 // No type that implements FromSql/ToSql for these with the
                 // crates generated code depends on: timetz, interval, money,
-                // cidr, macaddr, bit, xml, geometric types, …
+                // cidr, macaddr, bit, xml, tsvector, tsquery, geometric types, …
                 _ => PgType::Unsupported { name },
             },
             'c' => {
@@ -1222,8 +1213,6 @@ impl PgType {
             | PgType::Record
             | PgType::Geography
             | PgType::Geometry
-            | PgType::TsVector
-            | PgType::TsQuery
             | PgType::Vector
             | PgType::Uuid
             | PgType::Time => {

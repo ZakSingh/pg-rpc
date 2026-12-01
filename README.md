@@ -110,14 +110,13 @@ type, or it is inside a domain (`create domain points as point[]`). Enums and do
 always implement both.
 
 A schema whose module name collides with a module pgrpc generates itself (`errors`,
-`runtime`, `nullable`, `composite`, `schema_cache`, `tsvector`, `datetime_serde`, and `tasks` /
+`runtime`, `nullable`, `composite`, `schema_cache`, `datetime_serde`, and `tasks` /
 `queries` / `custom_errors` when those features are on) is rejected, as are two schemas
 that map to the same module name. The errors and tasks schemas are the exception: their
 payload types live in `custom_errors` and `tasks`. The generated modules refer to each
 other as `super::<module>`, so keep them together in one directory.
 
-`tsvector` is only written when a type in use is a `tsvector` or `tsquery` (its name is
-reserved either way). A module file an earlier run generated and this one did not (a
+A module file an earlier run generated and this one did not (a
 schema that no longer has a type in use) is deleted, with its directory of units; files
 pgrpc did not generate are left alone.
 
@@ -304,9 +303,9 @@ derive_more = { version = "2", features = ["full"] }
 `timestamptz` maps to `time::OffsetDateTime`, `timestamp` to `time::PrimitiveDateTime`,
 `date` to `time::Date`, `numeric` to `rust_decimal::Decimal`, `oid` to `u32`, `"char"` to
 `i8`. Types with no binary codec in the dependencies above (ranges and multiranges,
-`interval`, `money`, `cidr`, `macaddr`, `bit`, `xml`, `timetz`) are not supported:
-functions and queries that use them are skipped, and columns of those types are dropped
-from composites and views, each with a warning naming the object.
+`interval`, `money`, `cidr`, `macaddr`, `bit`, `xml`, `timetz`, `tsvector`, `tsquery`) are
+not supported: functions and queries that use them are skipped, and columns of those
+types are dropped from composites and views, each with a warning naming the object.
 
 A composite type or view whose fields are all `Option` derives `Default`, so a value
 can be written as the fields that matter:

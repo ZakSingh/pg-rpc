@@ -22,8 +22,6 @@ use std::ops::Deref;
 
 /// Module of the shared serde codecs for date and timestamp fields.
 pub const DATETIME_SERDE_MODULE: &str = "datetime_serde";
-/// Module of the shared `TsVector` / `TsQuery` types.
-pub const TSVECTOR_MODULE: &str = "tsvector";
 
 /// `pub use` of the shared `date_serde` and `timestamp_serde` codecs, for a
 /// generated module whose fields name them in `#[serde(with = "date_serde")]`.
@@ -152,14 +150,6 @@ fn generate_datetime_serde_module() -> TokenStream {
             }
         }
     }
-}
-
-/// Codegen for the shared `tsvector` module. It is this crate's own
-/// `tsvector` module, verbatim (minus its tests), so the two cannot drift.
-fn generate_tsvector_module() -> TokenStream {
-    let source = include_str!("tsvector.rs");
-    let source = source.split("#[cfg(test)]").next().unwrap_or(source);
-    source.parse().expect("src/tsvector.rs is valid Rust")
 }
 
 /// `super::errors::DecodeError::at(item, column, index)`: the `map_err`
@@ -365,7 +355,7 @@ pub fn codegen_split(
         }
     }
 
-    let shared = shared_modules(error_types_code, ty_index, config)
+    let shared = shared_modules(error_types_code, config)
         .into_iter()
         .map(|(module, code)| (module, Module::single(code)))
         .collect();
@@ -377,13 +367,9 @@ pub fn codegen_split(
 /// `tasks` and `custom_errors`, by module name.
 fn shared_modules(
     error_types_code: TokenStream,
-    ty_index: &TypeIndex,
     config: &Config,
 ) -> Vec<(&'static str, TokenStream)> {
-    let uses_tsvector = ty_index
-        .iter()
-        .any(|(oid, t)| ty_index.is_used(*oid) && matches!(t, PgType::TsVector | PgType::TsQuery));
-    let mut modules = vec![
+    vec![
         // The `Query` trait, and what prepares and runs a statement: every
         // query's `exec` goes through it, as `super::runtime::*`.
         ("runtime", generate_runtime_module(config)),
@@ -402,13 +388,7 @@ fn shared_modules(
         // Serde codecs for date and timestamp fields, named by
         // `#[serde(with = ...)]` in every module that has such a field.
         (DATETIME_SERDE_MODULE, generate_datetime_serde_module()),
-    ];
-    // `TsVector` / `TsQuery`, one definition for all schemas:
-    // `super::tsvector::TsVector`. Only where a type in use is one.
-    if uses_tsvector {
-        modules.push((TSVECTOR_MODULE, generate_tsvector_module()));
-    }
-    modules
+    ]
 }
 
 /// Codegen for the shared `runtime` module: the `Query` trait every query
