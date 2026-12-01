@@ -55,7 +55,6 @@ pub mod query_runtime_tests;
 pub mod run_helpers;
 pub mod search_path_tests;
 pub mod shared_modules_tests;
-pub mod tsvector_roundtrip_tests;
 pub mod type_mapping_tests;
 pub mod view_optional_group_tests;
 

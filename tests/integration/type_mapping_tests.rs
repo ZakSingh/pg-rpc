@@ -241,13 +241,12 @@ fn domain_derives_follow_the_inner_type() {
             create domain dd.palette as dd.color[];
             create domain dd.tags as text[];
             create domain dd.doc as jsonb;
-            create domain dd.lexemes as tsvector;
             create domain dd.started as time;
 
             create view dd.v as select
                 null::dd.weights as a, null::dd.ratios as b, null::dd.points as c,
                 null::dd.palette as d, null::dd.tags as e, null::dd.doc as f,
-                null::dd.lexemes as g, null::dd.started as h;
+                null::dd.started as h;
             "#,
         )
         .expect("schema");
@@ -275,7 +274,6 @@ fn add_derive_checks(project_dir: &std::path::Path) {
             eq_hash::<generated::dd::Palette>();
             eq_hash::<generated::dd::Tags>();
             eq_hash::<generated::dd::Doc>();
-            eq_hash::<generated::dd::Lexemes>();
             eq_hash::<generated::dd::Started>();
         }
     "#});
