@@ -141,10 +141,11 @@ fn test_unqualified_relations_follow_the_connections_search_path() {
         assert_contains(signature_of(&code, "path_widget_by_note"), "Result<Vec<PathWidgetByNoteRow>,");
 
         // Qualified `public.widget`: id and label nullable plain columns,
-        // keyed by note.
+        // keyed by note. `WHERE id = $1` rules out a NULL id in the rows
+        // returned.
         for row in ["PublicWidgetRow", "UpdatePublicWidgetRow"] {
             let row = struct_of(&code, row);
-            assert_contains(row, "pub id: Option<i32>,");
+            assert_contains(row, "pub id: i32,");
             assert_contains(row, "pub label: Option<String>,");
             assert_contains(row, "pub note: String,");
         }

@@ -129,17 +129,15 @@ pub fn trigger_event_for(cmd: &Cmd) -> TriggerEvent {
 pub fn trigger_rel_deps(rel_deps: &[RelDep], trigger_index: &TriggerIndex) -> Vec<RelDep> {
     rel_deps
         .iter()
-        .flat_map(|dep| {
-            trigger_index.get_rel_deps_for_event(dep.rel_oid, &trigger_event_for(&dep.cmd))
-        })
+        .flat_map(|dep| trigger_index.get_rel_deps_for(dep.rel_oid, &dep.cmd))
         .collect()
 }
 
 /// Populate trigger exceptions for relation dependencies
 pub fn populate_trigger_exceptions(rel_deps: &mut [RelDep], trigger_index: &TriggerIndex) {
     for rel_dep in rel_deps {
-        rel_dep.trigger_exceptions = trigger_index
-            .get_exceptions_for_event(rel_dep.rel_oid, &trigger_event_for(&rel_dep.cmd));
+        rel_dep.trigger_exceptions =
+            trigger_index.get_exceptions_for(rel_dep.rel_oid, &rel_dep.cmd);
     }
 }
 

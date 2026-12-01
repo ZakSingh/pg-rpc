@@ -691,6 +691,17 @@ positional parameters so that they land on the same `$N` is an error.
 - **JOIN Analysis:** LEFT/RIGHT/FULL JOINs make columns nullable
 - **View Analysis:** Queries referencing views inherit their nullability
 - **Expression Analysis:** COALESCE, CASE, aggregate functions, etc.
+- **WHERE Analysis:** a column is non-null in the rows a `WHERE` condition can only be
+  true for when it is: `col IS NOT NULL`, and a comparison (`=`, `<`, `LIKE`, `IN`,
+  `= ANY`, `BETWEEN`, `@>`, ...) of the column, also through casts, arithmetic and strict
+  built-in functions (`lower(col) = any($1)`). Only conditions joined by `AND` count, and
+  only for a table that is not on the nullable side of an outer join. `DELETE ...
+  RETURNING` uses it too, and so does `UPDATE ... RETURNING` for the columns the statement
+  does not assign and that are not generated columns, unless a `BEFORE` row trigger fires
+  for it (the trigger may change the row)
+- **UPDATE Assignments:** in `UPDATE ... SET col = expr ... RETURNING col`, `col` is
+  non-null when `expr` cannot be null (`coalesce(col, now())`, a literal, a NOT NULL
+  column), again unless a `BEFORE` row trigger fires for the statement
 - **Composite Attribute Projections:** `(p.col).attr` is non-null when `col` is NOT NULL
   and the composite's attribute is proven non-null (see
   [Nullability and CHECK constraints](#nullability-and-check-constraints))
@@ -1008,7 +1019,10 @@ An unqualified call in a query file resolves along the `search_path`.
 Triggers are followed the same way: the triggers that fire for a function's
 DML contribute their raises, the raises of the functions they call, and the
 constraints of the tables they write. Those writes fire triggers of their own,
-which are followed too, to any depth. A `delete` contributes the `RESTRICT` and
+which are followed too, to any depth. A trigger declared `UPDATE OF a, b` counts
+only for an `update` that assigns one of those columns (or, for a generated
+column, one it is computed from); a trigger's `WHEN` condition is not looked at,
+so such a trigger always counts. A `delete` contributes the `RESTRICT` and
 `NO ACTION` foreign keys of the tables that reference the deleted one, under
 those tables' enums, since that is where Postgres reports the violation. An
 `update` that sets a referenced key column does the same for the foreign keys

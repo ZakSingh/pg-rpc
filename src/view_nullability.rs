@@ -595,6 +595,8 @@ pub struct ViewNullabilityAnalyzer<'a> {
     composite_index: Option<&'a CompositeIndex>,
     /// User functions, when calls of them should be looked into.
     fn_index: Option<&'a FunctionIndex>,
+    /// The triggers, when attached ([`Self::with_trigger_index`]).
+    trigger_index: Option<&'a crate::trigger_index::TriggerIndex>,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq)]
@@ -761,6 +763,7 @@ impl<'a> ViewNullabilityAnalyzer<'a> {
             relation_facts_cache: HashMap::new(),
             composite_index: None,
             fn_index: None,
+            trigger_index: None,
         }
     }
 
@@ -770,6 +773,14 @@ impl<'a> ViewNullabilityAnalyzer<'a> {
     /// returns in an expression.
     pub fn with_fn_index(mut self, fn_index: Option<&'a FunctionIndex>) -> Self {
         self.fn_index = fn_index;
+        self
+    }
+
+    /// Attach the triggers, so that an `UPDATE … RETURNING` can tell whether a
+    /// `BEFORE` trigger may have changed the row after `WHERE` selected it.
+    /// Without them, it is assumed one may have.
+    pub fn with_trigger_index(mut self, trigger_index: &'a crate::trigger_index::TriggerIndex) -> Self {
+        self.trigger_index = Some(trigger_index);
         self
     }
 
@@ -987,7 +998,7 @@ impl<'a> ViewNullabilityAnalyzer<'a> {
         // Refine column nullability using WHERE-derived predicates against
         // CHECK-derived facts.
         if let Some(where_clause) = &select.where_clause {
-            self.refine_from_where(where_clause);
+            self.refine_from_where(where_clause, &|_, _| false);
         }
 
         // GROUPING SETS / ROLLUP / CUBE (and the empty grouping set `()`)
@@ -1479,6 +1490,7 @@ impl<'a> ViewNullabilityAnalyzer<'a> {
             relation_facts_cache: HashMap::new(),
             composite_index: self.composite_index,
             fn_index: self.fn_index,
+            trigger_index: self.trigger_index,
         }
     }
 
@@ -1579,8 +1591,75 @@ impl<'a> ViewNullabilityAnalyzer<'a> {
                     let item = self.analyze_from_item(from)?;
                     add_star(&mut star, item);
                 }
-                // No WHERE refinement: RETURNING shows the row as updated,
-                // which need not satisfy the WHERE that selected it.
+                // RETURNING shows the row as updated, which need not satisfy
+                // the WHERE that selected it. What WHERE says about a target
+                // column still holds if nothing wrote the column: the
+                // statement does not assign it, it is not a generated column
+                // (which an assignment to a column it reads recomputes), and
+                // no BEFORE trigger was there to change the row. Rows of the
+                // FROM items are only read.
+                let assigned: Vec<&str> = update
+                    .target_list
+                    .iter()
+                    .filter_map(|t| match &t.node {
+                        Some(N::ResTarget(res)) => Some(res.name.as_str()),
+                        _ => None,
+                    })
+                    .collect();
+                let rewritten = self.update_may_rewrite_row(stmt.target(), &assigned);
+                let target_alias = target.aliases.first().filter(|alias| {
+                    matches!(
+                        self.scope.aliases.get(*alias),
+                        Some(TableInfo::Table { is_nullable: false, .. })
+                    )
+                });
+
+                // A column assigned an expression that cannot be NULL comes
+                // back NOT NULL, again unless a BEFORE trigger may change the
+                // row. The expression reads the row as selected, for which
+                // all of WHERE holds.
+                let mut written_not_null = Vec::new();
+                if let (Some(_), false) = (target_alias, rewritten) {
+                    let selected = self.scope.refined_not_null.clone();
+                    if let Some(where_clause) = &update.where_clause {
+                        self.refine_from_where(where_clause, &|_, _| false);
+                    }
+                    for t in &update.target_list {
+                        let Some(N::ResTarget(res)) = &t.node else { continue };
+                        // `SET col[1] = …` / `SET col.field = …` write a part
+                        // of the column.
+                        let (true, Some(val)) = (res.indirection.is_empty(), &res.val) else {
+                            continue;
+                        };
+                        if !self.is_expression_nullable(val)? {
+                            written_not_null.push(res.name.clone());
+                        }
+                    }
+                    self.scope.refined_not_null = selected;
+                }
+
+                if let Some(where_clause) = &update.where_clause {
+                    let generated = stmt
+                        .target()
+                        .and_then(|t| self.rel_index.resolve_range_var(t))
+                        .map(|rel| self.rel_index.generated_columns(rel.oid))
+                        .unwrap_or_default();
+                    self.refine_from_where(where_clause, &|alias, column| {
+                        target.aliases.iter().any(|a| a == alias)
+                            && (rewritten
+                                || assigned.contains(&column)
+                                || generated.iter().any(|g| g == column))
+                    });
+                }
+                if let Some(alias) = target_alias {
+                    if !written_not_null.is_empty() {
+                        self.scope
+                            .refined_not_null
+                            .entry(alias.clone())
+                            .or_default()
+                            .extend(written_not_null);
+                    }
+                }
                 self.record_all(&update.target_list)?;
                 self.record_opt(update.where_clause.as_deref())?;
             }
@@ -1591,7 +1670,7 @@ impl<'a> ViewNullabilityAnalyzer<'a> {
                 }
                 // RETURNING shows the deleted row, which did satisfy WHERE.
                 if let Some(where_clause) = &delete.where_clause {
-                    self.refine_from_where(where_clause);
+                    self.refine_from_where(where_clause, &|_, _| false);
                 }
                 self.record_opt(delete.where_clause.as_deref())?;
             }
@@ -2298,6 +2377,34 @@ impl<'a> ViewNullabilityAnalyzer<'a> {
         }
     }
 
+    /// Whether a `BEFORE … FOR EACH ROW` trigger fires for an UPDATE of the
+    /// `assigned` columns of `target` (or of a partition of it), in which case
+    /// the row written may differ from the row selected in more than those
+    /// columns. True when unsure.
+    fn update_may_rewrite_row(&self, target: Option<&protobuf::RangeVar>, assigned: &[&str]) -> bool {
+        let (Some(triggers), Some(rel)) = (
+            self.trigger_index,
+            target.and_then(|t| self.rel_index.resolve_range_var(t)),
+        ) else {
+            return true;
+        };
+        let cmd = crate::constraint_analysis::Cmd::Update {
+            cols: assigned.iter().map(|c| ustr::Ustr::from(c)).collect(),
+        };
+        let mut pending = vec![rel.oid];
+        let mut seen = HashSet::new();
+        while let Some(oid) = pending.pop() {
+            if !seen.insert(oid) {
+                continue;
+            }
+            if triggers.get_triggers_for(oid, &cmd).iter().any(|t| t.before_row) {
+                return true;
+            }
+            pending.extend(self.rel_index.children_of(oid));
+        }
+        false
+    }
+
     /// `alias` is the name the relation is registered under in `scope`:
     /// WHERE-derived refinements are per table reference.
     fn is_column_not_null(&self, scope: &Scope, alias: &str, rel: &PgRel, column_name: &str) -> bool {
@@ -2325,11 +2432,21 @@ impl<'a> ViewNullabilityAnalyzer<'a> {
     /// This is intentionally best-effort: any unrecognized WHERE shape just
     /// produces no extra refinements, and unrecognized CHECK shapes likewise
     /// contribute nothing. We never claim NOT NULL on a column we can't prove.
-    fn refine_from_where(&mut self, where_clause: &protobuf::Node) {
+    ///
+    /// `stale(alias, column)` is true for a column whose value in the rows the
+    /// statement outputs is not the one WHERE tested (a column an UPDATE
+    /// assigns): a predicate on it says nothing about the output.
+    fn refine_from_where(
+        &mut self,
+        where_clause: &protobuf::Node,
+        stale: &dyn Fn(&str, &str) -> bool,
+    ) {
         use crate::parse_check_facts::Predicate;
 
         let mut by_alias: IndexMap<String, (OID, Vec<Predicate>)> = IndexMap::new();
-        for scoped in crate::where_predicates::extract_predicates(where_clause) {
+        let is_builtin = |func: &protobuf::FuncCall| self.user_function(func).is_none();
+        let predicates = crate::where_predicates::extract_predicates(where_clause, &is_builtin);
+        for scoped in predicates {
             let (Predicate::Eq { column, .. } | Predicate::IsNotNull { column }) =
                 &scoped.predicate;
             let alias = match &scoped.qualifier {
@@ -2342,6 +2459,9 @@ impl<'a> ViewNullabilityAnalyzer<'a> {
                     _ => continue,
                 },
             };
+            if stale(alias, column) {
+                continue;
+            }
             // Only base tables carry CHECK facts. Outer-joined tables are
             // skipped: their columns stay join-nullable whatever WHERE says.
             let Some(TableInfo::Table {

@@ -554,7 +554,8 @@ impl<'a> QueryIntrospector<'a> {
     ) -> Option<StatementAnalysis> {
         let mut analyzer = ViewNullabilityAnalyzer::new(self.rel_index, self.view_nullability_cache)
             .with_composite_index(self.composite_index)
-            .with_fn_index(Some(self.fn_index));
+            .with_fn_index(Some(self.fn_index))
+            .with_trigger_index(self.trigger_index);
         match analyzer.analyze_parsed(&ast.protobuf) {
             Ok(analysis) => Some(analysis),
             Err(e) => {
@@ -2168,6 +2169,124 @@ mod tests {
         );
         assert_eq!(cols[0], ("email".to_string(), false, EMAIL));
         assert!(cols[1].1);
+    }
+
+    #[test]
+    fn where_proves_the_columns_it_can_only_be_true_for_not_null() {
+        let nullable = |sql: &str, names: &[&str]| nullable_flags(&result_columns(sql, names));
+        // A comparison is not true for a NULL operand, through strict
+        // functions and casts.
+        assert_eq!(
+            nullable("SELECT bio, lower(bio) AS key FROM users WHERE lower(bio) = any($1)", &["bio", "key"]),
+            [false, false]
+        );
+        assert_eq!(nullable("SELECT t.name FROM teams t WHERE t.name > $1", &["name"]), [false]);
+        assert_eq!(nullable("SELECT name FROM teams WHERE name::text LIKE $1", &["name"]), [false]);
+        // Per table reference, and only what AND implies.
+        assert_eq!(
+            nullable(
+                "SELECT a.name, b.name, a.slug FROM teams a JOIN teams b ON b.id = a.id WHERE a.name = b.slug",
+                &["name", "name", "slug"]
+            ),
+            [false, true, true]
+        );
+        assert_eq!(nullable("SELECT name FROM teams WHERE name = $1 OR slug = $1", &["name"]), [true]);
+        assert_eq!(nullable("SELECT name FROM teams WHERE coalesce(name, '') = $1", &["name"]), [true]);
+        // An outer-joined table's columns are NULL in the rows the join adds.
+        assert_eq!(
+            nullable(
+                "SELECT t.name FROM users u LEFT JOIN teams t ON t.id = u.id WHERE u.bio = $1",
+                &["name"]
+            ),
+            [true]
+        );
+    }
+
+    #[test]
+    fn update_returning_keeps_what_where_says_of_the_columns_it_leaves_alone() {
+        let sql = "UPDATE teams SET slug = $1 WHERE id = $2 AND name IS NOT NULL AND slug IS NOT NULL \
+                   RETURNING name, slug";
+        let nullable = |fixture: &Fixture| nullable_flags(&result_columns_in(fixture, sql, &["name", "slug"]));
+        // `slug` is assigned: the row returned has the new value.
+        assert_eq!(nullable(&Fixture::new()), [false, true]);
+
+        // Rows of a FROM item are only read.
+        let cols = result_columns(
+            "UPDATE users SET bio = t.name FROM teams t WHERE t.id = users.id AND t.slug = $1 \
+             RETURNING t.slug, t.name",
+            &["slug", "name"],
+        );
+        assert_eq!(nullable_flags(&cols), [false, true]);
+
+        // A BEFORE row trigger returns the row that is written, which may
+        // differ from the one WHERE saw in any column.
+        let trigger = |before_row, update_of: Option<&[&str]>| crate::trigger_index::Trigger {
+            oid: 7,
+            events: vec![crate::trigger_index::TriggerEvent::Update],
+            update_of: update_of.map(|cols| cols.iter().map(|c| ustr(c)).collect()),
+            before_row,
+            function: crate::trigger_index::TriggerFunction {
+                name: "f".into(),
+                schema: "public".into(),
+                exceptions: Vec::new(),
+                rel_deps: Vec::new(),
+                callees: Default::default(),
+            },
+        };
+        let with_trigger = |t| Fixture {
+            triggers: TriggerIndex::with_trigger(2, t),
+            ..Fixture::new()
+        };
+        assert_eq!(nullable(&with_trigger(trigger(true, None))), [true, true]);
+        assert_eq!(nullable(&with_trigger(trigger(true, Some(&["slug"])))), [true, true]);
+        // One that does not fire for this statement, or fires after the write.
+        assert_eq!(nullable(&with_trigger(trigger(true, Some(&["name"])))), [false, true]);
+        assert_eq!(nullable(&with_trigger(trigger(false, None))), [false, true]);
+    }
+
+    #[test]
+    fn update_returning_shows_an_assigned_column_as_the_expression_assigned_to_it() {
+        let nullable = |fixture: &Fixture, sql: &str, cols: &[&str]| nullable_flags(&result_columns_in(fixture, sql, cols));
+        let plain = Fixture::new();
+        let coalesced = "UPDATE teams SET slug = coalesce(slug, 'none') WHERE id = $1 RETURNING slug";
+        assert_eq!(nullable(&plain, coalesced, &["slug"]), [false]);
+        assert_eq!(nullable(&plain, "UPDATE teams SET slug = $1 WHERE id = $2 RETURNING slug", &["slug"]), [true]);
+        assert_eq!(nullable(&plain, "UPDATE teams SET slug = NULL WHERE id = $1 RETURNING slug", &["slug"]), [true]);
+        // Writing part of a column says nothing about the rest of it.
+        assert_eq!(nullable(&plain, "UPDATE teams SET slug[1] = 'a' WHERE id = $1 RETURNING slug", &["slug"]), [true]);
+
+        // The expression reads the row WHERE selected, not the one written.
+        let swapped = "UPDATE teams SET name = NULL, slug = name WHERE name IS NOT NULL RETURNING name, slug";
+        assert_eq!(nullable(&plain, swapped, &["name", "slug"]), [true, false]);
+
+        // A BEFORE row trigger may put anything in the row written.
+        let before = Fixture {
+            triggers: TriggerIndex::with_trigger(
+                2,
+                crate::trigger_index::Trigger {
+                    oid: 7,
+                    events: vec![crate::trigger_index::TriggerEvent::Update],
+                    update_of: None,
+                    before_row: true,
+                    function: crate::trigger_index::TriggerFunction {
+                        name: "f".into(),
+                        schema: "public".into(),
+                        exceptions: Vec::new(),
+                        rel_deps: Vec::new(),
+                        callees: Default::default(),
+                    },
+                },
+            ),
+            ..Fixture::new()
+        };
+        assert_eq!(nullable(&before, coalesced, &["slug"]), [true]);
+
+        // A generated column is written whenever a column it reads is.
+        let kept = "UPDATE teams SET name = $1 WHERE slug IS NOT NULL RETURNING slug";
+        assert_eq!(nullable(&plain, kept, &["slug"]), [false]);
+        let mut generated = Fixture::new();
+        generated.rel_index.add_generated_column(2, "slug");
+        assert_eq!(nullable(&generated, kept, &["slug"]), [true]);
     }
 
     #[test]
