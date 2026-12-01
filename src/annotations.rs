@@ -72,7 +72,7 @@ pub enum Site<'a> {
 fn removed(tag: &str) -> Option<&'static str> {
     Some(match tag {
         "strict" => "list the domain under `strict_domains` in the config instead",
-        "builder" => "list the type under `builders` in the config instead",
+        "builder" => "a type whose fields are all nullable derives `Default` instead",
         "throws" => "errors are inferred from the function or query itself",
         "return_opt" => "return the row type (not SETOF) to get an `Option`",
         _ => return None,

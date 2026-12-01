@@ -129,9 +129,9 @@ fn bad_annotations_are_generation_errors() {
 
 /// `@pgrpc_not_null(*)` makes every attribute of a composite type non-null,
 /// `@pgrpc_nullable` (in the type's list or on the column) carves out the
-/// exceptions, and `builders` in the config derives `bon::Builder`.
+/// exceptions. Only a type whose fields are all `Option` derives `Default`.
 #[test]
-fn not_null_all_with_nullable_exceptions_and_config_builders() {
+fn not_null_all_with_nullable_exceptions_and_default_derive() {
     with_isolated_database_and_container(|client, _container, conn_string| {
         execute_sql(
             client,
@@ -140,7 +140,8 @@ fn not_null_all_with_nullable_exceptions_and_config_builders() {
             create type nn.item as (id int, name text, note text, extra text);
             comment on type nn.item is 'An item. @pgrpc_not_null(*) @pgrpc_nullable(note)';
             comment on column nn.item.extra is '@pgrpc_nullable';
-            create view nn.items as select null::nn.item as item;
+            create type nn.filter as (min_id int, name text);
+            create view nn.items as select null::nn.item as item, null::nn.filter as filter;
             "#,
         )
         .expect("schema");
@@ -150,12 +151,17 @@ fn not_null_all_with_nullable_exceptions_and_config_builders() {
         pgrpc::PgrpcBuilder::new()
             .connection_string(conn_string)
             .queries_config(views)
-            .builder_type("nn.item")
             .output_path(out.path())
             .build()
             .expect("generation");
         let code = read_pretty(out.path().join("nn.rs"));
-        assert!(code.contains("bon::Builder"), "{code}");
+        let derives_of = |name: &str| {
+            let at = code.find(&format!("pub struct {name} {{")).expect(name);
+            let derive = code[..at].rfind("#[derive(").expect("derive");
+            code[derive..at].to_string()
+        };
+        assert!(derives_of("Filter").contains("Default"), "{code}");
+        assert!(!derives_of("Item").contains("Default"), "{code}");
         assert!(code.contains("pub id: i32,"), "{code}");
         assert!(code.contains("pub name: String,"), "{code}");
         assert!(code.contains("pub note: Option<String>,"), "{code}");

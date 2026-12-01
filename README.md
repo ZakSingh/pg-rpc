@@ -95,7 +95,6 @@ Everything is set through `PgrpcBuilder`.
 | `exception` | | Name a SQLSTATE: `("P0001", "Custom application error")` |
 | `disable_deserialize` | | A `"schema.type"` that should not derive `serde::Deserialize` |
 | `strict_domain` | | A `"schema.domain"` generated as a validated newtype (see [Strict domain types](#strict-domain-types)) |
-| `builder_type` | | A `"schema.type"` composite type or view that also derives `bon::Builder` |
 | `enable_task_queue` | off | Schema of the task payload types; `task_queue_table_schema`, `task_queue_table_name`, `task_queue_task_name_column` and `task_queue_payload_column` override the `mq.task` / `task_name` / `payload` defaults (see [Task Queue Integration](#task-queue-integration)) |
 | `enable_errors` | off | Schema of the typed error payloads; `raise_function` overrides `core.raise_error` (see [Typed errors](#typed-errors)) |
 | `enable_tracing` | `false` | Run each query inside a `tracing` span named `queries.name` (INFO), covering its round trips to the database. Arguments are never recorded. Requires `tracing = "0.1"` |
@@ -261,7 +260,7 @@ query file):
 The rule for the two forms: bare means "this object", a list names its children.
 
 Annotations state facts about the database that pgrpc cannot see for itself.
-Preferences about the generated Rust (`strict_domain`, `builder_type`,
+Preferences about the generated Rust (`strict_domain`,
 `disable_deserialize`, `type_mapping`) are set on the builder instead.
 
 Annotations are checked. Generation fails, listing every problem and where it
@@ -301,7 +300,6 @@ derive_more = { version = "2", features = ["full"] }
 # postgis-butmaintained = "0.12"   # geometry / geography
 # pgvector = { version = "0.4", features = ["postgres"] }
 # tracing = "0.1"                  # with enable_tracing(true)
-# bon = "3"                        # with builder_type(...)
 ```
 
 ### Type support
@@ -312,6 +310,13 @@ derive_more = { version = "2", features = ["full"] }
 `interval`, `money`, `cidr`, `macaddr`, `bit`, `xml`, `timetz`) are not supported:
 functions and queries that use them are skipped, and columns of those types are dropped
 from composites and views, each with a warning naming the object.
+
+A composite type or view whose fields are all `Option` derives `Default`, so a value
+can be written as the fields that matter:
+
+```rust
+ListItemsFilter { category: Some("books".into()), ..Default::default() }
+```
 
 A Postgres enum is a Rust enum with, besides the `postgres-types` and serde impls,
 `as_str()` (the label in Postgres), `from_label(&str) -> Option<Self>` and `ALL` (every
