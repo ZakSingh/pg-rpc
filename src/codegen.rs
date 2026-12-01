@@ -356,7 +356,7 @@ pub fn codegen_split(
     let error_types_code = generate_unified_errors(table_constraints, raised, config);
 
     let mut schema_code: BTreeMap<SchemaName, Module> = BTreeMap::new();
-    for (schema, units) in codegen_types(ty_index, config) {
+    for (schema, units) in codegen_types(ty_index) {
         let module = schema_code.entry(schema).or_default();
         // Fields name the shared codecs in `#[serde(with = "date_serde")]`.
         module.header = datetime_serde_reexport();
@@ -436,6 +436,52 @@ fn generate_runtime_module(config: &Config) -> TokenStream {
         use postgres_types::{ToSql, Type};
         use tokio_postgres::{Error, Row};
         #instrument_use
+
+        /// A parameter whose Postgres type is a domain mapped to a Rust type
+        /// of yours (`type_mapping`), where the statement asks for the
+        /// domain's base type: Postgres does that wherever the parameter is
+        /// compared rather than stored. A type that only accepts the domain,
+        /// which is what `#[derive(ToSql)]` with `#[postgres(name = "...")]`
+        /// gives, is handed the base type as the domain over it.
+        pub struct DomainParam<'a, T> {
+            pub value: &'a T,
+            pub schema: &'static str,
+            pub name: &'static str,
+        }
+
+        impl<T: std::fmt::Debug> std::fmt::Debug for DomainParam<'_, T> {
+            fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+                self.value.fmt(f)
+            }
+        }
+
+        impl<T: ToSql> ToSql for DomainParam<'_, T> {
+            fn to_sql(
+                &self,
+                ty: &Type,
+                out: &mut postgres_types::private::BytesMut,
+            ) -> Result<postgres_types::IsNull, Box<dyn std::error::Error + Sync + Send>> {
+                if T::accepts(ty) {
+                    return self.value.to_sql(ty, out);
+                }
+                let domain = Type::new(
+                    self.name.to_string(),
+                    0,
+                    postgres_types::Kind::Domain(ty.clone()),
+                    self.schema.to_string(),
+                );
+                if !T::accepts(&domain) {
+                    return Err(Box::new(postgres_types::WrongType::new::<T>(ty.clone())));
+                }
+                self.value.to_sql(&domain, out)
+            }
+
+            fn accepts(_: &Type) -> bool {
+                true
+            }
+
+            postgres_types::to_sql_checked!();
+        }
 
         /// A query: its parameters, as a value that knows how to run.
         ///
@@ -779,14 +825,14 @@ fn generate_nullable_module() -> TokenStream {
 type TypeUnits = BTreeMap<SchemaName, Vec<(String, TokenStream)>>;
 
 /// The definition of every type in use, by schema.
-fn codegen_types(type_index: &TypeIndex, config: &Config) -> TypeUnits {
+fn codegen_types(type_index: &TypeIndex) -> TypeUnits {
     type_index
         .deref()
         .iter()
         // Only what a query, a task or an error uses.
         .filter(|(oid, _)| type_index.is_used(**oid))
         .map(|(oid, t)| {
-            let tokens = t.to_rust(type_index, config, type_index.is_written(*oid));
+            let tokens = t.to_rust(type_index, type_index.is_written(*oid));
             (t.schema(), (t.name().to_string(), tokens))
         })
         .filter(|(_, (_, tokens))| !tokens.is_empty())
@@ -1461,11 +1507,30 @@ fn query_error_enum_ident(query: &crate::query_introspector::IntrospectedQuery) 
 }
 
 /// Chain of `.as_inner()` calls that peels `depth` domain layers.
-/// Used instead of direct `.0` field access because strict domains have a
-/// private inner field that is not visible from the `queries` module, and
-/// method calls auto-deref through reference layers just like field access.
+/// A method rather than `.0`: it auto-derefs through reference layers.
 fn domain_unwrap_chain(depth: usize) -> TokenStream {
     (0..depth).map(|_| quote! { .as_inner() }).collect()
+}
+
+/// `value` (an expression of the parameter's Rust type) wrapped in
+/// `runtime::DomainParam`, when `param` is a domain mapped to a type of the
+/// user's and Postgres asks for something else, its base type: pgrpc cannot
+/// peel a type it did not generate, so the wrapper presents the base type to
+/// it as the domain. `None` when the value can be passed as it is.
+fn mapped_domain_param(
+    param: &crate::query_introspector::QueryParam,
+    value: &TokenStream,
+    type_index: &TypeIndex,
+) -> Option<TokenStream> {
+    if param.type_oid == param.postgres_type_oid {
+        return None;
+    }
+    match type_index.get(&param.type_oid) {
+        Some(PgType::Mapped { schema, name, domain: true, .. }) => Some(quote! {
+            super::runtime::DomainParam { value: &#value, schema: #schema, name: #name }
+        }),
+        _ => None,
+    }
 }
 
 /// The expression that passes `param` in a query's parameter list: a
@@ -1489,6 +1554,11 @@ fn generate_param_ref(
         type_index,
     );
     if unwrap_depth == 0 {
+        if let Some(wrapped) = mapped_domain_param(param, &quote! { #param_name }, type_index) {
+            let binding = quote::format_ident!("{}_domain", heck::ToSnakeCase::to_snake_case(param.name.as_str()));
+            nullable_domain_bindings.push(quote! { let #binding = #wrapped; });
+            return quote! { &#binding };
+        }
         // `Option<T>` implements ToSql too, so a reference always works.
         return quote! { &#param_name };
     }
@@ -1577,7 +1647,10 @@ fn generate_default_match_arms(
                     param.postgres_type_oid,
                     type_index,
                 ));
-                param_refs.push(quote! { #val_name #unwrap_chain #as_dyn });
+                match mapped_domain_param(param, &quote! { #val_name }, type_index) {
+                    Some(wrapped) => param_refs.push(quote! { &#wrapped #as_dyn }),
+                    None => param_refs.push(quote! { #val_name #unwrap_chain #as_dyn }),
+                }
             } else {
                 // Regular param (not default-eligible)
                 let param_ref = generate_param_ref(param, type_index, &mut nullable_domain_bindings);

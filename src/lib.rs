@@ -165,32 +165,6 @@ impl PgrpcBuilder {
         self
     }
 
-    /// Add a type that should not have Deserialize derived
-    pub fn disable_deserialize(mut self, type_name: impl Into<String>) -> Self {
-        self.config.disable_deserialize.push(type_name.into());
-        self
-    }
-
-    /// Add multiple types that should not have Deserialize derived
-    pub fn disable_deserialize_types(mut self, types: impl IntoIterator<Item = impl Into<String>>) -> Self {
-        self.config.disable_deserialize.extend(types.into_iter().map(Into::into));
-        self
-    }
-
-    /// Mark a domain (as "schema.name") as strict: the generated newtype gets a
-    /// private inner field and deserialization is routed through a user-provided
-    /// `TryFrom<Inner>` impl.
-    pub fn strict_domain(mut self, type_name: impl Into<String>) -> Self {
-        self.config.strict_domains.push(type_name.into());
-        self
-    }
-
-    /// Mark multiple domains (as "schema.name") as strict
-    pub fn strict_domains(mut self, types: impl IntoIterator<Item = impl Into<String>>) -> Self {
-        self.config.strict_domains.extend(types.into_iter().map(Into::into));
-        self
-    }
-
     /// Set the SQL query files for code generation, replacing any given so far
     pub fn queries_config(mut self, config: config::QueriesConfig) -> Self {
         self.config.queries = config.paths;
