@@ -127,7 +127,7 @@ impl<'a> ReadOnlyAnalyzer<'a> {
             return Some("it calls a function whose name could not be read".to_string());
         };
         match self.fn_index.volatile(&target) {
-            None => Some(format!("it calls {}, which is not a known function", display(&target))),
+            None => Some(format!("it calls {}, which is not a known function", target)),
             Some((_, false)) => None,
             Some(("pg_catalog", true)) if VOLATILE_BUT_READ_ONLY.contains(&target.name.as_str()) => {
                 None
@@ -155,10 +155,7 @@ impl<'a> ReadOnlyAnalyzer<'a> {
     /// has none of the [`MAY_WRITE`] words, and everything else it calls is
     /// declared `STABLE` or `IMMUTABLE`. A hint for its author, not a proof.
     fn only_reads(&self, f: &PgFn, visiting: &mut BTreeSet<OID>) -> bool {
-        if f.is_procedure
-            || !f.rel_deps.is_empty()
-            || !matches!(f.language.as_str(), "sql" | "plpgsql")
-        {
+        if f.is_procedure || !f.rel_deps.is_empty() {
             return false;
         }
         // Already being looked at: a cycle adds nothing of its own.
@@ -221,13 +218,6 @@ fn select_blocker(select: &pb::SelectStmt) -> Option<String> {
         .into_iter()
         .flatten()
         .find_map(|arm| select_blocker(arm))
-}
-
-fn display(target: &CallTarget) -> String {
-    match &target.schema {
-        Some(schema) => format!("{}.{}", schema, target.name),
-        None => target.name.clone(),
-    }
 }
 
 #[cfg(test)]

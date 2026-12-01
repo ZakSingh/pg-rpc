@@ -67,6 +67,9 @@ pub use diagnostics::Diagnostics;
 #[derive(Default)]
 pub struct PgrpcBuilder {
     config: Config,
+    /// Kept apart so that it applies whichever side of `enable_errors` it is
+    /// set on.
+    raise_function: Option<String>,
     connection_string: Option<String>,
     output_path: Option<PathBuf>,
 }
@@ -143,16 +146,22 @@ impl PgrpcBuilder {
     /// Generate typed errors from the payload types in `schema`, raised
     /// through `core.raise_error` unless [`Self::raise_function`] says otherwise.
     pub fn enable_errors(mut self, schema: impl Into<String>) -> Self {
-        self.config.errors = Some(config::ErrorsConfig::new(schema));
+        let mut errors = config::ErrorsConfig::new(schema);
+        if let Some(raise_function) = &self.raise_function {
+            errors.raise_function = raise_function.clone();
+        }
+        self.config.errors = Some(errors);
         self
     }
 
-    /// The function (as "schema.name") that raises typed errors. Call after
-    /// [`Self::enable_errors`].
+    /// The function (as "schema.name") that raises typed errors. Only means
+    /// something with [`Self::enable_errors`]: `build` fails without it.
     pub fn raise_function(mut self, name: impl Into<String>) -> Self {
+        let name = name.into();
         if let Some(errors) = &mut self.config.errors {
-            errors.raise_function = name.into();
+            errors.raise_function = name.clone();
         }
+        self.raise_function = Some(name);
         self
     }
 
@@ -194,9 +203,9 @@ impl PgrpcBuilder {
         self
     }
 
-    /// Configure SQL query files for code generation
+    /// Set the SQL query files for code generation, replacing any given so far
     pub fn queries_config(mut self, config: config::QueriesConfig) -> Self {
-        self.config.queries = Some(config);
+        self.config.queries = config.paths;
         self
     }
 
@@ -217,10 +226,7 @@ impl PgrpcBuilder {
     ///     .expect("Failed to generate code");
     /// ```
     pub fn query_path(mut self, path: impl Into<String>) -> Self {
-        let queries_config = self.config.queries.get_or_insert_with(|| config::QueriesConfig {
-            paths: Vec::new(),
-        });
-        queries_config.paths.push(path.into());
+        self.config.queries.push(path.into());
         self
     }
 
@@ -297,6 +303,9 @@ impl PgrpcBuilder {
         };
 
         let config = &self.config;
+        if self.raise_function.is_some() && config.errors.is_none() {
+            anyhow::bail!("raise_function is set but typed errors are not: call PgrpcBuilder::enable_errors");
+        }
         let diagnostics = Diagnostics::default();
 
         let mut db = Db::new(&connection_string)?;
@@ -360,36 +369,29 @@ impl PgrpcBuilder {
             &diagnostics,
         )?;
 
-        // If queries are configured, parse and introspect to collect type OIDs
-        // We need a temporary TypeIndex for introspection, then rebuild with all OIDs
         // One index over the main query files and every target's: a type
         // that only a target's query uses still has to be generated, and
         // names stay unique across them.
-        let all_query_paths = config::QueriesConfig {
-            paths: config
-                .queries
-                .iter()
-                .flat_map(|q| &q.paths)
-                .chain(config.query_targets.iter().flat_map(|t| &t.paths))
-                .cloned()
-                .collect(),
-        };
-        let has_queries = config.queries.is_some() || !config.query_targets.is_empty();
-        let query_index_opt = if has_queries {
-            let queries_config = &all_query_paths;
+        let all_query_paths: Vec<String> = config
+            .queries
+            .iter()
+            .chain(config.query_targets.iter().flat_map(|t| &t.paths))
+            .cloned()
+            .collect();
+        let query_index_opt = if !all_query_paths.is_empty() {
             // Map of domain name -> OID so cast-to-domain columns
             // (`expr::currency`) keep the domain instead of the base type that
             // prepared-statement metadata reports. Covers all non-system
             // schemas (a cast may target a domain outside the codegen schema
             // list); resolved in-memory during introspection.
-            let domain_index = domain_index::DomainIndex::new(&mut db.client)?;
+            let domain_index = domain_index::DomainIndex::new(&mut db.client, rel_index.search_path())?;
 
             // Build query index using the shared view nullability cache and trigger index
             let query_index = query_index::QueryIndex::new(
                 &connection_string,
                 &rel_index,
                 &view_nullability_cache,
-                queries_config,
+                &all_query_paths,
                 &trigger_index,
                 &domain_index,
                 &composite_index,
@@ -418,8 +420,17 @@ impl PgrpcBuilder {
         // Apply view nullability inference using the pre-built cache
         ty_index.apply_view_nullability_from_cache(&view_nullability_cache, &diagnostics)?;
 
+        let table_constraints = unified_error::collect_table_constraints(&rel_index);
+        // `PgRpcError` names what a query can raise. A function no query
+        // reaches contributes nothing.
+        let raised: std::collections::BTreeSet<exceptions::PgException> = query_index_opt
+            .iter()
+            .flat_map(|index| index.values())
+            .flat_map(|query| query.exceptions.iter().cloned())
+            .collect();
+
         let (schema_files, shared_modules) =
-            codegen_split(&fn_index, &ty_index, &rel_index, config)?;
+            codegen_split(&fn_index, &ty_index, &rel_index, &table_constraints, &raised, config)?;
 
         // Every generated module, keyed by module name, in the order mod.rs
         // declares them: one per schema that has types, then the modules
@@ -478,70 +489,25 @@ impl PgrpcBuilder {
             add_own_module(CUSTOM_ERRORS_MODULE, generate_error_code(error_index, &ty_index))?;
         }
 
-        // Each query goes to the first target whose patterns match its file,
-        // or to the main output.
-        let target_files: Vec<std::collections::HashSet<PathBuf>> = config
-            .query_targets
-            .iter()
-            .map(|target| sql_parser::matching_files(&target.paths))
-            .collect::<anyhow::Result<_>>()?;
-        let mut main_queries = Vec::new();
-        let mut target_queries: Vec<Vec<&query_introspector::IntrospectedQuery>> =
-            vec![Vec::new(); config.query_targets.len()];
-        if let Some(query_index) = &query_index_opt {
-            for query in query_index.values() {
-                let file = sql_parser::canonical(Path::new(&query.file_path));
-                match target_files.iter().position(|files| files.contains(&file)) {
-                    Some(target) => target_queries[target].push(query),
-                    None => main_queries.push(query),
-                }
-            }
-        }
+        let (main_queries, target_queries) = route_queries(config, query_index_opt.as_ref())?;
 
         if !main_queries.is_empty() {
             let query_code =
-                generate_query_code(&main_queries, &ty_index, &rel_index, config)
+                generate_query_code(&main_queries, &ty_index, &table_constraints, config)
                 .context("failed to generate query code")?;
             add_own_module(QUERIES_MODULE, query_code)?;
         }
 
-        let mut files_written = 0;
-        let mut files_unchanged = 0;
-        let mut write_modules =
-            |dir: &Path, modules: &BTreeMap<String, Module>, mod_file: &str| -> std::io::Result<()> {
-                let mut write = |file_name: &str, content: &str| -> std::io::Result<()> {
-                    if write_if_changed(&dir.join(file_name), content)? {
-                        files_written += 1;
-                    } else {
-                        files_unchanged += 1;
-                    }
-                    Ok(())
-                };
-                fs::create_dir_all(dir)?;
-                for (module, code) in modules {
-                    let files = code.render(module);
-                    let unit_dir = dir.join(module);
-                    if files.len() > 1 {
-                        fs::create_dir_all(&unit_dir)?;
-                    }
-                    for (file_name, content) in &files {
-                        write(file_name, content)?;
-                    }
-                    remove_stale_units(&unit_dir, module, &files)?;
-                }
-                remove_stale_modules(dir, modules)?;
-                write("mod.rs", mod_file)
-            };
-
-        write_modules(output_path, &modules, &generate_mod_file(&modules))?;
+        let mut output = Output::default();
+        output.write_modules(output_path, &modules, &generate_mod_file(&modules))?;
 
         for (target, queries) in config.query_targets.iter().zip(&target_queries) {
             let query_code =
-                generate_query_code(queries, &ty_index, &rel_index, config)
+                generate_query_code(queries, &ty_index, &table_constraints, config)
                 .context("failed to generate query code")?;
             let mod_file = generate_target_mod_file(target, &modules)?;
             let target_modules = BTreeMap::from([(QUERIES_MODULE.to_string(), query_code)]);
-            write_modules(Path::new(&target.output_path), &target_modules, &mod_file)?;
+            output.write_modules(Path::new(&target.output_path), &target_modules, &mod_file)?;
         }
 
         // Not worth a line each in a build log, but worth knowing about.
@@ -554,26 +520,96 @@ impl PgrpcBuilder {
             }
         }
 
-        let duration = start.elapsed().as_secs_f64();
-        let total_files = files_written + files_unchanged;
-
-        let update_message = if files_unchanged == 0 {
-            format!("{} files written", files_written)
-        } else if files_written == 0 {
-            format!("{} files unchanged", files_unchanged)
-        } else {
-            format!(
-                "{} files updated, {} unchanged",
-                files_written, files_unchanged
-            )
-        };
-
         println!(
-            "✅  PgRPC: {} ({} total) in {:.2}s",
-            update_message, total_files, duration
+            "✅  PgRPC: {} in {:.2}s",
+            output.summary(),
+            start.elapsed().as_secs_f64()
         );
 
         Ok(diagnostics)
+    }
+}
+
+/// The queries of the main output, and those of each query target in the
+/// order the targets are configured. A query goes to the first target whose
+/// patterns match its file, or to the main output.
+#[allow(clippy::type_complexity)]
+fn route_queries<'q>(
+    config: &Config,
+    query_index: Option<&'q query_index::QueryIndex>,
+) -> anyhow::Result<(
+    Vec<&'q query_introspector::IntrospectedQuery>,
+    Vec<Vec<&'q query_introspector::IntrospectedQuery>>,
+)> {
+    let target_files: Vec<std::collections::HashSet<PathBuf>> = config
+        .query_targets
+        .iter()
+        .map(|target| sql_parser::matching_files(&target.paths))
+        .collect::<anyhow::Result<_>>()?;
+    let mut main_queries = Vec::new();
+    let mut target_queries = vec![Vec::new(); config.query_targets.len()];
+    for query in query_index.into_iter().flat_map(|index| index.values()) {
+        let file = sql_parser::canonical(Path::new(&query.file_path));
+        match target_files.iter().position(|files| files.contains(&file)) {
+            Some(target) => target_queries[target].push(query),
+            None => main_queries.push(query),
+        }
+    }
+    Ok((main_queries, target_queries))
+}
+
+/// What a run wrote, counted for its closing line.
+#[derive(Default)]
+struct Output {
+    written: usize,
+    unchanged: usize,
+}
+
+impl Output {
+    /// Write `modules` and `mod.rs` into `dir`, leaving a file whose content
+    /// did not change alone, and delete what an earlier run left there that
+    /// this one did not produce.
+    fn write_modules(
+        &mut self,
+        dir: &Path,
+        modules: &BTreeMap<String, Module>,
+        mod_file: &str,
+    ) -> std::io::Result<()> {
+        fs::create_dir_all(dir)?;
+        for (module, code) in modules {
+            let files = code.render(module);
+            let unit_dir = dir.join(module);
+            if files.len() > 1 {
+                fs::create_dir_all(&unit_dir)?;
+            }
+            for (file_name, content) in &files {
+                self.write(&dir.join(file_name), content)?;
+            }
+            remove_stale_units(&unit_dir, module, &files)?;
+        }
+        remove_stale_modules(dir, modules)?;
+        self.write(&dir.join("mod.rs"), mod_file)
+    }
+
+    fn write(&mut self, path: &Path, content: &str) -> std::io::Result<()> {
+        if write_if_changed(path, content)? {
+            self.written += 1;
+        } else {
+            self.unchanged += 1;
+        }
+        Ok(())
+    }
+
+    fn summary(&self) -> String {
+        let total = self.written + self.unchanged;
+        let changes = if self.unchanged == 0 {
+            format!("{} files written", self.written)
+        } else if self.written == 0 {
+            format!("{} files unchanged", self.unchanged)
+        } else {
+            format!("{} files updated, {} unchanged", self.written, self.unchanged)
+        };
+        format!("{changes} ({total} total)")
     }
 }
 
@@ -655,7 +691,7 @@ fn generate_target_mod_file(
 fn generate_query_code(
     queries: &[&query_introspector::IntrospectedQuery],
     ty_index: &TypeIndex,
-    rel_index: &rel_index::RelIndex,
+    table_constraints: &BTreeMap<pg_id::PgId, Vec<pg_constraint::Constraint>>,
     config: &Config,
 ) -> anyhow::Result<Module> {
     let date_serde_module = datetime_serde_reexport();
@@ -666,7 +702,7 @@ fn generate_query_code(
         #date_serde_module
     });
     for (name, tokens) in
-        codegen::codegen_queries(queries, ty_index, rel_index, config)?
+        codegen::codegen_queries(queries, ty_index, table_constraints, config)?
     {
         module.add_unit(&name, tokens);
     }

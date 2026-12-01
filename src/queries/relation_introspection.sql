@@ -24,37 +24,28 @@ with recursive user_relations as (
     where n.nspname not in ('pg_catalog', 'information_schema')
       and c.relkind in ('r', 'v', 'm', 'f', 'p')
 ),
+               -- The type of every column of a user relation, and of every
+               -- attribute of a composite such a column holds, at any depth
+               -- (arrays by their element type): where a domain's CHECK can
+               -- fail for the column.
                composite_type_hierarchy as (
-                   -- Base case: direct column types
                    select a.attrelid as rel_oid,
-                          a.attname as column_name,
-                          t.oid as type_oid,
-                          t.typname as type_name,
-                          t.typtype,
+                          a.attname as root_column_name,
                           coalesce(et.oid, t.oid) as element_type_oid,
-                          coalesce(et.typname, t.typname) as element_type_name,
-                          coalesce(et.typtype, t.typtype) as element_typtype,
-                          1 as level,
-                          a.attname as root_column_name
+                          coalesce(et.typtype, t.typtype) as element_typtype
                    from pg_attribute a
                             join pg_type t on t.oid = a.atttypid
                             left join pg_type et on et.oid = t.typelem
-                   where a.attnum > 0
+                   where a.attrelid in (select oid from user_relations)
+                     and a.attnum > 0
                      and not a.attisdropped
 
                    union all
 
-                   -- Recursive case: composite type fields
                    select cth.rel_oid,
-                          cth.column_name,
-                          t.oid as type_oid,
-                          t.typname as type_name,
-                          t.typtype,
+                          cth.root_column_name,
                           coalesce(et.oid, t.oid) as element_type_oid,
-                          coalesce(et.typname, t.typname) as element_type_name,
-                          coalesce(et.typtype, t.typtype) as element_typtype,
-                          cth.level + 1,
-                          cth.root_column_name
+                          coalesce(et.typtype, t.typtype) as element_typtype
                    from composite_type_hierarchy cth
                             join pg_type ct on ct.oid = cth.element_type_oid
                             join pg_attribute a on a.attrelid = ct.typrelid

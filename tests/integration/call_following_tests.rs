@@ -31,6 +31,10 @@ fn setup(client: &mut Client) -> Result<(), postgres::Error> {
             RETURN v_id;
         END $$;
 
+        -- Called by no query: what it raises is nobody's to handle.
+        CREATE FUNCTION helpers.never_called() RETURNS VOID
+        LANGUAGE plpgsql AS $$ BEGIN RAISE EXCEPTION 'unused' USING ERRCODE = 'P0777'; END $$;
+
         -- SQL-language helper one level deeper.
         CREATE FUNCTION helpers.deep(p_name TEXT) RETURNS INT
         LANGUAGE sql AS $$ SELECT helpers.insert_widget(p_name, 1) $$;
@@ -299,6 +303,10 @@ fn callee_errors_surface_on_callers() {
         // errors.rs so the variants have something to refer to.
         let errors = read_pretty(output_path.join("errors.rs"));
         assert!(errors.contains("pub enum WidgetConstraint"), "{errors}");
+        // `PgRpcError` names what a query can raise, not what every function
+        // in the database can.
+        assert!(errors.contains("P0404("), "{errors}");
+        assert!(!errors.contains("P0777"), "{errors}");
     });
 }
 

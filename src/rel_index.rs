@@ -117,6 +117,12 @@ impl RelIndex {
         })
     }
 
+    /// The connection's effective search path (`current_schemas(true)`), in
+    /// resolution order.
+    pub fn search_path(&self) -> &[String] {
+        &self.search_path
+    }
+
     /// Replace the search path. For indexes built by hand (tests); a real
     /// index reads the connection's.
     pub fn with_search_path(mut self, search_path: &[&str]) -> Self {

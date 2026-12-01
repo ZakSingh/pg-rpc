@@ -1,5 +1,5 @@
 use crate::annotations::{self, Annotations, Site};
-use crate::codegen::{FunctionName, SchemaName, OID};
+use crate::codegen::{SchemaName, OID};
 use crate::call_graph::{self, CallTarget};
 use crate::constraint_analysis::RelDep;
 use crate::exceptions::{get_exceptions_from_deps, PgException};
@@ -24,7 +24,7 @@ const RETURN_VALUE: &str = "return value";
 pub struct PgFn {
     pub oid: OID,
     pub schema: SchemaName,
-    pub name: FunctionName,
+    pub name: String,
     pub args: Vec<PgArg>,
     pub out_args: Vec<PgArg>,
     pub return_type_oid: OID,
