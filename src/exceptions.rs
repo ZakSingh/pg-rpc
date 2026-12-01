@@ -3,7 +3,7 @@ use crate::constraint_analysis::RelDep;
 use crate::ident::sql_to_rs_ident;
 use crate::ident::CaseType::Pascal;
 use crate::sql_state::{SqlState, SYM_SQL_STATE_TO_CODE};
-use jsonpath_rust::JsonPath;
+use crate::call_graph::descendants;
 use pg_query::protobuf::node::Node;
 use pg_query::protobuf::FuncCall;
 use pg_query::ParseResult;
@@ -46,25 +46,23 @@ pub fn get_exceptions_from_deps(
     queries: &[ParseResult],
     rel_deps: &[RelDep],
     errors_config: Option<&ErrorsConfig>,
-) -> anyhow::Result<Vec<PgException>> {
+) -> Vec<PgException> {
     let (raised_sql_states, custom_errors) =
-        get_raised_sql_states_and_custom_errors(parsed, queries, errors_config)?;
+        get_raised_sql_states_and_custom_errors(parsed, queries, errors_config);
 
     // Collect trigger exceptions from all relation dependencies
     let trigger_exceptions = rel_deps
         .iter()
         .flat_map(|dep| dep.trigger_exceptions.iter().cloned());
 
-    let exceptions: Vec<PgException> = raised_sql_states
+    raised_sql_states
         .into_iter()
         .map(PgException::Explicit)
         .chain(custom_errors.into_iter().map(PgException::CustomError))
-        .chain(get_strict_exceptions(parsed)?)
-        .chain(get_assert_exceptions(parsed)?)
+        .chain(get_strict_exceptions(parsed))
+        .chain(get_assert_exceptions(parsed))
         .chain(trigger_exceptions)
-        .collect();
-
-    Ok(exceptions)
+        .collect()
 }
 
 /// Collect all explicit raise sqlstate codes and custom error types
@@ -72,8 +70,8 @@ fn get_raised_sql_states_and_custom_errors(
     fn_json: &Value,
     queries: &[ParseResult],
     errors_config: Option<&ErrorsConfig>,
-) -> anyhow::Result<(BTreeSet<SqlState>, BTreeSet<String>)> {
-    let sql_states = raised_sql_states(fn_json)?;
+) -> (BTreeSet<SqlState>, BTreeSet<String>) {
+    let sql_states = raised_sql_states(fn_json);
 
     // Detect custom errors if errors_config is provided using AST parsing
     let mut custom_errors = BTreeSet::new();
@@ -86,10 +84,10 @@ fn get_raised_sql_states_and_custom_errors(
         // A hand-written `RAISE ... USING HINT = 'application/json', MESSAGE =
         // jsonb_build_object('type', 'some_error', ...)` is the same contract
         // as the raise helper; pick the type out of the literal.
-        custom_errors.extend(json_hint_raise_types(fn_json)?);
+        custom_errors.extend(json_hint_raise_types(fn_json));
     }
 
-    Ok((sql_states, custom_errors))
+    (sql_states, custom_errors)
 }
 
 /// The typed errors raised through the configured raise function
@@ -194,10 +192,10 @@ fn error_type_of_arg(arg: &pg_query::protobuf::Node, errors_schema: &str) -> Opt
 /// than a string literal (`USING ERRCODE = p_sqlstate`, as in a generic
 /// raise helper) is dynamic and contributes nothing, since any value is
 /// possible at runtime.
-fn raised_sql_states(fn_json: &Value) -> anyhow::Result<BTreeSet<SqlState>> {
+fn raised_sql_states(fn_json: &Value) -> BTreeSet<SqlState> {
     let mut sql_states = BTreeSet::new();
 
-    for stmt in fn_json.query("$..PLpgSQL_stmt_raise")? {
+    for stmt in descendants(fn_json, "PLpgSQL_stmt_raise") {
         // 21 is ERROR; lower levels (NOTICE, WARNING, …) don't abort the call.
         if stmt.get("elog_level").and_then(Value::as_i64) != Some(21) {
             continue;
@@ -241,18 +239,18 @@ fn raised_sql_states(fn_json: &Value) -> anyhow::Result<BTreeSet<SqlState>> {
         }
     }
 
-    Ok(sql_states)
+    sql_states
 }
 
 /// Error type names from `RAISE` statements that set `HINT = 'application/json'`
 /// and build their message with a literal `'type', '<name>'` pair.
-fn json_hint_raise_types(fn_json: &Value) -> anyhow::Result<BTreeSet<String>> {
+fn json_hint_raise_types(fn_json: &Value) -> BTreeSet<String> {
     static TYPE_LITERAL: std::sync::LazyLock<regex::Regex> = std::sync::LazyLock::new(|| {
         regex::Regex::new(r#"'type'\s*,\s*'([A-Za-z_][A-Za-z0-9_]*)'"#).unwrap()
     });
 
     let mut names = BTreeSet::new();
-    for stmt in fn_json.query("$..PLpgSQL_stmt_raise")? {
+    for stmt in descendants(fn_json, "PLpgSQL_stmt_raise") {
         if stmt.get("elog_level").and_then(Value::as_i64) != Some(21) {
             continue;
         }
@@ -283,7 +281,7 @@ fn json_hint_raise_types(fn_json: &Value) -> anyhow::Result<BTreeSet<String>> {
             }
         }
     }
-    Ok(names)
+    names
 }
 
 /// `unique_violation` -> `23505`; anything else is taken as a literal code.
@@ -297,33 +295,29 @@ fn sql_state_from_literal(s: &str) -> SqlState {
 /// `SELECT ... INTO STRICT` and `EXECUTE ... INTO STRICT` raise
 /// `no_data_found` (P0002) for zero rows and `too_many_rows` (P0003) for more
 /// than one.
-fn get_strict_exceptions(parsed: &Value) -> anyhow::Result<Vec<PgException>> {
-    let mut has_strict = false;
-    for path in ["$..PLpgSQL_stmt_execsql", "$..PLpgSQL_stmt_dynexecute"] {
-        has_strict |= parsed
-            .query(path)?
-            .into_iter()
-            .any(|stmt| stmt.get("strict").and_then(Value::as_bool) == Some(true));
-    }
-
-    Ok(if has_strict {
+fn get_strict_exceptions(parsed: &Value) -> Vec<PgException> {
+    let has_strict = ["PLpgSQL_stmt_execsql", "PLpgSQL_stmt_dynexecute"]
+        .iter()
+        .flat_map(|kind| descendants(parsed, kind))
+        .any(|stmt| stmt.get("strict").and_then(Value::as_bool) == Some(true));
+    if has_strict {
         vec![
             PgException::Explicit(SqlState::from_code("P0002")),
             PgException::Explicit(SqlState::from_code("P0003")),
         ]
     } else {
         Vec::new()
-    })
+    }
 }
 
 /// `ASSERT condition` raises `assert_failure` (P0004) when the condition is
 /// false or null (unless `plpgsql.check_asserts` is off).
-fn get_assert_exceptions(parsed: &Value) -> anyhow::Result<Vec<PgException>> {
-    Ok(if parsed.query("$..PLpgSQL_stmt_assert")?.is_empty() {
+fn get_assert_exceptions(parsed: &Value) -> Vec<PgException> {
+    if descendants(parsed, "PLpgSQL_stmt_assert").is_empty() {
         Vec::new()
     } else {
         vec![PgException::Explicit(SqlState::from_code("P0004"))]
-    })
+    }
 }
 
 #[cfg(test)]
@@ -337,7 +331,7 @@ mod test {
         errors_config: Option<&ErrorsConfig>,
     ) -> anyhow::Result<(BTreeSet<SqlState>, BTreeSet<String>)> {
         let queries = extract_queries(fn_json, "test");
-        get_raised_sql_states_and_custom_errors(fn_json, &queries, errors_config)
+        Ok(get_raised_sql_states_and_custom_errors(fn_json, &queries, errors_config))
     }
 
     fn states_of(body: &str) -> BTreeSet<String> {
@@ -346,7 +340,6 @@ mod test {
             body
         );
         raised_sql_states(&parse_plpgsql(&def).unwrap())
-            .unwrap()
             .into_iter()
             .map(|s| s.code().to_string())
             .collect()
@@ -382,7 +375,7 @@ mod test {
         // possible at runtime, so no static variant must be invented.
         let def = "create function f(p_sqlstate text) returns void language plpgsql as $$ \
                    begin raise exception 'x' using errcode = p_sqlstate; end $$;";
-        let states = raised_sql_states(&parse_plpgsql(def).unwrap()).unwrap();
+        let states = raised_sql_states(&parse_plpgsql(def).unwrap());
         assert!(states.is_empty(), "{states:?}");
     }
 
@@ -405,7 +398,7 @@ mod test {
         $$ language plpgsql;
         "#;
 
-        let s = get_strict_exceptions(&parse_plpgsql(fn_def).unwrap()).unwrap();
+        let s = get_strict_exceptions(&parse_plpgsql(fn_def).unwrap());
         assert!(s.contains(&PgException::Explicit(SqlState::from_code("P0002"))), "{s:?}");
         assert!(s.contains(&PgException::Explicit(SqlState::from_code("P0003"))), "{s:?}");
     }
@@ -424,7 +417,7 @@ mod test {
         $$ language plpgsql;
         "#;
 
-        let s = get_strict_exceptions(&parse_plpgsql(fn_def).unwrap()).unwrap();
+        let s = get_strict_exceptions(&parse_plpgsql(fn_def).unwrap());
         assert!(s.is_empty(), "{s:?}");
     }
 
@@ -449,22 +442,22 @@ mod test {
     fn execute_into_strict_raises_like_select_into_strict() {
         let strict = plpgsql("execute 'select id from t where id = $1' into strict x using 1;");
         assert_eq!(
-            codes(get_strict_exceptions(&strict).unwrap()),
+            codes(get_strict_exceptions(&strict)),
             BTreeSet::from(["P0002".to_string(), "P0003".to_string()])
         );
 
         let lax = plpgsql("execute 'select id from t' into x;");
-        assert!(get_strict_exceptions(&lax).unwrap().is_empty());
+        assert!(get_strict_exceptions(&lax).is_empty());
     }
 
     #[test]
     fn assert_raises_assert_failure() {
         let with_assert = plpgsql("assert x > 0, 'x must be positive';");
         assert_eq!(
-            codes(get_assert_exceptions(&with_assert).unwrap()),
+            codes(get_assert_exceptions(&with_assert)),
             BTreeSet::from(["P0004".to_string()])
         );
-        assert!(get_assert_exceptions(&plpgsql("x := 1;")).unwrap().is_empty());
+        assert!(get_assert_exceptions(&plpgsql("x := 1;")).is_empty());
     }
 
     fn errors_config(raise_function: &str) -> ErrorsConfig {

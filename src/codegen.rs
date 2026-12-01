@@ -30,7 +30,9 @@ pub const TSVECTOR_MODULE: &str = "tsvector";
 /// They used to be defined in each such module, so this also keeps
 /// `<module>::date_serde` resolving.
 pub fn datetime_serde_reexport() -> TokenStream {
+    // Unused in a module none of whose fields is a date or a timestamp.
     quote! {
+        #[allow(unused_imports)]
         pub use super::datetime_serde::{date_serde, timestamp_serde};
     }
 }
@@ -241,10 +243,19 @@ fn format_tokens(tokens: &TokenStream) -> String {
 }
 
 /// Lint suppressions prepended to every generated module file.
-/// How every generated module file has always begun (see [`WARNING_IGNORES`]).
-pub const GENERATED_MODULE_PREFIX: &str = "#![allow(dead_code)]\n";
+/// How every generated module file begins, and has always begun: what
+/// marks a file as pgrpc's own (see `remove_stale_modules`).
+///
+/// `dead_code` is the one lint generated code cannot avoid: nobody uses
+/// every type, query and helper that is generated, and where the output is a
+/// private module the compiler says so. Imports that may go unused carry
+/// their own `#[allow]`.
+pub const GENERATED_MODULE_PREFIX: &str = "#![allow(dead_code)]
+";
 
-const WARNING_IGNORES: &str = "#![allow(dead_code)]\n#![allow(unused_variables)]\n#![allow(unused_imports)]\n#![allow(unused_mut)]\n#![allow(non_snake_case)]\n\n";
+const WARNING_IGNORES: &str = "#![allow(dead_code)]
+
+";
 
 /// Check every `@pgrpc_*` annotation the run has read: on all indexed
 /// functions (so a stray tag on a helper is caught),

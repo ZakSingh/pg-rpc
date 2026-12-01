@@ -41,6 +41,33 @@ impl std::fmt::Display for CallTarget {
 static ASSIGN_PREFIX: LazyLock<Regex> =
     LazyLock::new(|| Regex::new(r"^\s*[A-Za-z_][\w.]*(?:\[[^\]]*\])*\s*:=\s*").unwrap());
 
+/// Every value stored under `key` anywhere in a PL/pgSQL parse tree (the JSON
+/// `pg_query::parse_plpgsql` gives), in document order: a node's own entry
+/// before those nested in its children. Statement nodes are single-key
+/// objects named after their kind (`PLpgSQL_stmt_raise`, `PLpgSQL_expr`), so
+/// this finds every statement of a kind wherever it is nested.
+pub fn descendants<'a>(json: &'a serde_json::Value, key: &str) -> Vec<&'a serde_json::Value> {
+    fn collect<'a>(node: &'a serde_json::Value, key: &str, out: &mut Vec<&'a serde_json::Value>) {
+        match node {
+            serde_json::Value::Object(map) => {
+                out.extend(map.get(key));
+                for child in map.values() {
+                    collect(child, key, out);
+                }
+            }
+            serde_json::Value::Array(items) => {
+                for item in items {
+                    collect(item, key, out);
+                }
+            }
+            _ => {}
+        }
+    }
+    let mut out = Vec::new();
+    collect(json, key, &mut out);
+    out
+}
+
 /// Parse one `PLpgSQL_expr.query` string into a SQL AST.
 ///
 /// libpg_query stores statement-level queries (`SELECT …`, `INSERT …`, the
@@ -162,5 +189,18 @@ mod tests {
         for name in ["f", "g", "h", "k"] {
             assert!(callees.contains(&target(Some("core"), name)), "missing {name}");
         }
+    }
+
+    #[test]
+    fn descendants_are_found_at_any_depth_in_document_order() {
+        let json = serde_json::json!([
+            {"k": 1, "a": {"k": 2, "b": [{"k": 3}, {"other": {"k": 4}}]}},
+            {"k": {"k": 5}}
+        ]);
+        let found: Vec<String> = descendants(&json, "k").iter().map(|v| v.to_string()).collect();
+        // A node's own entry comes before what is nested in its children,
+        // and a match is itself searched.
+        assert_eq!(found, ["1", "2", "3", "4", r#"{"k":5}"#, "5"]);
+        assert!(descendants(&json, "missing").is_empty());
     }
 }

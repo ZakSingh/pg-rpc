@@ -353,7 +353,7 @@ pub(crate) fn analyze_body(
                 let queries = extract_queries(&parsed, &scope);
                 let rel_deps = get_rel_deps(&queries, rel_index, &scope);
                 let exceptions =
-                    get_exceptions_from_deps(&parsed, &queries, &rel_deps, errors_config)?;
+                    get_exceptions_from_deps(&parsed, &queries, &rel_deps, errors_config);
                 let callees = queries.iter().flat_map(call_graph::sql_callees).collect();
                 (exceptions, rel_deps, callees)
             }
