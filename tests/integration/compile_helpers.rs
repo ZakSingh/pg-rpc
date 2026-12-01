@@ -86,7 +86,6 @@ pub fn create_test_cargo_project_reporting(
         tokio = { version = "1.0", features = ["full"] }
         postgis-butmaintained = "0.12"
         rust_decimal = "1"
-        bon = "3"
         tracing = "0.1"
         uuid = { version = "1", features = ["serde", "v4"] }
         derive_more = { version = "2", features = ["full"] }

@@ -254,12 +254,15 @@ fn composite_shape(
     )
 }
 
-/// The doc comment and derives on a composite's struct.
+/// The doc comment and derives on a composite's struct. A struct whose
+/// fields are all `Option` (`all_optional`) also derives `Default`, so one
+/// can be written as the fields that matter and `..Default::default()`.
 fn composite_struct_attrs(
     schema: &str,
     name: &str,
     comment: &Option<String>,
     config: &Config,
+    all_optional: bool,
 ) -> TokenStream {
     let comment_macro = if comment.is_some() {
         quote! { #[doc=#comment] }
@@ -273,15 +276,15 @@ fn composite_struct_attrs(
         quote! { serde::Deserialize, }
     };
 
-    let builder_derive = if config.derives_builder(schema, name) {
-        quote! { bon::Builder, }
+    let default_derive = if all_optional {
+        quote! { Default, }
     } else {
         quote! {}
     };
 
     quote! {
         #comment_macro
-        #[derive(Clone, Debug, #builder_derive serde::Serialize, #deserialize_derive)]
+        #[derive(Clone, Debug, #default_derive serde::Serialize, #deserialize_derive)]
     }
 }
 
@@ -514,8 +517,13 @@ impl PgType {
         let nested_prefix = sql_to_rs_string(pg_name, CaseType::Pascal);
         let shape = composite_shape(rs_name, &nested_prefix, fields, true, types);
 
+        // An optional group is `Option<Group>`; a required one has no default.
+        let all_optional = shape.members.iter().all(|member| match member {
+            RowMember::Field(field) => fields[field.index].nullable,
+            RowMember::Group(group) => group.optional,
+        });
         let struct_defs = shape.emit_structs(
-            &composite_struct_attrs(schema, pg_name, comment, config),
+            &composite_struct_attrs(schema, pg_name, comment, config, all_optional),
             &quote! { #[derive(Debug, Clone, serde::Serialize, serde::Deserialize)] },
         );
         // Generate an inner flat struct that matches the Postgres wire format.
@@ -1129,7 +1137,13 @@ impl PgType {
                 flat_composite(
                     &rs_name,
                     &[name.as_str()],
-                    &composite_struct_attrs(schema, name, comment, config),
+                    &composite_struct_attrs(
+                        schema,
+                        name,
+                        comment,
+                        config,
+                        fields.iter().all(|f| f.nullable),
+                    ),
                     fields,
                     types,
                     to_sql,
@@ -1276,7 +1290,7 @@ fn domain_over_composite(
     flat_composite(
         rs_name,
         &[name, pg_inner_name],
-        &composite_struct_attrs(schema, name, comment, config),
+        &composite_struct_attrs(schema, name, comment, config, fields.iter().all(|f| f.nullable)),
         &fields,
         types,
         to_sql,

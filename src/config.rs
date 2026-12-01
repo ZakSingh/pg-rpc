@@ -9,8 +9,6 @@ pub struct Config {
     pub errors: Option<ErrorsConfig>,
     pub disable_deserialize: Vec<String>,
     pub strict_domains: Vec<String>,
-    /// Composite types and views (as "schema.name") that also derive `bon::Builder`
-    pub builders: Vec<String>,
     /// Glob patterns for the SQL query files of the main output
     pub queries: Vec<String>,
     /// Query files whose generated code goes to another crate.
@@ -105,10 +103,3 @@ impl Config {
     }
 }
 
-impl Config {
-    /// Check if a composite type or view should also derive `bon::Builder`
-    pub fn derives_builder(&self, schema: &str, type_name: &str) -> bool {
-        let full_name = format!("{}.{}", schema, type_name);
-        self.builders.contains(&full_name)
-    }
-}

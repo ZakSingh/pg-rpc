@@ -191,18 +191,6 @@ impl PgrpcBuilder {
         self
     }
 
-    /// Also derive `bon::Builder` for a composite type or view (as "schema.name")
-    pub fn builder_type(mut self, type_name: impl Into<String>) -> Self {
-        self.config.builders.push(type_name.into());
-        self
-    }
-
-    /// Also derive `bon::Builder` for several composite types or views
-    pub fn builder_types(mut self, types: impl IntoIterator<Item = impl Into<String>>) -> Self {
-        self.config.builders.extend(types.into_iter().map(Into::into));
-        self
-    }
-
     /// Set the SQL query files for code generation, replacing any given so far
     pub fn queries_config(mut self, config: config::QueriesConfig) -> Self {
         self.config.queries = config.paths;
