@@ -133,6 +133,7 @@ impl PgFn {
         rel_index: &RelIndex,
         view_nullability_cache: &crate::view_nullability::ViewNullabilityCache,
         composite_index: &crate::composite_index::CompositeIndex,
+        diagnostics: &crate::diagnostics::Diagnostics,
     ) -> anyhow::Result<()> {
         if !self.is_sql() || self.is_procedure {
             return Ok(());
@@ -196,7 +197,7 @@ impl PgFn {
             let inferred = certain_row
                 && nullability_map.get(RETURN_VALUE).is_some_and(|cn| cn.is_not_null());
             if inferred && Annotations::of(self.comment.as_deref()).not_null_this {
-                annotations::warn_redundant(&owner, RETURN_VALUE);
+                diagnostics.redundant_not_null(&owner, RETURN_VALUE);
             }
             self.return_not_null = inferred;
             return Ok(());
@@ -218,7 +219,7 @@ impl PgFn {
                     );
                 }
                 if inferred {
-                    annotations::warn_redundant(&owner, &out_arg.name);
+                    diagnostics.redundant_not_null(&owner, &out_arg.name);
                 }
                 out_arg.nullable = false;
                 continue;
@@ -332,10 +333,11 @@ impl PgFn {
 }
 
 /// Analyze a function body: what it can raise, which relations it writes,
-/// and which functions it calls. A body that libpg_query cannot parse is a
-/// warning, not a failure: the function still gets a binding, its error enum
-/// just has no specific variants.
-fn analyze_body(
+/// and which functions it calls. `definition` is the whole `CREATE FUNCTION`
+/// statement, as `pg_get_functiondef` gives it. A body that libpg_query
+/// cannot parse is a warning, not a failure: what the function raises and
+/// writes is then unknown, and queries reaching it get no variants from it.
+pub(crate) fn analyze_body(
     schema: &str,
     name: &str,
     language: &str,
@@ -347,21 +349,17 @@ fn analyze_body(
     Ok(match language {
         "plpgsql" => match parse_plpgsql(definition) {
             Ok(parsed) => {
+                // Every statement and expression of the body, parsed once.
                 let queries = extract_queries(&parsed, &scope);
                 let rel_deps = get_rel_deps(&queries, rel_index, &scope);
-                let exceptions = get_exceptions_from_deps(
-                    &parsed,
-                    &rel_deps,
-                    rel_index,
-                    errors_config,
-                    &scope,
-                )?;
-                let callees = call_graph::plpgsql_callees(&parsed);
+                let exceptions =
+                    get_exceptions_from_deps(&parsed, &queries, &rel_deps, errors_config)?;
+                let callees = queries.iter().flat_map(call_graph::sql_callees).collect();
                 (exceptions, rel_deps, callees)
             }
             Err(e) => {
                 warn!(
-                    "Failed to parse PL/pgSQL function {}.{}: {}. Its error enum will only have the `Other` variant.",
+                    "Failed to parse PL/pgSQL function {}.{}: {}. The errors it raises will be missing from generated error enums.",
                     schema, name, e
                 );
                 Default::default()

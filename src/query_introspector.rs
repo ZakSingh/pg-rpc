@@ -2,6 +2,7 @@ use crate::ast::{self, first_stmt, walk_statements};
 use crate::cardinality_inference::CardinalityAnalyzer;
 use crate::codegen::OID;
 use crate::call_graph;
+use crate::diagnostics::Diagnostics;
 use crate::constraint_analysis::{constraints_from_deps, sql_rel_deps, trigger_rel_deps};
 use crate::fn_index::FunctionIndex;
 use itertools::Itertools;
@@ -65,28 +66,30 @@ pub struct IntrospectedQuery {
 pub struct QueryIntrospector<'a> {
     rel_index: &'a RelIndex,
     view_nullability_cache: &'a crate::view_nullability::ViewNullabilityCache,
-    trigger_index: Option<&'a TriggerIndex>,
+    trigger_index: &'a TriggerIndex,
     domain_index: &'a crate::domain_index::DomainIndex,
     composite_index: &'a crate::composite_index::CompositeIndex,
-    /// When given, functions the query calls contribute their exceptions and
-    /// DML targets to the query's error enum (see `FunctionIndex::follow_calls`).
-    fn_index: Option<&'a FunctionIndex>,
+    /// Functions the query calls contribute their exceptions and DML targets
+    /// to the query's error enum (see `FunctionIndex::follow_calls`).
+    fn_index: &'a FunctionIndex,
     /// Typed-error configuration, so direct calls to the raise helper in a
     /// query are detected.
     errors_config: Option<&'a crate::config::ErrorsConfig>,
-    /// Needs the function index: without one no query is called read-only.
-    read_only: Option<crate::read_only::ReadOnlyAnalyzer<'a>>,
+    read_only: crate::read_only::ReadOnlyAnalyzer<'a>,
+    diagnostics: &'a Diagnostics,
 }
 
 impl<'a> QueryIntrospector<'a> {
+    #[allow(clippy::too_many_arguments)]
     pub fn new(
         rel_index: &'a RelIndex,
         view_nullability_cache: &'a crate::view_nullability::ViewNullabilityCache,
-        trigger_index: Option<&'a TriggerIndex>,
+        trigger_index: &'a TriggerIndex,
         domain_index: &'a crate::domain_index::DomainIndex,
         composite_index: &'a crate::composite_index::CompositeIndex,
-        fn_index: Option<&'a FunctionIndex>,
+        fn_index: &'a FunctionIndex,
         errors_config: Option<&'a crate::config::ErrorsConfig>,
+        diagnostics: &'a Diagnostics,
     ) -> Self {
         Self {
             rel_index,
@@ -96,8 +99,8 @@ impl<'a> QueryIntrospector<'a> {
             composite_index,
             fn_index,
             errors_config,
-            read_only: fn_index
-                .map(|fn_index| crate::read_only::ReadOnlyAnalyzer::new(rel_index, fn_index)),
+            read_only: crate::read_only::ReadOnlyAnalyzer::new(rel_index, fn_index, diagnostics),
+            diagnostics,
         }
     }
 
@@ -128,27 +131,23 @@ impl<'a> QueryIntrospector<'a> {
             );
         }
 
-        if let Some(fn_index) = self.fn_index {
-            for target in call_graph::sql_callees(parsed) {
-                // Query files have no schema of their own; unqualified names
-                // resolve along the connection's search path.
-                let Some(callee) = fn_index.resolve(&target, None) else { continue };
-                log::debug!(
-                    "Query {} calls {}.{}; folding its errors in",
-                    query_name,
-                    callee.schema,
-                    callee.name
-                );
-                // Callee data is already transitive after `follow_calls`.
-                exceptions.extend(callee.exceptions.iter().cloned());
-                rel_deps.extend(callee.rel_deps.iter().cloned());
-            }
+        for target in call_graph::sql_callees(parsed) {
+            // Query files have no schema of their own; unqualified names
+            // resolve along the connection's search path.
+            let Some(callee) = self.fn_index.resolve(&target, None) else { continue };
+            log::debug!(
+                "Query {} calls {}.{}; folding its errors in",
+                query_name,
+                callee.schema,
+                callee.name
+            );
+            // Callee data is already transitive after `follow_calls`.
+            exceptions.extend(callee.exceptions.iter().cloned());
+            rel_deps.extend(callee.rel_deps.iter().cloned());
         }
 
         // Tables written by the triggers that fire for this query's DML.
-        if let Some(trigger_index) = self.trigger_index {
-            rel_deps.extend(trigger_rel_deps(&rel_deps, trigger_index));
-        }
+        rel_deps.extend(trigger_rel_deps(&rel_deps, self.trigger_index));
 
         let (own_exceptions, table_dependencies) = constraints_from_deps(&rel_deps, self.rel_index);
         exceptions.extend(own_exceptions);
@@ -194,7 +193,7 @@ impl<'a> QueryIntrospector<'a> {
             None => {
                 // Infer cardinality from SQL structure and database constraints
                 let analyzer =
-                    CardinalityAnalyzer::new(self.rel_index).with_fn_index(self.fn_index);
+                    CardinalityAnalyzer::new(self.rel_index).with_fn_index(Some(self.fn_index));
                 let inferred = match ast {
                     Some(ast) => analyzer.infer_parsed(&ast.protobuf),
                     None => Err(anyhow::anyhow!("SQL did not parse")),
@@ -299,7 +298,7 @@ impl<'a> QueryIntrospector<'a> {
                     for col in &mut cols {
                         if parsed.not_null_annotations.contains(&col.name) {
                             if !col.nullable {
-                                crate::annotations::warn_redundant(
+                                self.diagnostics.redundant_not_null(
                                     &format!("query {}", parsed.name),
                                     &col.name,
                                 );
@@ -341,15 +340,13 @@ impl<'a> QueryIntrospector<'a> {
             self.analyze_errors(&parsed.name, ast);
 
         // Whether a read replica can run it. Unknown counts as no.
-        let read_only = match (ast, &self.read_only) {
-            (Some(ast), Some(analyzer)) => match analyzer.blocker(ast) {
-                Some(why) => {
-                    log::debug!("Query '{}' is not read-only: {}", parsed.name, why);
-                    false
-                }
-                None => true,
-            },
-            _ => false,
+        let read_only = match ast.map(|ast| self.read_only.blocker(ast)) {
+            Some(None) => true,
+            Some(Some(why)) => {
+                log::debug!("Query '{}' is not read-only: {}", parsed.name, why);
+                false
+            }
+            None => false,
         };
 
         // No need to DEALLOCATE - Statement is dropped automatically
@@ -398,7 +395,7 @@ impl<'a> QueryIntrospector<'a> {
                 return None;
             }
             CardinalityAnalyzer::new(self.rel_index)
-                .with_fn_index(self.fn_index)
+                .with_fn_index(Some(self.fn_index))
                 .infer_parsed(&ast.protobuf)
                 .ok()
                 .map(|inference| inference.cardinality)
@@ -437,7 +434,7 @@ impl<'a> QueryIntrospector<'a> {
                 }
                 let analysis = ViewNullabilityAnalyzer::new(self.rel_index, self.view_nullability_cache)
                     .with_composite_index(self.composite_index)
-                    .with_fn_index(self.fn_index)
+                    .with_fn_index(Some(self.fn_index))
                     .analyze_parsed(&ast.protobuf)
                     .ok();
                 let info = self.determine_parameter_info(
@@ -496,7 +493,7 @@ impl<'a> QueryIntrospector<'a> {
             let line = parsed.line_number
                 + 1
                 + parsed.postgres_sql[..own[0].range.start].matches('\n').count();
-            crate::annotations::warn_redundant_cast(
+            self.diagnostics.redundant_cast(
                 &format!("query {}", parsed.name),
                 &param,
                 &own[0].type_text,
@@ -510,7 +507,7 @@ impl<'a> QueryIntrospector<'a> {
     /// read from.
     fn source_type(&self, source: crate::view_nullability::ColumnSource) -> Option<OID> {
         if source.of_function {
-            self.fn_index?.result_type(source.rel_oid, &source.column)
+            self.fn_index.result_type(source.rel_oid, &source.column)
         } else {
             self.rel_index.column_type(source.rel_oid, &source.column)
         }
@@ -523,7 +520,7 @@ impl<'a> QueryIntrospector<'a> {
             return None;
         };
         let target = call_graph::call_target(&call.funccall.as_ref()?.funcname)?;
-        self.fn_index?
+        self.fn_index
             .resolve_unique(&target)
             .filter(|f| f.is_procedure)
     }
@@ -538,7 +535,7 @@ impl<'a> QueryIntrospector<'a> {
     ) -> Option<StatementAnalysis> {
         let mut analyzer = ViewNullabilityAnalyzer::new(self.rel_index, self.view_nullability_cache)
             .with_composite_index(self.composite_index)
-            .with_fn_index(self.fn_index);
+            .with_fn_index(Some(self.fn_index));
         match analyzer.analyze_parsed(&ast.protobuf) {
             Ok(analysis) => Some(analysis),
             Err(e) => {
@@ -850,7 +847,7 @@ impl<'a> QueryIntrospector<'a> {
             let has_default = has_default && (spec.is_some() || has_column);
 
             if report && explicit_nullable && nullable {
-                crate::annotations::warn_redundant_nullable(&format!("query {query_name}"), &name);
+                self.diagnostics.redundant_nullable(&format!("query {query_name}"), &name);
             }
 
             param_info.push((name, explicit_nullable || nullable, inferred_type, has_default));
@@ -894,9 +891,7 @@ impl<'a> QueryIntrospector<'a> {
         &self,
         parse_result: &pg_query::ParseResult,
     ) -> std::collections::HashSet<usize> {
-        let Some(fn_index) = self.fn_index else {
-            return Default::default();
-        };
+        let fn_index = self.fn_index;
         // How often each parameter appears at all, and as such an argument.
         let mut occurrences: HashMap<usize, usize> = HashMap::new();
         let mut accepted: HashMap<usize, usize> = HashMap::new();
@@ -1510,7 +1505,9 @@ mod tests {
         cache: crate::view_nullability::ViewNullabilityCache,
         domains: crate::domain_index::DomainIndex,
         composites: crate::composite_index::CompositeIndex,
-        functions: Option<FunctionIndex>,
+        functions: FunctionIndex,
+        triggers: TriggerIndex,
+        diagnostics: Diagnostics,
     }
 
     impl Fixture {
@@ -1524,12 +1521,14 @@ mod tests {
                 cache: Default::default(),
                 domains: crate::domain_index::DomainIndex::empty(),
                 composites: Default::default(),
-                functions: None,
+                functions: FunctionIndex::default(),
+                triggers: TriggerIndex::default(),
+                diagnostics: Diagnostics::default(),
             }
         }
 
         fn with_functions(mut self, fns: impl IntoIterator<Item = crate::pg_fn::PgFn>) -> Self {
-            self.functions = Some(FunctionIndex::from_fns(fns));
+            self.functions = FunctionIndex::from_fns(fns);
             self
         }
 
@@ -1537,11 +1536,12 @@ mod tests {
             QueryIntrospector::new(
                 &self.rel_index,
                 &self.cache,
-                None,
+                &self.triggers,
                 &self.domains,
                 &self.composites,
-                self.functions.as_ref(),
+                &self.functions,
                 None,
+                &self.diagnostics,
             )
         }
     }

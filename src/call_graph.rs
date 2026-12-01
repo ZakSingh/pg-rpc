@@ -12,12 +12,10 @@
 //! calls nested inside any of those expressions. Dynamic SQL (`execute`) is
 //! not inspected.
 
-use jsonpath_rust::JsonPath;
-use once_cell::sync::Lazy;
+use std::sync::LazyLock;
 use pg_query::protobuf::node::Node;
 use pg_query::ParseResult;
 use regex::Regex;
-use serde_json::Value;
 use std::collections::BTreeSet;
 
 /// A function referenced by name from inside another function's body.
@@ -30,8 +28,8 @@ pub struct CallTarget {
 
 /// Leading `target :=` of a PL/pgSQL assignment, e.g. `v := `, `r.f := `,
 /// `arr[i] := `.
-static ASSIGN_PREFIX: Lazy<Regex> =
-    Lazy::new(|| Regex::new(r"^\s*[A-Za-z_][\w.]*(?:\[[^\]]*\])*\s*:=\s*").unwrap());
+static ASSIGN_PREFIX: LazyLock<Regex> =
+    LazyLock::new(|| Regex::new(r"^\s*[A-Za-z_][\w.]*(?:\[[^\]]*\])*\s*:=\s*").unwrap());
 
 /// Parse one `PLpgSQL_expr.query` string into a SQL AST.
 ///
@@ -46,26 +44,6 @@ pub fn parse_plpgsql_expr(query: &str) -> Option<ParseResult> {
     }
     let expr = ASSIGN_PREFIX.replace(query, "");
     pg_query::parse(&format!("SELECT {}", expr)).ok()
-}
-
-/// All functions called from a PL/pgSQL function body (the JSON produced by
-/// `pg_query::parse_plpgsql`).
-pub fn plpgsql_callees(fn_json: &Value) -> BTreeSet<CallTarget> {
-    let mut out = BTreeSet::new();
-    let exprs = match fn_json.query("$..PLpgSQL_expr.query") {
-        Ok(exprs) => exprs,
-        Err(e) => {
-            log::warn!("Could not walk a PL/pgSQL parse tree; its calls are not followed: {e}");
-            return out;
-        }
-    };
-    for data in exprs {
-        let Some(query) = data.as_str() else { continue };
-        if let Some(parsed) = parse_plpgsql_expr(query) {
-            out.extend(sql_callees(&parsed));
-        }
-    }
-    out
 }
 
 /// All functions called from a parsed SQL statement (or SQL-language function
@@ -135,7 +113,8 @@ mod tests {
         END
         $$;"#;
         let json = pg_query::parse_plpgsql(def).unwrap();
-        let callees = plpgsql_callees(&json);
+        let callees: BTreeSet<CallTarget> =
+            crate::constraint_analysis::extract_queries(&json, "test").iter().flat_map(sql_callees).collect();
 
         for name in [
             "helper_assign",

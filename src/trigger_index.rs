@@ -1,13 +1,12 @@
 use crate::codegen::OID;
-use crate::call_graph::{self, CallTarget};
-use crate::constraint_analysis::{extract_queries, get_rel_deps, trigger_event_for, RelDep};
-use crate::exceptions::{get_exceptions_from_deps, PgException};
+use crate::call_graph::CallTarget;
+use crate::constraint_analysis::{trigger_event_for, RelDep};
+use crate::exceptions::PgException;
 use crate::fn_index::FunctionIndex;
 use itertools::Itertools;
 use std::collections::BTreeSet;
 use crate::rel_index::RelIndex;
 use anyhow::Context;
-use pg_query::parse_plpgsql;
 use postgres::Client;
 use std::collections::HashMap;
 
@@ -60,7 +59,8 @@ pub struct Trigger {
 }
 
 /// Index of triggers organized by table OID
-#[derive(Debug, Clone)]
+/// `Default` is the empty index: nothing fires.
+#[derive(Debug, Clone, Default)]
 pub struct TriggerIndex {
     /// Maps table OID to list of triggers on that table
     triggers_by_table: HashMap<OID, Vec<Trigger>>,
@@ -107,16 +107,19 @@ impl TriggerIndex {
 
             let function_name: String = row.try_get("function_name")?;
             let function_schema: String = row.try_get("function_schema")?;
-            let function_source: String = row.try_get("function_source")?;
+            let function_definition: String = row.try_get("function_definition")?;
+            let function_language: String = row.try_get("function_language")?;
 
-            // Analyze the trigger function for exceptions. A function that
-            // cannot be analyzed still fires; say so instead of silently
-            // treating it as raising nothing.
-            let (exceptions, rel_deps, callees) = Self::analyze_trigger_function(
-                &function_source,
+            // Analyzed like any other function. One that cannot be analyzed
+            // (or is not written in PL/pgSQL) still fires; a failure says so
+            // instead of silently treating it as raising nothing.
+            let (exceptions, rel_deps, callees) = crate::pg_fn::analyze_body(
+                &function_schema,
+                &function_name,
+                &function_language,
+                &function_definition,
                 rel_index,
                 errors_config,
-                &format!("trigger function {function_schema}.{function_name}"),
             )
             .unwrap_or_else(|e| {
                 log::warn!(
@@ -267,78 +270,6 @@ impl TriggerIndex {
             .collect()
     }
 
-    /// Analyze a trigger function source code for potential exceptions
-    fn analyze_trigger_function(
-        source: &str,
-        rel_index: &RelIndex,
-        errors_config: Option<&crate::config::ErrorsConfig>,
-        scope: &str,
-    ) -> anyhow::Result<(Vec<PgException>, Vec<RelDep>, BTreeSet<CallTarget>)> {
-        // Create a mock function definition for parsing
-        let function_def = format!(
-            "CREATE OR REPLACE FUNCTION trigger_func() RETURNS TRIGGER AS $$ {} $$ LANGUAGE plpgsql;",
-            source
-        );
-
-        // Parse the function using pg_query
-        match parse_plpgsql(&function_def) {
-            Ok(parsed) => {
-                let queries = extract_queries(&parsed, scope);
-                let rel_deps = get_rel_deps(&queries, rel_index, scope);
-                let exceptions = get_exceptions_from_deps(
-                    &parsed,
-                    &rel_deps,
-                    rel_index,
-                    errors_config,
-                    scope,
-                )?;
-                let callees = call_graph::plpgsql_callees(&parsed);
-                Ok((exceptions, rel_deps, callees))
-            }
-            Err(e) => {
-                // If parsing fails, try to extract basic RAISE statements with regex
-                log::warn!(
-                    "{scope}: could not parse the PL/pgSQL body ({e}); \
-                     only its RAISE EXCEPTION statements are analyzed"
-                );
-                let exceptions = Self::extract_basic_exceptions(source)?;
-                Ok((exceptions, Vec::new(), BTreeSet::new()))
-            }
-        }
-    }
-
-    /// Fallback method to extract basic RAISE EXCEPTION statements using regex
-    fn extract_basic_exceptions(
-        source: &str,
-    ) -> anyhow::Result<Vec<PgException>> {
-        use crate::sql_state::SqlState;
-        use regex::Regex;
-
-        let mut exceptions = Vec::new();
-
-        // Pattern to match RAISE EXCEPTION statements
-        let raise_pattern = Regex::new(r"(?i)\bRAISE\s+EXCEPTION\s+([^;]+)")?;
-        let sqlstate_pattern = Regex::new(r"(?i)SQLSTATE\s+'([A-Z0-9]{5})'")?;
-
-        for cap in raise_pattern.captures_iter(source) {
-            if let Some(statement) = cap.get(1) {
-                let stmt = statement.as_str();
-
-                // Look for SQLSTATE codes
-                if let Some(sqlstate_cap) = sqlstate_pattern.captures(stmt) {
-                    if let Some(code) = sqlstate_cap.get(1) {
-                        exceptions.push(PgException::Explicit(SqlState::from_code(code.as_str())));
-                    }
-                }
-                // If no SQLSTATE found, assume default P0001
-                else if !stmt.trim().is_empty() {
-                    exceptions.push(PgException::Explicit(SqlState::default()));
-                }
-            }
-        }
-
-        Ok(exceptions)
-    }
 }
 
 /// Decode the event names the introspection query reports for a trigger.
@@ -365,35 +296,6 @@ mod tests {
     use super::*;
 
     #[test]
-    fn test_extract_basic_exceptions() {
-        let source = r#"
-            BEGIN
-                IF NEW.age < 0 THEN
-                    RAISE EXCEPTION 'Age cannot be negative';
-                END IF;
-                
-                IF NEW.email IS NULL THEN
-                    RAISE EXCEPTION SQLSTATE '23502' USING MESSAGE = 'Email is required';
-                END IF;
-            END;
-        "#;
-
-        let exceptions = TriggerIndex::extract_basic_exceptions(source).unwrap();
-        assert_eq!(exceptions.len(), 2);
-
-        // Should find one default P0001 and one explicit 23502
-        let has_default = exceptions
-            .iter()
-            .any(|e| matches!(e, PgException::Explicit(state) if state.code() == "P0001"));
-        let has_not_null = exceptions
-            .iter()
-            .any(|e| matches!(e, PgException::Explicit(state) if state.code() == "23502"));
-
-        assert!(has_default);
-        assert!(has_not_null);
-    }
-
-    #[test]
     fn events_are_decoded_and_unknown_ones_skipped() {
         let events = parse_events(
             &["INSERT".to_string(), "TRUNCATE".to_string(), "DELETE".to_string()],
@@ -401,21 +303,5 @@ mod tests {
             "public.t",
         );
         assert_eq!(events, [TriggerEvent::Insert, TriggerEvent::Delete]);
-    }
-
-    #[test]
-    fn unparsable_trigger_body_falls_back_to_raise_scan() {
-        // Not valid PL/pgSQL, but the RAISE is still found.
-        let (exceptions, rel_deps, callees) = TriggerIndex::analyze_trigger_function(
-            "BEGIN this is not plpgsql; RAISE EXCEPTION SQLSTATE 'M0001' USING MESSAGE = 'x'; END",
-            &RelIndex::default(),
-            None,
-            "trigger function public.broken",
-        )
-        .unwrap();
-        assert!(exceptions
-            .iter()
-            .any(|e| matches!(e, PgException::Explicit(s) if s.code() == "M0001")));
-        assert!(rel_deps.is_empty() && callees.is_empty());
     }
 }

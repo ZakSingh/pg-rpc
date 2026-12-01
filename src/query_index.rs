@@ -36,11 +36,12 @@ impl QueryIndex {
         rel_index: &RelIndex,
         view_nullability_cache: &crate::view_nullability::ViewNullabilityCache,
         config: &QueriesConfig,
-        trigger_index: Option<&TriggerIndex>,
+        trigger_index: &TriggerIndex,
         domain_index: &crate::domain_index::DomainIndex,
         composite_index: &crate::composite_index::CompositeIndex,
-        fn_index: Option<&crate::fn_index::FunctionIndex>,
+        fn_index: &crate::fn_index::FunctionIndex,
         errors_config: Option<&crate::config::ErrorsConfig>,
+        diagnostics: &crate::diagnostics::Diagnostics,
     ) -> Result<Self> {
         let parser = SqlParser::new();
 
@@ -56,6 +57,7 @@ impl QueryIndex {
             composite_index,
             fn_index,
             errors_config,
+            diagnostics,
         );
 
         // Introspect queries in parallel using rayon with thread-local DB connections

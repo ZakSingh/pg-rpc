@@ -74,8 +74,19 @@ fn each_object_gets_a_file_and_removed_ones_lose_theirs() {
             .modified()
             .unwrap();
 
+        // A module left by an earlier run (a schema since dropped) goes, with
+        // its units; a file that only sits next to the output stays.
+        std::fs::create_dir(generated.join("gone")).unwrap();
+        std::fs::write(generated.join("gone.rs"), "#![allow(dead_code)]\ninclude!(\"gone/thing.rs\");\n").unwrap();
+        std::fs::write(generated.join("gone/thing.rs"), "pub struct Thing;\n").unwrap();
+        std::fs::write(generated.join("mine.rs"), "pub struct Mine;\n").unwrap();
+
         let without_rename = MAIN_QUERIES.split("-- name: rename_gadget").next().unwrap();
         generate(project.path(), conn_string, without_rename);
+
+        assert!(!generated.join("gone.rs").exists());
+        assert!(!generated.join("gone").exists());
+        assert!(generated.join("mine.rs").exists());
 
         assert!(!generated.join("queries/rename_gadget.rs").exists());
         assert!(generated.join("queries/notes.txt").exists());

@@ -1,160 +1,29 @@
 use crate::codegen::OID;
-use crate::config::ErrorsConfig;
-use crate::db::{
-    check_schema_composites, composite_type_oids, load_schema_composites, SchemaComposite,
-};
-use crate::ident::{sql_to_rs_ident, CaseType};
-use crate::ty_index::TypeIndex;
+use crate::payload::{payload_struct, PayloadIndex};
+use crate::pg_type::PgType;
 use heck::ToPascalCase;
-use postgres::Client;
 use proc_macro2::TokenStream;
 use quote::{format_ident, quote};
-use std::collections::{BTreeMap, BTreeSet};
-use std::ops::{Deref, DerefMut};
+use std::collections::BTreeMap;
 
-/// The composite types of the errors schema, keyed (and therefore iterated,
-/// and emitted) by name.
-#[derive(Debug, Default)]
-pub struct ErrorTypeIndex(BTreeMap<String, SchemaComposite>);
-
-impl Deref for ErrorTypeIndex {
-    type Target = BTreeMap<String, SchemaComposite>;
-
-    fn deref(&self) -> &Self::Target {
-        &self.0
-    }
-}
-
-impl DerefMut for ErrorTypeIndex {
-    fn deref_mut(&mut self) -> &mut Self::Target {
-        &mut self.0
-    }
-}
-
-impl ErrorTypeIndex {
-    /// Construct the error type index by introspecting the configured errors schema
-    pub fn new(db: &mut Client, errors_config: &ErrorsConfig) -> anyhow::Result<Self> {
-        let types = load_schema_composites(db, &errors_config.schema)?;
-        check_schema_composites(&types, &errors_config.schema, true)?;
-        Ok(Self::from_types(types))
-    }
-
-    fn from_types(types: impl IntoIterator<Item = SchemaComposite>) -> Self {
-        Self(types.into_iter().map(|t| (t.name.clone(), t)).collect())
-    }
-}
-
-/// Collect OIDs of all types referenced by error types
-pub fn collect_error_type_oids(
-    db: &mut Client,
-    errors_config: &ErrorsConfig,
-) -> anyhow::Result<Vec<OID>> {
-    Ok(composite_type_oids(&load_schema_composites(
-        db,
-        &errors_config.schema,
-    )?))
-}
-
-/// Generate error payload struct definitions.
-///
-/// Returns the structs and the set of schema modules their field types live
-/// in, so the caller can emit `use super::<schema>;` for them.
+/// One struct per error type, named after it.
 pub fn generate_error_payload_structs(
-    error_index: &ErrorTypeIndex,
-    ty_index: &TypeIndex,
-    config: &crate::config::Config,
-) -> (TokenStream, BTreeSet<String>) {
-    error_payload_structs(error_index, ty_index.deref(), config)
-}
-
-fn error_payload_structs(
-    error_index: &ErrorTypeIndex,
-    types: &BTreeMap<OID, crate::pg_type::PgType>,
-    config: &crate::config::Config,
-) -> (TokenStream, BTreeSet<String>) {
-    let mut structs = Vec::new();
-    let mut referenced_schemas = BTreeSet::new();
-
-    // Get the error schema from config
-    let error_schema = config
-        .errors
-        .as_ref()
-        .map(|ec| ec.schema.as_str())
-        .unwrap_or("errors");
-
-    for error_type in error_index.values() {
-        let struct_name = format_ident!("{}", error_type.name.to_pascal_case());
-
-        let fields: Vec<TokenStream> = error_type
-            .fields
-            .iter()
-            .map(|field| {
-                let field_name = sql_to_rs_ident(&field.name, CaseType::Snake);
-                let pg_name = &field.name;
-                // A *reference* to the field's Rust type (`i32`, `String`,
-                // `super::api::Thing`), not its definition.
-                let base_field_type = match types.get(&field.type_oid) {
-                    Some(pg_type) => {
-                        let (tokens, schemas) = pg_type.to_rust_ident_with_schemas(types);
-                        referenced_schemas.extend(schemas);
-                        tokens
-                    }
-                    None => {
-                        log::warn!(
-                            "Error type {}.{}: field `{}` has type {} which was not introspected; \
-                             generating it as serde_json::Value",
-                            error_schema,
-                            error_type.name,
-                            field.name,
-                            field.postgres_type
-                        );
-                        quote! { serde_json::Value }
-                    }
-                };
-
-                // Same rule as task payloads and other composites: nullable
-                // unless annotated `@pgrpc_not_null`.
-                let (field_type, serde_attr) = if error_type.is_nullable(field) {
-                    (
-                        quote! { Option<#base_field_type> },
-                        quote! { #[serde(rename = #pg_name, default)] },
-                    )
-                } else {
-                    (base_field_type, quote! { #[serde(rename = #pg_name)] })
-                };
-
-                let doc = field.comment.as_ref().map(|comment| {
-                    quote! { #[doc = #comment] }
-                });
-
-                quote! {
-                    #doc
-                    #serde_attr
-                    pub #field_name: #field_type
-                }
-            })
-            .collect();
-
-        structs.push(quote! {
-            #[derive(Debug, Clone, serde::Deserialize, serde::Serialize)]
-            pub struct #struct_name {
-                #(#fields),*
-            }
-        });
-    }
-
-    (
-        quote! {
-            #(#structs)*
-        },
-        referenced_schemas,
-    )
+    error_index: &PayloadIndex,
+    types: &BTreeMap<OID, PgType>,
+) -> TokenStream {
+    error_index
+        .values()
+        .map(|error_type| {
+            let struct_name = format_ident!("{}", error_type.name.to_pascal_case());
+            payload_struct(error_type, error_index.schema(), &struct_name, types)
+        })
+        .collect()
 }
 
 /// `custom_error_message(type_name)`: the `@pgrpc_message` / `@pgrpc_field`
 /// from a payload type's comment, keyed by the JSON `type` name the raise
 /// helper emits. Lets `user_message()` cover typed errors with no Rust arm.
-pub fn generate_custom_error_message_lookup(error_index: &ErrorTypeIndex) -> TokenStream {
+pub fn generate_custom_error_message_lookup(error_index: &PayloadIndex) -> TokenStream {
     let arms = error_index.values().filter_map(|error_type| {
         let annotations = crate::annotations::Annotations::of(error_type.comment.as_deref());
         let message = annotations.message?;
@@ -179,7 +48,7 @@ pub fn generate_custom_error_message_lookup(error_index: &ErrorTypeIndex) -> Tok
 }
 
 /// Generate an enum of all error types for pattern matching
-pub fn generate_error_type_enum(error_index: &ErrorTypeIndex) -> TokenStream {
+pub fn generate_error_type_enum(error_index: &PayloadIndex) -> TokenStream {
     if error_index.is_empty() {
         return quote! {};
     }
@@ -248,9 +117,7 @@ pub fn generate_error_type_enum(error_index: &ErrorTypeIndex) -> TokenStream {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::config::Config;
     use crate::db::test_support::{composite, field};
-    use crate::pg_type::PgType;
 
     const TEXT: OID = 25;
     const INT4: OID = 23;
@@ -259,25 +126,15 @@ mod tests {
         BTreeMap::from([(TEXT, PgType::Text), (INT4, PgType::Int32)])
     }
 
-    fn config() -> Config {
-        Config {
-            errors: Some(ErrorsConfig {
-                schema: "errors".to_string(),
-                raise_function: "core.raise_error".to_string(),
-            }),
-            ..Default::default()
-        }
-    }
-
     /// Token text with all whitespace removed, so assertions do not depend on
     /// how `quote` spaces tokens.
     fn squash(tokens: &TokenStream) -> String {
         tokens.to_string().split_whitespace().collect()
     }
 
-    fn index() -> ErrorTypeIndex {
+    fn index() -> PayloadIndex {
         // Deliberately not in name order.
-        ErrorTypeIndex::from_types([
+        PayloadIndex::from_types("errors", [
             composite(
                 "zebra_error",
                 3,
@@ -301,8 +158,7 @@ mod tests {
     #[test]
     fn output_is_in_name_order() {
         let index = index();
-        let (structs, _) = error_payload_structs(&index, &types(), &config());
-        let structs = squash(&structs);
+        let structs = squash(&generate_error_payload_structs(&index, &types()));
         let enum_tokens = squash(&generate_error_type_enum(&index));
 
         let positions = |haystack: &str, needles: [&str; 4]| -> Vec<usize> {
@@ -339,8 +195,7 @@ mod tests {
 
     #[test]
     fn not_null_annotations_remove_the_option() {
-        let (structs, _) = error_payload_structs(&index(), &types(), &config());
-        let structs = squash(&structs);
+        let structs = squash(&generate_error_payload_structs(&index(), &types()));
 
         // Field-level annotation.
         assert!(structs.contains(r#"#[serde(rename="resource")]pubresource:String"#), "{structs}");
@@ -361,8 +216,7 @@ mod tests {
 
     #[test]
     fn zero_field_and_unknown_type_fields_still_generate() {
-        let (structs, _) = error_payload_structs(&index(), &types(), &config());
-        let structs = squash(&structs);
+        let structs = squash(&generate_error_payload_structs(&index(), &types()));
         assert!(structs.contains("pubstructEmptyError{}"), "{structs}");
         assert!(structs.contains("pubblob:Option<serde_json::Value>"), "{structs}");
     }
@@ -393,12 +247,12 @@ mod tests {
 
     #[test]
     fn empty_index_generates_no_enum() {
-        assert!(generate_error_type_enum(&ErrorTypeIndex::default()).is_empty());
+        assert!(generate_error_type_enum(&PayloadIndex::default()).is_empty());
     }
 
     #[test]
     fn message_lookup_is_in_name_order() {
-        let index = ErrorTypeIndex::from_types([
+        let index = PayloadIndex::from_types("errors", [
             composite("b_error", 2, Some("@pgrpc_message Second"), vec![]),
             composite("a_error", 1, Some("@pgrpc_field(email)\n@pgrpc_message First"), vec![]),
             composite("no_message", 3, None, vec![]),

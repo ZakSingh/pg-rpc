@@ -36,10 +36,12 @@ trigger_functions as (
     -- Get function details for trigger functions
     select p.oid as function_oid,
            p.proname as function_name,
-           p.prosrc as function_source,
+           pg_get_functiondef(p.oid) as function_definition,
+           l.lanname as function_language,
            n.nspname as function_schema
     from pg_proc p
     join pg_namespace n on n.oid = p.pronamespace
+    join pg_language l on l.oid = p.prolang
     where p.prorettype = (select oid from pg_type where typname = 'trigger')
 )
 select ut.schema_name,
@@ -50,7 +52,8 @@ select ut.schema_name,
        td.events,
        tf.function_name,
        tf.function_schema,
-       tf.function_source
+       tf.function_definition,
+       tf.function_language
 from user_tables ut
 join trigger_details td on td.table_oid = ut.table_oid
 join trigger_functions tf on tf.function_oid = td.function_oid

@@ -186,13 +186,10 @@ fn queries_are_values_behind_one_trait() {
             select 'a struct named like a type the generated code uses'::text;
         "});
 
-        let project = generate_project(conn_string, |b| b.queries_config(queries));
+        let (project, diagnostics) =
+            crate::integration::compile_helpers::create_test_cargo_project_reporting(conn_string, |b| b.queries_config(queries));
 
-        let hints: Vec<String> = pgrpc::read_only::stable_hints()
-            .into_iter()
-            .filter(|name| name.starts_with("q.peek"))
-            .collect();
-        assert_eq!(hints, ["q.peek", "q.peek_deep"]);
+        assert_eq!(diagnostics.stable_hints(), ["q.peek", "q.peek_deep"]);
 
         run_binary(
             &project,
@@ -327,12 +324,10 @@ fn errors_are_classified_once_and_narrowed_per_query() {
             select id from k.second order by id limit :n::int;
         "});
 
-        let project = generate_project(conn_string, |b| b.queries_config(queries));
+        let (project, diagnostics) =
+            crate::integration::compile_helpers::create_test_cargo_project_reporting(conn_string, |b| b.queries_config(queries));
 
-        let reported: Vec<(String, String, String)> = pgrpc::annotations::redundant_casts()
-            .into_iter()
-            .filter(|(owner, _, _)| owner.starts_with("query cast_"))
-            .collect();
+        let reported = diagnostics.redundant_casts();
         let cast = |owner: &str, param: &str| {
             (format!("query {owner}"), param.to_string(), "int".to_string())
         };

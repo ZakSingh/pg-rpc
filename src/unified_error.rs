@@ -708,34 +708,14 @@ pub fn generate_unified_error(
         });
     }
 
-    // Add custom SQL state exceptions from config
-    let mut config_variants = BTreeSet::new();
-    for description in config.exceptions.values() {
-        let variant_name = sql_to_rs_ident(description, Pascal);
-        if config_variants.insert(variant_name.to_string()) {
-            error_variants.push(quote! {
-                #[error(#description)]
-                #variant_name(#[source] tokio_postgres::error::DbError)
-            });
-        }
-    }
-
-    // Add any custom SQL state exceptions not already covered by config
-    let mut additional_custom_variants = BTreeSet::new();
-    for exception in custom_exceptions {
-        if let PgException::Explicit(sql_state) = exception {
-            let sql_code = sql_state.code();
-            // Skip if already handled by config
-            if !config.exceptions.contains_key(sql_code) {
-                let variant_name = exception.rs_name(config);
-                if additional_custom_variants.insert(variant_name.to_string()) {
-                    error_variants.push(quote! {
-                        #[error("SQL state {}", #sql_code)]
-                        #variant_name(#[source] tokio_postgres::error::DbError)
-                    });
-                }
-            }
-        }
+    // The SQLSTATEs named in the config, then any other a function raises.
+    let sql_state_variants = sql_state_variants(custom_exceptions, config);
+    for variant in &sql_state_variants {
+        let (variant_name, message) = (&variant.name, &variant.message);
+        error_variants.push(quote! {
+            #message
+            #variant_name(#[source] tokio_postgres::error::DbError)
+        });
     }
 
     // Add custom error variant if errors config is present
@@ -772,25 +752,18 @@ pub fn generate_unified_error(
         }
     };
 
-    let as_db_error_impl = generate_as_db_error_impl(table_constraints, custom_exceptions, config);
+    let as_db_error_impl =
+        generate_as_db_error_impl(table_constraints, &sql_state_variants, config);
 
     // SQLSTATE -> variant, for every code that has one. Codes sharing a
     // description share the variant.
-    let mut sql_state_arms = Vec::new();
-    for (code, description) in &config.exceptions {
-        let variant_name = sql_to_rs_ident(description, Pascal);
-        sql_state_arms.push(quote! { #code => PgRpcError::#variant_name });
-    }
-    let mut handled_codes = BTreeSet::new();
-    for exception in custom_exceptions {
-        if let PgException::Explicit(sql_state) = exception {
-            let code = sql_state.code();
-            if !config.exceptions.contains_key(code) && handled_codes.insert(code.to_string()) {
-                let variant_name = exception.rs_name(config);
-                sql_state_arms.push(quote! { #code => PgRpcError::#variant_name });
-            }
-        }
-    }
+    let sql_state_arms: Vec<TokenStream> = sql_state_variants
+        .iter()
+        .flat_map(|variant| {
+            let variant_name = &variant.name;
+            variant.codes.iter().map(move |code| quote! { #code => PgRpcError::#variant_name })
+        })
+        .collect();
     // Typed errors are identified by the JSON hint, not the SQLSTATE, so they
     // lead: a typed error raised with a mapped SQLSTATE is still the typed
     // error. Then constraints, then SQLSTATE codes (which also take an
@@ -852,11 +825,51 @@ pub fn generate_unified_error(
     }
 }
 
+/// A `PgRpcError` variant for one or more SQLSTATEs.
+struct SqlStateVariant {
+    name: TokenStream,
+    /// Its `#[error(...)]` attribute.
+    message: TokenStream,
+    /// The SQLSTATEs classified as it.
+    codes: Vec<String>,
+}
+
+/// The SQLSTATE variants of `PgRpcError`, in the order they are declared:
+/// one per description in the config (codes configured with one description
+/// share the variant), then one per other SQLSTATE a function raises.
+fn sql_state_variants(
+    custom_exceptions: &BTreeSet<PgException>,
+    config: &Config,
+) -> Vec<SqlStateVariant> {
+    let mut variants: Vec<SqlStateVariant> = Vec::new();
+    let mut add = |name: TokenStream, message: TokenStream, code: &str| {
+        let key = name.to_string();
+        match variants.iter_mut().find(|v| v.name.to_string() == key) {
+            Some(variant) => variant.codes.push(code.to_string()),
+            None => variants.push(SqlStateVariant { name, message, codes: vec![code.to_string()] }),
+        }
+    };
+    for (code, description) in &config.exceptions {
+        let name = sql_to_rs_ident(description, Pascal);
+        add(quote! { #name }, quote! { #[error(#description)] }, code);
+    }
+    for exception in custom_exceptions {
+        if let PgException::Explicit(sql_state) = exception {
+            let code = sql_state.code();
+            if !config.exceptions.contains_key(code) {
+                let name = exception.rs_name(config);
+                add(quote! { #name }, quote! { #[error("SQL state {}", #code)] }, code);
+            }
+        }
+    }
+    variants
+}
+
 /// Implementation of AsDbError for PgRpcError
 /// This allows all error types to use the helper methods via PgRpcErrorExt
-pub fn generate_as_db_error_impl(
+fn generate_as_db_error_impl(
     table_constraints: &BTreeMap<PgId, Vec<Constraint>>,
-    custom_exceptions: &BTreeSet<PgException>,
+    sql_state_variants: &[SqlStateVariant],
     config: &Config,
 ) -> TokenStream {
     // Collect all constraint variant arms
@@ -868,29 +881,10 @@ pub fn generate_as_db_error_impl(
         })
         .collect();
 
-    // Collect all custom exception variant names for arms that return None
-    let mut custom_variant_names = Vec::new();
-
-    // Custom exceptions from config
-    for description in config.exceptions.values() {
-        let variant_name = sql_to_rs_ident(description, Pascal);
-        custom_variant_names.push(variant_name);
-    }
-
-    // Additional custom exceptions not in config
-    for exception in custom_exceptions {
-        if let PgException::Explicit(sql_state) = exception {
-            let code = sql_state.code();
-            if !config.exceptions.contains_key(code) {
-                let variant_name = exception.rs_name(config);
-                custom_variant_names.push(variant_name);
-            }
-        }
-    }
-
-    let mut custom_arms: Vec<TokenStream> = custom_variant_names
+    let mut custom_arms: Vec<TokenStream> = sql_state_variants
         .iter()
-        .map(|variant_name| {
+        .map(|variant| {
+            let variant_name = &variant.name;
             quote! { PgRpcError::#variant_name(db_error) => Some(db_error) }
         })
         .collect();
@@ -1175,6 +1169,9 @@ mod tests {
         assert!(code.contains(r#""P0001"=>PgRpcError::AppError,"#), "{code}");
         assert!(code.contains(r#""M0001"=>PgRpcError::AppError,"#), "{code}");
         assert!(code.contains(r#""P0002"=>PgRpcError::NoDataFound,"#), "{code}");
+        // The shared variant is still one variant, matched once.
+        assert_eq!(code.matches("AppError(#[source]").count(), 1, "{code}");
+        assert_eq!(code.matches("PgRpcError::AppError(db_error)=>Some(db_error)").count(), 1, "{code}");
         assert!(code.contains(r#"(Some("a"),Some("item"),Some("positive"))=>Some(|db_error|PgRpcError::ItemConstraint"#));
     }
 

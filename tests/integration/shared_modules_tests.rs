@@ -45,12 +45,8 @@ fn tsvector_is_one_type_across_schemas_and_queries() {
     let shown = queries::Shown { vector: &made }.exec(&client).await.expect("shown").expect("text");
     assert_eq!(shown, "'cat':2 'fat':1");
 
-    // The paths that existed when each schema had its own copy still resolve,
-    // and all name the shared type.
+    // It is the one shared type.
     let _: &test_project::generated::tsvector::TsVector = &made;
-    // (`ta` holds nothing but a function, so it has no module: a schema
-    // module exists for the schema's types.)
-    let _: &tb::tsvector::TsVector = &made;
 
     // Query rows and composite rows carry it too, and serialize their dates
     // through the shared codecs.

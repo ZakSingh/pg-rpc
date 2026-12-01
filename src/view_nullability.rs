@@ -1,4 +1,5 @@
 use crate::ast::{self, first_stmt, string_value};
+use crate::builtins::{self, builtin_function_rule, builtin_name, FnRule};
 use crate::codegen::OID;
 use crate::composite_index::{CompositeIndex, ResolvedAttr};
 use crate::fn_index::FunctionIndex;
@@ -145,6 +146,154 @@ impl ViewNullabilityCache {
         self.by_oid.is_empty()
     }
 
+    /// Analyze every view in the database, each after the views it reads.
+    pub fn build(
+        db: &mut postgres::Client,
+        rel_index: &RelIndex,
+        composite_index: &CompositeIndex,
+    ) -> anyhow::Result<Self> {
+        use petgraph::algo::toposort;
+        use petgraph::graph::{DiGraph, NodeIndex};
+        use std::collections::BTreeMap;
+
+        log::info!("Building view nullability cache");
+
+        // Query all views from the database
+        let view_query = r#"
+            SELECT
+                n.nspname as schema,
+                c.relname as view_name,
+                pg_get_viewdef(c.oid) as view_definition,
+                array_agg(a.attname ORDER BY a.attnum) as column_names,
+                c.oid as oid
+            FROM pg_class c
+            JOIN pg_namespace n ON c.relnamespace = n.oid
+            JOIN pg_attribute a ON a.attrelid = c.oid AND a.attnum > 0 AND NOT a.attisdropped
+            WHERE c.relkind IN ('v', 'm')
+            GROUP BY n.nspname, c.relname, c.oid
+        "#;
+
+        let rows = db.query(view_query, &[])?;
+
+        // Collect all views. Ordered so that graph construction — and therefore
+        // the topological sort's tie-breaking — is the same on every run.
+        let mut views: BTreeMap<(String, String), (String, Vec<String>)> = BTreeMap::new();
+        // The cache and the dependency extraction identify a view by relation OID.
+        let mut view_oids: HashMap<(String, String), u32> = HashMap::new();
+        let mut views_by_oid: HashMap<u32, (String, String)> = HashMap::new();
+
+        for row in rows {
+            let schema: String = row.get(0);
+            let view_name: String = row.get(1);
+            let view_def: String = row.get(2);
+            let column_names: Vec<String> = row.get(3);
+
+            let oid: u32 = row.get(4);
+
+            let view_key = (schema, view_name);
+            view_oids.insert(view_key.clone(), oid);
+            views_by_oid.insert(oid, view_key.clone());
+            views.insert(view_key, (view_def, column_names));
+        }
+
+        log::info!("Found {} views to analyze", views.len());
+
+        if views.is_empty() {
+            return Ok(Self::new());
+        }
+
+        // Build dependency graph
+        let mut graph = DiGraph::new();
+        let mut node_map: HashMap<(String, String), NodeIndex> = HashMap::new();
+        let mut node_to_view: HashMap<NodeIndex, (String, String)> = HashMap::new();
+
+        // Add nodes
+        for view_key in views.keys() {
+            let node = graph.add_node(view_key.clone());
+            node_map.insert(view_key.clone(), node);
+            node_to_view.insert(node, view_key.clone());
+        }
+
+        // Add edges based on dependencies
+        for (view_key, (view_def, _columns)) in &views {
+            // Extract dependencies, but only consider views we're actually analyzing
+            if let Ok(raw_deps) = view_dependencies(rel_index, view_def) {
+                // Filter to only include views that exist in our set
+                let deps: HashSet<_> = raw_deps
+                    .into_iter()
+                    .filter_map(|dep| views_by_oid.get(&dep).cloned())
+                    .collect();
+
+                log::debug!("View {:?} depends on: {:?}", view_key, deps);
+
+                let from_node = node_map[view_key];
+                for dep in deps {
+                    if let Some(&to_node) = node_map.get(&dep) {
+                        // Add edge from dependency TO dependent (reversed for topological sort)
+                        graph.add_edge(to_node, from_node, ());
+                    }
+                }
+            }
+        }
+
+        // Perform topological sort
+        let sorted_nodes = match toposort(&graph, None) {
+            Ok(nodes) => nodes,
+            Err(_) => {
+                log::warn!("Circular dependency detected in views, falling back to name-ordered analysis");
+                let mut nodes: Vec<NodeIndex> = node_to_view.keys().cloned().collect();
+                nodes.sort_by(|a, b| node_to_view[a].cmp(&node_to_view[b]));
+                nodes
+            }
+        };
+
+        // Analyze views in topological order
+        let mut nullability_cache = Self::new();
+
+        for node in sorted_nodes {
+            if let Some(view_key) = node_to_view.get(&node) {
+                if let Some((view_def, column_names)) = views.get(view_key) {
+                    log::info!("Analyzing view {:?} in topological order", view_key);
+
+                    let mut analyzer =
+                        ViewNullabilityAnalyzer::new(rel_index, &nullability_cache)
+                            .with_composite_index(composite_index);
+
+                    match analyzer.analyze_view(view_def, column_names) {
+                        Ok(nullability_map) => {
+                            log::info!(
+                                "View nullability analysis results for {:?}: {:?}",
+                                view_key,
+                                nullability_map
+                            );
+
+                            // Store in cache for dependent views
+                            nullability_cache.insert(
+                                view_oids[view_key],
+                                &view_key.0,
+                                &view_key.1,
+                                nullability_map,
+                            );
+                        }
+                        Err(e) => {
+                            log::warn!(
+                                "Failed to analyze view nullability for {:?}: {}",
+                                view_key,
+                                e
+                            );
+                        }
+                    }
+                }
+            }
+        }
+
+        log::info!(
+            "Built view nullability cache with {} entries",
+            nullability_cache.len()
+        );
+
+        Ok(nullability_cache)
+    }
 }
 
 /// Columns of a relation that has no catalog entry: a CTE, a FROM-clause
@@ -490,129 +639,6 @@ fn predicate_implies(
     }
 }
 
-/// The name of a function call, if the call can be taken to mean the builtin
-/// of that name: unqualified, or qualified with `pg_catalog` (which is how
-/// the parser spells SQL-syntax calls such as `EXTRACT(…)`). A call qualified
-/// with any other schema is a user function that merely shares the name.
-fn builtin_function_name(func: &protobuf::FuncCall) -> Option<&str> {
-    match func.funcname.as_slice() {
-        [name] => string_value(name),
-        [schema, name] if string_value(schema) == Some("pg_catalog") => string_value(name),
-        _ => None,
-    }
-}
-
-/// How a builtin function's result nullability follows from its arguments.
-#[derive(Debug, Clone, Copy, PartialEq)]
-enum FnRule {
-    /// Never returns NULL, whatever the arguments.
-    NeverNull,
-    /// Returns NULL only if an argument is NULL.
-    Strict,
-    /// Returns NULL only if one of the first N arguments is NULL.
-    StrictPrefix(usize),
-    /// Can return NULL for non-NULL arguments.
-    Nullable,
-}
-
-/// Nullability rule for the builtin scalar, aggregate and window functions we
-/// know. Nothing in this table returns a set, which
-/// [`ViewNullabilityAnalyzer::is_srf_free`] relies on.
-fn builtin_function_rule(name: &str) -> Option<FnRule> {
-    use FnRule::*;
-    Some(match name {
-        // Aggregates that always return a value.
-        "count" => NeverNull,
-
-        // Window functions in the ranking/numbering family are NOT NULL
-        // regardless of the PARTITION BY / ORDER BY contents. (`lag`/`lead`/
-        // `first_value`/`last_value`/`nth_value` are not listed: they return
-        // whatever the underlying expression yields, and NULL at the
-        // partition edges.)
-        "row_number" | "rank" | "dense_rank" | "percent_rank" | "cume_dist" => NeverNull,
-        // `ntile(NULL)` is NULL.
-        "ntile" => Strict,
-
-        // Aggregates that return NULL over empty (or all-NULL) input.
-        "sum" | "avg" | "min" | "max" | "stddev" | "stddev_samp" | "stddev_pop" | "variance"
-        | "var_samp" | "var_pop" | "bool_and" | "bool_or" | "every" | "array_agg"
-        | "string_agg" | "json_agg" | "jsonb_agg" | "json_object_agg" | "jsonb_object_agg" => {
-            Nullable
-        }
-
-        // Strict string functions: NULL in any arg → NULL out.
-        "lower" | "upper" | "initcap" | "trim" | "ltrim" | "rtrim" | "btrim" | "substr"
-        | "replace" | "translate" | "repeat" | "reverse" | "lpad" | "rpad" | "left" | "right"
-        | "split_part" | "position" | "strpos" | "ascii" | "chr" | "md5" | "encode"
-        | "decode" | "to_hex" | "quote_ident" | "quote_literal" | "quote_nullable"
-        | "regexp_replace" | "regexp_split_to_array" | "starts_with" => Strict,
-
-        // NULL when the pattern does not match. `substring` has a positional
-        // form that is strict; see `is_function_nullable`.
-        "regexp_match" | "substring" => Nullable,
-
-        // Strict length/size functions.
-        "length" | "char_length" | "character_length" | "bit_length" | "octet_length" => Strict,
-
-        // `concat` skips NULL arguments and always returns a string (empty
-        // when every arg is NULL).
-        "concat" => NeverNull,
-        // `concat_ws(sep, …)` is NULL for a NULL separator; `format(fmt, …)`
-        // for a NULL format string. Their other arguments may be NULL.
-        "concat_ws" | "format" => StrictPrefix(1),
-
-        // Strict mathematical functions.
-        "abs" | "ceil" | "ceiling" | "floor" | "round" | "trunc" | "sign" | "mod" | "power"
-        | "sqrt" | "cbrt" | "exp" | "ln" | "log" | "log10" | "div" | "gcd" | "lcm" | "sin"
-        | "cos" | "tan" | "asin" | "acos" | "atan" | "atan2" | "sinh" | "cosh" | "tanh"
-        | "degrees" | "radians" => Strict,
-
-        // Math constants / non-deterministic but never-NULL.
-        "pi" | "random" => NeverNull,
-
-        // Clock functions. (`CURRENT_TIMESTAMP` and friends are not function
-        // calls in the parse tree; see the `SqlvalueFunction` arm.)
-        "now" | "clock_timestamp" | "statement_timestamp" | "transaction_timestamp"
-        | "timeofday" => NeverNull,
-
-        // Strict date/time functions.
-        "date_part" | "extract" | "date_trunc" | "age" | "to_char" | "to_date"
-        | "to_timestamp" | "to_number" | "make_date" | "make_time" | "make_timestamp"
-        | "make_timestamptz" | "make_interval" | "justify_days" | "justify_hours"
-        | "justify_interval" | "isfinite" => Strict,
-
-        // Array introspection functions return NULL for empty arrays or
-        // out-of-bounds dimensions.
-        "array_length" | "array_upper" | "array_lower" | "array_ndims" | "array_dims"
-        | "array_position" => Nullable,
-
-        // Array functions that return NULL only for NULL input.
-        "cardinality" | "array_positions" | "array_remove" | "array_replace"
-        | "array_append" | "array_prepend" | "array_cat" => Strict,
-
-        // `array_to_string(array, delimiter [, null_string])` is NULL for a
-        // NULL array or delimiter; `null_string` may be NULL.
-        "array_to_string" => StrictPrefix(2),
-
-        // JSON builders encode NULL arguments as JSON `null`.
-        "json_build_object" | "jsonb_build_object" | "json_build_array"
-        | "jsonb_build_array" => NeverNull,
-
-        // Strict JSON functions.
-        "json_object" | "jsonb_object" | "row_to_json" | "to_json" | "to_jsonb"
-        | "array_to_json" | "jsonb_set" | "jsonb_insert" | "jsonb_strip_nulls"
-        | "json_strip_nulls" | "jsonb_typeof" | "json_typeof" | "jsonb_array_length"
-        | "json_array_length" | "jsonb_pretty" => Strict,
-
-        // UUID generation: never NULL.
-        "gen_random_uuid" | "uuid_generate_v1" | "uuid_generate_v1mc" | "uuid_generate_v4" => {
-            NeverNull
-        }
-
-        _ => return None,
-    })
-}
-
 /// True iff the join's right side is a subquery that returns exactly one row
 /// whatever the data (every output is an aggregate, with no GROUP BY, HAVING,
 /// set operation, LIMIT or OFFSET) and the join condition is the constant
@@ -654,8 +680,8 @@ fn joins_exactly_one_row(join: &protobuf::JoinExpr) -> bool {
 /// query whose only target is one, with no GROUP BY / HAVING, returns exactly
 /// one row — `(SELECT count(*) FROM t)`, `(SELECT max(x) FROM t)`.
 ///
-/// We deliberately keep the allowlist small and well-known. Aggregates outside
-/// this list fall through to the conservative "could return zero rows" path.
+/// Aggregates we don't know by name fall through to the conservative "could
+/// return zero rows" path.
 fn is_aggregate_call(node: &protobuf::Node) -> bool {
     let func = match node.node.as_ref() {
         Some(N::FuncCall(f)) => f,
@@ -670,29 +696,7 @@ fn is_aggregate_call(node: &protobuf::Node) -> bool {
     if func.over.is_some() {
         return false;
     }
-    matches!(
-        builtin_function_name(func),
-        Some(
-            "count"
-                | "sum"
-                | "avg"
-                | "min"
-                | "max"
-                | "stddev"
-                | "stddev_samp"
-                | "stddev_pop"
-                | "variance"
-                | "var_samp"
-                | "var_pop"
-                | "array_agg"
-                | "string_agg"
-                | "json_agg"
-                | "jsonb_agg"
-                | "bool_and"
-                | "bool_or"
-                | "every"
-        )
-    )
+    builtin_name(&func.funcname).is_some_and(builtins::is_aggregate)
 }
 
 /// The call inside one entry of `RangeFunction.functions`, and whether the
@@ -722,7 +726,7 @@ fn range_function_call(node: &protobuf::Node) -> (Option<&protobuf::FuncCall>, b
 fn builtin_srf_columns(
     func: &protobuf::FuncCall,
 ) -> Option<Vec<(Option<&'static str>, ColumnNullability)>> {
-    Some(match builtin_function_name(func)? {
+    Some(match builtin_name(&func.funcname)? {
         // Every generated element is non-null by construction.
         "generate_series" => vec![(None, NOT_NULL)],
         // `unnest` propagates whatever NULLs were in the array. In FROM it
@@ -775,54 +779,6 @@ impl<'a> ViewNullabilityAnalyzer<'a> {
     pub fn with_composite_index(mut self, composite_index: &'a CompositeIndex) -> Self {
         self.composite_index = Some(composite_index);
         self
-    }
-
-    /// The views a view definition reads — the ones it must be analyzed
-    /// *after* — by relation OID.
-    ///
-    /// Every reference counts, wherever it sits: CTE bodies, subqueries in
-    /// FROM, set-operation branches, scalar subqueries in the target list or
-    /// WHERE. Missing one silently breaks the topological ordering of view
-    /// analysis, and a view analyzed before its dependency sees that
-    /// dependency as unknown and infers every column nullable — with the
-    /// outcome depending on hash-map iteration order, i.e. varying between
-    /// runs.
-    ///
-    /// Names are resolved as everywhere else (see [`RelIndex::resolve`]); one
-    /// that resolves to nothing is not a dependency we could order by.
-    pub fn extract_view_dependencies(&self, view_definition: &str) -> anyhow::Result<HashSet<OID>> {
-        use crate::pg_rel::PgRelKind;
-        let parse_result = pg_query::parse(view_definition)?;
-
-        // pg_query collects every RangeVar in the tree and drops CTE names it
-        // has already seen; re-filter here so traversal order can't leak a
-        // CTE reference through.
-        let cte_names: HashSet<&str> = parse_result
-            .cte_names
-            .iter()
-            .map(String::as_str)
-            .collect();
-
-        let mut dependencies = HashSet::new();
-        for table in parse_result.tables() {
-            let (schema, name) = match table.split_once('.') {
-                Some((schema, name)) => (Some(schema), name),
-                None => (None, table.as_str()),
-            };
-            if schema.is_none() && cte_names.contains(name) {
-                continue;
-            }
-            match self.rel_index.resolve(schema, name) {
-                Some(rel) if matches!(rel.kind, PgRelKind::View { .. }) => {
-                    log::debug!("Found view dependency: {}.{}", rel.id.schema(), rel.id.name());
-                    dependencies.insert(rel.oid);
-                }
-                Some(_) => log::debug!("Found base table: schema={:?}, table={}", schema, name),
-                None => log::debug!("Unresolved relation: schema={:?}, table={}", schema, name),
-            }
-        }
-
-        Ok(dependencies)
     }
 
     /// Analyze a view definition (or any single query) and return a map of
@@ -1163,7 +1119,7 @@ impl<'a> ViewNullabilityAnalyzer<'a> {
     /// A name with a builtin rule is the builtin.
     fn user_function(&self, func: &protobuf::FuncCall) -> Option<&'a PgFn> {
         let fn_index = self.fn_index?;
-        if builtin_function_name(func).is_some_and(|name| builtin_function_rule(name).is_some()) {
+        if builtin_name(&func.funcname).is_some_and(|name| builtin_function_rule(name).is_some()) {
             return None;
         }
         let target = crate::call_graph::call_target(&func.funcname)?;
@@ -1269,7 +1225,7 @@ impl<'a> ViewNullabilityAnalyzer<'a> {
         if func.agg_filter.is_some() || func.over.is_some() {
             return Ok(false);
         }
-        match builtin_function_name(func) {
+        match builtin_name(&func.funcname) {
             Some("array_agg" | "json_agg" | "jsonb_agg" | "json_object_agg" | "jsonb_object_agg") => {
                 Ok(true)
             }
@@ -2455,7 +2411,7 @@ impl<'a> ViewNullabilityAnalyzer<'a> {
         if let Some(f) = self.user_function(func) {
             return self.is_user_call_nullable(f, func);
         }
-        let Some(name) = builtin_function_name(func) else {
+        let Some(name) = builtin_name(&func.funcname) else {
             return Ok(true);
         };
         let rule = match name {
@@ -2809,7 +2765,7 @@ impl<'a> ViewNullabilityAnalyzer<'a> {
             N::CaseExpr(e) => opt(&e.arg) && all(&e.args) && opt(&e.defresult),
             N::CaseWhen(e) => opt(&e.expr) && opt(&e.result),
             N::FuncCall(func) => {
-                builtin_function_name(func).is_some_and(|name| builtin_function_rule(name).is_some())
+                builtin_name(&func.funcname).is_some_and(builtins::returns_no_set)
                     && all(&func.args)
                     && all(&func.agg_order)
                     && opt(&func.agg_filter)
@@ -2896,6 +2852,57 @@ impl<'a> ViewNullabilityAnalyzer<'a> {
         let source = self.resolve_column_ref(col_ref)?.source?;
         self.source_type(source)
     }
+}
+
+/// The views a view definition reads — the ones it must be analyzed
+/// *after* — by relation OID.
+///
+/// Every reference counts, wherever it sits: CTE bodies, subqueries in
+/// FROM, set-operation branches, scalar subqueries in the target list or
+/// WHERE. Missing one silently breaks the topological ordering of view
+/// analysis, and a view analyzed before its dependency sees that
+/// dependency as unknown and infers every column nullable — with the
+/// outcome depending on hash-map iteration order, i.e. varying between
+/// runs.
+///
+/// Names are resolved as everywhere else (see [`RelIndex::resolve`]); one
+/// that resolves to nothing is not a dependency we could order by.
+pub fn view_dependencies(
+    rel_index: &RelIndex,
+    view_definition: &str,
+) -> anyhow::Result<HashSet<OID>> {
+    use crate::pg_rel::PgRelKind;
+    let parse_result = pg_query::parse(view_definition)?;
+
+    // pg_query collects every RangeVar in the tree and drops CTE names it
+    // has already seen; re-filter here so traversal order can't leak a
+    // CTE reference through.
+    let cte_names: HashSet<&str> = parse_result
+        .cte_names
+        .iter()
+        .map(String::as_str)
+        .collect();
+
+    let mut dependencies = HashSet::new();
+    for table in parse_result.tables() {
+        let (schema, name) = match table.split_once('.') {
+            Some((schema, name)) => (Some(schema), name),
+            None => (None, table.as_str()),
+        };
+        if schema.is_none() && cte_names.contains(name) {
+            continue;
+        }
+        match rel_index.resolve(schema, name) {
+            Some(rel) if matches!(rel.kind, PgRelKind::View { .. }) => {
+                log::debug!("Found view dependency: {}.{}", rel.id.schema(), rel.id.name());
+                dependencies.insert(rel.oid);
+            }
+            Some(_) => log::debug!("Found base table: schema={:?}, table={}", schema, name),
+            None => log::debug!("Unresolved relation: schema={:?}, table={}", schema, name),
+        }
+    }
+
+    Ok(dependencies)
 }
 
 #[cfg(test)]
@@ -3338,9 +3345,6 @@ mod tests {
         ] {
             rel_index.insert(oid, view_rel(oid, schema, name, &["id"]));
         }
-        let cache = ViewNullabilityCache::new();
-        let analyzer = ViewNullabilityAnalyzer::new(&rel_index, &cache);
-
         let view_def = "WITH recent AS (SELECT * FROM user_stats), \
                              twice AS (SELECT * FROM recent) \
                         SELECT r.id \
@@ -3350,14 +3354,14 @@ mod tests {
                         UNION ALL \
                         SELECT id FROM users";
 
-        let deps = analyzer.extract_view_dependencies(view_def).unwrap();
+        let deps = view_dependencies(&rel_index, view_def).unwrap();
 
         assert_eq!(deps, HashSet::from([3001, 3002, 3003]));
 
         // The same view, however it is named, is one dependency.
-        let deps = analyzer
-            .extract_view_dependencies("SELECT a.id FROM flagged a JOIN public.flagged b USING (id)")
-            .unwrap();
+        let deps =
+            view_dependencies(&rel_index, "SELECT a.id FROM flagged a JOIN public.flagged b USING (id)")
+                .unwrap();
         assert_eq!(deps, HashSet::from([3003]));
     }
 
@@ -3696,7 +3700,8 @@ mod tests {
                     (SELECT id FROM posts) AS from_table, \
                     (SELECT unnest(ARRAY[1])) AS srf, \
                     (SELECT ARRAY[generate_series(1, 0)]) AS nested_srf, \
-                    (SELECT myschema.count(1)) AS foreign_count \
+                    (SELECT myschema.count(1)) AS foreign_count, \
+                    (SELECT coalesce(current_setting('app.x', true), 'none')) AS guc \
              FROM users u",
             &[
                 ("one_row", true),
@@ -3712,6 +3717,9 @@ mod tests {
                 ("srf", false),
                 ("nested_srf", false),
                 ("foreign_count", false),
+                // A builtin known to return one value, though by no rule
+                // about its NULLs: still one row.
+                ("guc", true),
             ],
         );
     }

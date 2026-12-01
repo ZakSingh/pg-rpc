@@ -1,6 +1,6 @@
 use crate::ident::sql_to_rs_ident;
 use crate::ident::CaseType::Pascal;
-use once_cell::sync::Lazy;
+use std::sync::LazyLock;
 use proc_macro2::TokenStream;
 use quote::ToTokens;
 use std::collections::HashMap;
@@ -351,7 +351,7 @@ const SQL_STATES: &[(&str, &str)] = &[
 
 /// SQLSTATE -> condition name (the first name listed wins for the few codes
 /// that have an alias).
-pub static SQL_STATE_NAMES: Lazy<HashMap<&'static str, &'static str>> = Lazy::new(|| {
+pub static SQL_STATE_NAMES: LazyLock<HashMap<&'static str, &'static str>> = LazyLock::new(|| {
     let mut names = HashMap::with_capacity(SQL_STATES.len());
     for &(code, name) in SQL_STATES {
         names.entry(code).or_insert(name);
@@ -360,8 +360,8 @@ pub static SQL_STATE_NAMES: Lazy<HashMap<&'static str, &'static str>> = Lazy::ne
 });
 
 /// Condition name -> SQLSTATE, for every name including aliases.
-pub static SYM_SQL_STATE_TO_CODE: Lazy<HashMap<&'static str, &'static str>> =
-    Lazy::new(|| SQL_STATES.iter().map(|&(code, name)| (name, code)).collect());
+pub static SYM_SQL_STATE_TO_CODE: LazyLock<HashMap<&'static str, &'static str>> =
+    LazyLock::new(|| SQL_STATES.iter().map(|&(code, name)| (name, code)).collect());
 
 #[cfg(test)]
 mod tests {
