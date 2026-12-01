@@ -14,19 +14,11 @@ pub type OID = u32;
 /// Postgres schema identifier
 pub type SchemaName = String;
 
-/// Postgres function identifier
-pub type FunctionName = String;
 use itertools::Itertools;
 use proc_macro2::TokenStream;
 use quote::quote;
 use std::collections::{BTreeMap, BTreeSet};
 use std::ops::Deref;
-
-pub trait ToRust {
-    /// The Rust definition of the type. `to_sql`: whether values of it are
-    /// sent to Postgres, so that a composite needs a `ToSql` impl.
-    fn to_rust(&self, types: &BTreeMap<OID, PgType>, config: &Config, to_sql: bool) -> TokenStream;
-}
 
 /// Module of the shared serde codecs for date and timestamp fields.
 pub const DATETIME_SERDE_MODULE: &str = "datetime_serde";
@@ -333,22 +325,24 @@ type SharedModules = Vec<(&'static str, Module)>;
 
 /// Generate the type modules, by schema, and the modules shared by all
 /// generated code, by module name.
+///
+/// `table_constraints` are the constraints per table: the constraint enums,
+/// and the arms that map a violation to them when a failed statement is
+/// classified. `raised` is everything a query can raise, itself or through
+/// the functions and triggers it reaches: what `PgRpcError` has variants for.
 pub fn codegen_split(
     fn_index: &FunctionIndex,
     ty_index: &TypeIndex,
     rel_index: &RelIndex,
+    table_constraints: &BTreeMap<crate::pg_id::PgId, Vec<crate::pg_constraint::Constraint>>,
+    raised: &BTreeSet<PgException>,
     config: &Config,
 ) -> anyhow::Result<(BTreeMap<SchemaName, Module>, SharedModules)> {
     // An annotation that is unknown, malformed or on the wrong kind of
     // object fails the run, naming where it is.
     check_annotations(fn_index, ty_index, rel_index, config)?;
 
-    // Constraints per table: the constraint enums, and the arms that map a
-    // violation to them in every function's error enum.
-    let table_constraints = unified_error::collect_table_constraints(rel_index);
-
-    // Generate unified error types
-    let error_types_code = generate_unified_errors(fn_index, &table_constraints, config);
+    let error_types_code = generate_unified_errors(table_constraints, raised, config);
 
     let mut schema_code: BTreeMap<SchemaName, Module> = BTreeMap::new();
     for (schema, units) in codegen_types(ty_index, config) {
@@ -790,18 +784,12 @@ fn codegen_types(type_index: &TypeIndex, config: &Config) -> TypeUnits {
         .collect()
 }
 
-/// Generate unified error types for all functions
+/// Generate the unified error types
 fn generate_unified_errors(
-    fn_index: &FunctionIndex,
     table_constraints: &BTreeMap<crate::pg_id::PgId, Vec<crate::pg_constraint::Constraint>>,
+    raised: &BTreeSet<PgException>,
     config: &Config,
 ) -> TokenStream {
-    // Collect all custom exceptions from functions
-    let mut all_exceptions: BTreeSet<PgException> = BTreeSet::new();
-    for pg_fn in fn_index.values() {
-        all_exceptions.extend(pg_fn.exceptions.iter().cloned());
-    }
-
     // Generate constraint enums and the name-keyed message lookup
     let constraint_enums = unified_error::generate_constraint_enums(table_constraints);
     let constraint_lookup = unified_error::generate_constraint_message_lookup(table_constraints);
@@ -818,7 +806,7 @@ fn generate_unified_errors(
 
     // Generate the unified error type
     let error_enum =
-        unified_error::generate_unified_error(table_constraints, &all_exceptions, config);
+        unified_error::generate_unified_error(table_constraints, raised, config);
 
     quote! {
         /// Trait for types that can provide access to an underlying DbError
@@ -1117,16 +1105,13 @@ fn build_prepared_types_slice(
 pub fn codegen_queries(
     queries: &[&crate::query_introspector::IntrospectedQuery],
     type_index: &TypeIndex,
-    rel_index: &RelIndex,
+    table_constraints: &BTreeMap<crate::pg_id::PgId, Vec<crate::pg_constraint::Constraint>>,
     config: &Config,
 ) -> anyhow::Result<Vec<(String, TokenStream)>> {
-    // Collect table constraints for error generation
-    let table_constraints = unified_error::collect_table_constraints(rel_index);
-
     queries
         .iter()
         .map(|query| {
-            let code = generate_query_code(query, type_index, &table_constraints, config)?;
+            let code = generate_query_code(query, type_index, table_constraints, config)?;
             Ok((query.name.clone(), code))
         })
         .collect()
@@ -1703,10 +1688,6 @@ fn get_param_type(
     nullable: bool,
 ) -> TokenStream {
     let base_type = match type_index.get(&type_oid) {
-        // Query parameters take floats by value; function arguments have
-        // always taken them by reference.
-        Some(PgType::Float32) => quote! { f32 },
-        Some(PgType::Float64) => quote! { f64 },
         Some(pg_type) => pg_type.to_rust_param(type_index),
         // Unknown type; `generate_query_code` has warned about it.
         None => quote! { &(dyn postgres_types::ToSql + Sync) },

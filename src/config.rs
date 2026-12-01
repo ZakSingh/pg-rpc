@@ -11,7 +11,8 @@ pub struct Config {
     pub strict_domains: Vec<String>,
     /// Composite types and views (as "schema.name") that also derive `bon::Builder`
     pub builders: Vec<String>,
-    pub queries: Option<QueriesConfig>,
+    /// Glob patterns for the SQL query files of the main output
+    pub queries: Vec<String>,
     /// Query files whose generated code goes to another crate.
     pub query_targets: Vec<QueryTarget>,
     /// Run generated queries inside tracing spans
@@ -83,6 +84,7 @@ impl ErrorsConfig {
     }
 }
 
+/// The query files of the main output, for [`crate::PgrpcBuilder::queries_config`].
 #[derive(Debug, Clone)]
 pub struct QueriesConfig {
     /// Glob patterns for SQL query files

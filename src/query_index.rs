@@ -1,5 +1,4 @@
 use crate::codegen::OID;
-use crate::config::QueriesConfig;
 use crate::query_introspector::{IntrospectedQuery, QueryIntrospector};
 use crate::rel_index::RelIndex;
 use crate::sql_parser::{ParsedQuery, SqlParser};
@@ -10,18 +9,14 @@ use std::cell::RefCell;
 use std::collections::BTreeMap;
 use std::ops::Deref;
 
-#[derive(Debug, Clone, Hash, Eq, PartialEq, PartialOrd, Ord)]
-pub struct QueryId {
-    pub name: String,
-}
-
+/// Every query, by name.
 #[derive(Debug)]
 pub struct QueryIndex {
-    queries: BTreeMap<QueryId, IntrospectedQuery>,
+    queries: BTreeMap<String, IntrospectedQuery>,
 }
 
 impl Deref for QueryIndex {
-    type Target = BTreeMap<QueryId, IntrospectedQuery>;
+    type Target = BTreeMap<String, IntrospectedQuery>;
 
     fn deref(&self) -> &Self::Target {
         &self.queries
@@ -35,7 +30,7 @@ impl QueryIndex {
         connection_string: &str,
         rel_index: &RelIndex,
         view_nullability_cache: &crate::view_nullability::ViewNullabilityCache,
-        config: &QueriesConfig,
+        paths: &[String],
         trigger_index: &TriggerIndex,
         domain_index: &crate::domain_index::DomainIndex,
         composite_index: &crate::composite_index::CompositeIndex,
@@ -46,7 +41,7 @@ impl QueryIndex {
         let parser = SqlParser::new();
 
         // Parse all SQL files
-        let parsed_queries = parser.parse_files(&config.paths)?;
+        let parsed_queries = parser.parse_files(paths)?;
         reject_duplicate_names(&parsed_queries)?;
 
         let introspector = QueryIntrospector::new(
@@ -73,7 +68,7 @@ impl QueryIndex {
             static THREAD_CLIENT: RefCell<Option<(String, Client)>> = const { RefCell::new(None) };
         }
 
-        let results: Vec<Result<(QueryId, IntrospectedQuery)>> = parsed_queries
+        let results: Vec<Result<(String, IntrospectedQuery)>> = parsed_queries
             .par_iter()
             .map(|parsed| {
                 THREAD_CLIENT.with(|cell| {
@@ -90,10 +85,7 @@ impl QueryIndex {
                     let (_, client) = borrow.as_mut().unwrap();
 
                     let introspected = introspector.introspect(client, parsed)?;
-                    let id = QueryId {
-                        name: introspected.name.clone(),
-                    };
-                    Ok((id, introspected))
+                    Ok((introspected.name.clone(), introspected))
                 })
             })
             .collect();
@@ -180,7 +172,7 @@ fn reject_duplicate_names(queries: &[ParsedQuery]) -> Result<()> {
 /// would be two struct fields with one name besides.
 ///
 /// Every offending query is reported at once.
-fn reject_duplicate_columns(queries: &BTreeMap<QueryId, IntrospectedQuery>) -> Result<()> {
+fn reject_duplicate_columns(queries: &BTreeMap<String, IntrospectedQuery>) -> Result<()> {
     let problems: Vec<String> = queries
         .values()
         .filter_map(|q| {

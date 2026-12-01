@@ -1,5 +1,4 @@
 use crate::annotations::Annotations;
-use crate::codegen::ToRust;
 use crate::codegen::{SchemaName, OID};
 use crate::config::Config;
 use crate::ident::{
@@ -474,8 +473,8 @@ impl PgType {
         }
     }
 
-    /// The type of a function or query parameter: by value for the small
-    /// `Copy` types, `&str` for text, a reference otherwise.
+    /// The type of a query parameter: by value for the small `Copy` types,
+    /// `&str` for text, a reference otherwise.
     pub fn to_rust_param(&self, types: &BTreeMap<OID, PgType>) -> TokenStream {
         match self {
             PgType::Int16
@@ -483,6 +482,8 @@ impl PgType {
             | PgType::Int64
             | PgType::Oid
             | PgType::Char
+            | PgType::Float32
+            | PgType::Float64
             | PgType::Bool
             | PgType::Enum { .. } => self.to_rust_ident(types),
             PgType::Text => quote! { &str },
@@ -902,19 +903,7 @@ impl TryFrom<Row> for PgType {
                     .unwrap_or_default();
 
                 if field_names.is_empty() {
-                    // Handle composite types with no fields
-                    let type_oid: u32 = t.get("oid");
-                    eprintln!(
-                        "WARNING: Composite type '{}.{}' (OID: {}) has no fields defined.",
-                        schema, name, type_oid
-                    );
-                    if schema == "tasks" {
-                        eprintln!("  This appears to be a task type. Make sure the corresponding payload type is defined in the database.");
-                        eprintln!(
-                            "  Example: CREATE TYPE tasks.{} AS (field1 type1, field2 type2, ...);",
-                            name
-                        );
-                    }
+                    // `create type t as ()`: a payload with nothing in it.
                     PgType::Composite {
                         schema,
                         name,
@@ -980,7 +969,6 @@ impl TryFrom<Row> for PgType {
             },
             'p' => match name.as_ref() {
                 "void" => PgType::Void,
-                "trigger" => PgType::Void, // Trigger functions return pseudo-type, treat as void
                 "record" => PgType::Record,
                 // Other pg pseudo-types (anyelement, anyarray, internal, etc.) are common
                 // in helper procedures we don't intend to expose. Stash the name and let
@@ -1112,8 +1100,10 @@ fn determine_domain_traits(
     (derives, impls)
 }
 
-impl ToRust for PgType {
-    fn to_rust(&self, types: &BTreeMap<OID, PgType>, config: &Config, to_sql: bool) -> TokenStream {
+impl PgType {
+    /// The Rust definition of the type. `to_sql`: whether values of it are
+    /// sent to Postgres, so that a composite needs a `ToSql` impl.
+    pub fn to_rust(&self, types: &BTreeMap<OID, PgType>, config: &Config, to_sql: bool) -> TokenStream {
         match self {
             PgType::Composite {
                 name,

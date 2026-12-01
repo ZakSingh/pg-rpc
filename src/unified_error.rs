@@ -13,7 +13,7 @@ use std::collections::{BTreeMap, BTreeSet};
 use std::ops::Deref;
 
 /// The name of a table's constraint enum, which is also the name of the
-/// variant that carries it in `PgRpcError` and in each function's and query's
+/// variant that carries it in `PgRpcError` and in each query's
 /// error enum: `{Table}Constraint`.
 ///
 /// Tables of the same name in different schemas would get the same enum, so
@@ -107,48 +107,32 @@ pub fn constraint_violation_arms(
                 continue;
             };
             let (violation, schema, relation, name) = match constraint {
-                Constraint::PrimaryKey(_) | Constraint::Unique(_) => (
-                    Violation::Unique,
-                    table_id.schema().to_string(),
-                    table_id.name().to_string(),
-                    constraint.name().to_string(),
-                ),
-                Constraint::Check(_) => (
-                    Violation::Check,
-                    table_id.schema().to_string(),
-                    table_id.name().to_string(),
-                    constraint.name().to_string(),
-                ),
-                Constraint::ForeignKey(_) => (
-                    Violation::ForeignKey,
-                    table_id.schema().to_string(),
-                    table_id.name().to_string(),
-                    constraint.name().to_string(),
-                ),
-                Constraint::Exclusion(_) => (
-                    Violation::Exclusion,
-                    table_id.schema().to_string(),
-                    table_id.name().to_string(),
-                    constraint.name().to_string(),
-                ),
-                Constraint::NotNull(nn) => (
-                    Violation::NotNull,
-                    table_id.schema().to_string(),
-                    table_id.name().to_string(),
-                    nn.column.to_string(),
-                ),
+                // A domain's CHECK is reported against the domain, not the table.
                 Constraint::Domain(d) => {
                     let (Some(domain), Some(schema)) = (&d.domain, &d.domain_schema) else {
                         continue;
                     };
-                    (
-                        Violation::DomainCheck,
-                        schema.clone(),
-                        domain.clone(),
-                        d.name.to_string(),
-                    )
+                    (Violation::DomainCheck, schema.clone(), domain.clone(), d.name.to_string())
                 }
                 Constraint::Default(_) => continue,
+                on_table => {
+                    let (violation, name) = match on_table {
+                        Constraint::PrimaryKey(_) | Constraint::Unique(_) => {
+                            (Violation::Unique, constraint.name().to_string())
+                        }
+                        Constraint::Check(_) => (Violation::Check, constraint.name().to_string()),
+                        Constraint::ForeignKey(_) => {
+                            (Violation::ForeignKey, constraint.name().to_string())
+                        }
+                        Constraint::Exclusion(_) => {
+                            (Violation::Exclusion, constraint.name().to_string())
+                        }
+                        // A not-null violation names the column.
+                        Constraint::NotNull(nn) => (Violation::NotNull, nn.column.to_string()),
+                        Constraint::Domain(_) | Constraint::Default(_) => unreachable!(),
+                    };
+                    (violation, table_id.schema().to_string(), table_id.name().to_string(), name)
+                }
             };
             if !seen.insert((violation, schema.clone(), relation.clone(), name.clone())) {
                 continue;
@@ -187,91 +171,50 @@ pub fn constraint_violation_arms(
 
     let fallback = quote! { None };
     let by_constraint = quote! { (db_error.schema(), db_error.table(), db_error.constraint()) };
+    let by_column = quote! { (db_error.schema(), db_error.table(), db_error.column()) };
+    let by_datatype = quote! { (db_error.schema(), db_error.datatype(), db_error.constraint()) };
     let mut take = |violation: Violation| arms.remove(&violation).unwrap_or_default();
-    let mut result = Vec::new();
+    // A match of `key` over `arms`, falling back to `otherwise`; just
+    // `otherwise` without arms.
+    let lookup = |key: &TokenStream, arms: &[TokenStream], otherwise: &TokenStream| {
+        if arms.is_empty() {
+            return otherwise.clone();
+        }
+        quote! {
+            match #key {
+                #(#arms,)*
+                _ => #otherwise
+            }
+        }
+    };
 
-    let unique = take(Violation::Unique);
-    if !unique.is_empty() {
-        result.push(quote! {
-            &tokio_postgres::error::SqlState::UNIQUE_VIOLATION => {
-                match #by_constraint {
-                    #(#unique,)*
-                    _ => #fallback
-                }
-            },
-        });
-    }
-
+    // A CHECK is a table's or, failing that, a domain's.
     let check = take(Violation::Check);
     let domain_check = take(Violation::DomainCheck);
-    if !check.is_empty() || !domain_check.is_empty() {
-        let by_domain = if domain_check.is_empty() {
-            fallback.clone()
-        } else {
+    let by_domain = lookup(&by_datatype, &domain_check, &fallback);
+    let classes = [
+        (quote! { UNIQUE_VIOLATION }, &by_constraint, take(Violation::Unique), &fallback, false),
+        (quote! { CHECK_VIOLATION }, &by_constraint, check, &by_domain, !domain_check.is_empty()),
+        (quote! { FOREIGN_KEY_VIOLATION }, &by_constraint, take(Violation::ForeignKey), &fallback, false),
+        (quote! { NOT_NULL_VIOLATION }, &by_column, take(Violation::NotNull), &fallback, false),
+        (quote! { EXCLUSION_VIOLATION }, &by_constraint, take(Violation::Exclusion), &fallback, false),
+    ];
+    classes
+        .into_iter()
+        // A class nothing can violate has no arm at all.
+        .filter(|(_, _, arms, _, has_otherwise)| !arms.is_empty() || *has_otherwise)
+        .map(|(code, key, arms, otherwise, _)| {
+            let body = lookup(key, &arms, otherwise);
             quote! {
-                match (db_error.schema(), db_error.datatype(), db_error.constraint()) {
-                    #(#domain_check,)*
-                    _ => #fallback
-                }
+                &tokio_postgres::error::SqlState::#code => {
+                    #body
+                },
             }
-        };
-        let body = if check.is_empty() {
-            by_domain
-        } else {
-            quote! {
-                match #by_constraint {
-                    #(#check,)*
-                    _ => #by_domain
-                }
-            }
-        };
-        result.push(quote! {
-            &tokio_postgres::error::SqlState::CHECK_VIOLATION => {
-                #body
-            },
-        });
-    }
-
-    let foreign_key = take(Violation::ForeignKey);
-    if !foreign_key.is_empty() {
-        result.push(quote! {
-            &tokio_postgres::error::SqlState::FOREIGN_KEY_VIOLATION => {
-                match #by_constraint {
-                    #(#foreign_key,)*
-                    _ => #fallback
-                }
-            },
-        });
-    }
-
-    let not_null = take(Violation::NotNull);
-    if !not_null.is_empty() {
-        result.push(quote! {
-            &tokio_postgres::error::SqlState::NOT_NULL_VIOLATION => {
-                match (db_error.schema(), db_error.table(), db_error.column()) {
-                    #(#not_null,)*
-                    _ => #fallback
-                }
-            },
-        });
-    }
-
-    let exclusion = take(Violation::Exclusion);
-    if !exclusion.is_empty() {
-        result.push(quote! {
-            &tokio_postgres::error::SqlState::EXCLUSION_VIOLATION => {
-                match #by_constraint {
-                    #(#exclusion,)*
-                    _ => #fallback
-                }
-            },
-        });
-    }
-
-    result
+        })
+        .collect()
 }
 
-/// The error enum of one function or query, with its conversions: to and
+/// The error enum of one query, with its conversions: to and
 /// from `PgRpcError`, from `tokio_postgres::Error` and `DecodeError`, and
 /// `AsDbError`.
 ///

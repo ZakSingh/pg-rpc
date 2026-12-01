@@ -63,6 +63,24 @@ pub struct IntrospectedQuery {
     pub read_only: bool,
 }
 
+/// What is worked out about a parameter before its type is settled.
+#[derive(Debug, Clone, PartialEq)]
+struct ParamInfo {
+    name: String,
+    nullable: bool,
+    /// The type taken from a cast or from the column the parameter is
+    /// compared with (which keeps a domain). `None`: what Postgres reports.
+    inferred_type: Option<OID>,
+    has_default: bool,
+}
+
+impl ParamInfo {
+    /// The type the parameter ends up with, given the one Postgres reported.
+    fn effective_type(&self, reported: OID) -> OID {
+        self.inferred_type.unwrap_or(reported)
+    }
+}
+
 pub struct QueryIntrospector<'a> {
     rel_index: &'a RelIndex,
     view_nullability_cache: &'a crate::view_nullability::ViewNullabilityCache,
@@ -255,21 +273,21 @@ impl<'a> QueryIntrospector<'a> {
             .into_iter()
             .enumerate()
             .map(|(i, postgres_type_oid)| {
-                let (name, nullable, inferred_type, has_default) = param_info
-                    .get(i)
-                    .cloned()
-                    .unwrap_or_else(|| (format!("param_{}", i + 1), false, None, false));
-
-                // Prefer inferred type (preserves domain) over PostgreSQL's resolved type
-                let type_oid = inferred_type.unwrap_or(postgres_type_oid);
+                let info = param_info.get(i).cloned().unwrap_or_else(|| ParamInfo {
+                    name: format!("param_{}", i + 1),
+                    nullable: false,
+                    inferred_type: None,
+                    has_default: false,
+                });
 
                 QueryParam {
-                    name,
-                    type_oid,
+                    // Prefer inferred type (preserves domain) over PostgreSQL's resolved type
+                    type_oid: info.effective_type(postgres_type_oid),
+                    name: info.name,
                     postgres_type_oid,
                     position: i + 1,
-                    nullable,
-                    has_default,
+                    nullable: info.nullable,
+                    has_default: info.has_default,
                 }
             })
             .collect();
@@ -383,7 +401,7 @@ impl<'a> QueryIntrospector<'a> {
         parsed: &ParsedQuery,
         ast: &pg_query::ParseResult,
         stmt: &postgres::Statement,
-        param_info: &[(String, bool, Option<OID>, bool)],
+        param_info: &[ParamInfo],
         columns: Option<&[QueryColumn]>,
     ) {
         let casts = removable_param_casts(ast, &parsed.postgres_sql, self.domain_index);
@@ -447,11 +465,12 @@ impl<'a> QueryIntrospector<'a> {
                 );
                 // The type a parameter ends up with: the inferred one, else
                 // the one Postgres reported (equal on both sides by now).
-                let effective = |info: &[(String, bool, Option<OID>, bool)]| {
+                let effective = |info: &[ParamInfo]| {
                     info.iter()
                         .zip(&expected_types.0)
-                        .map(|((name, nullable, inferred, default), reported)| {
-                            (name.clone(), *nullable, inferred.unwrap_or(*reported), *default)
+                        .map(|(info, reported)| ParamInfo {
+                            inferred_type: Some(info.effective_type(*reported)),
+                            ..info.clone()
                         })
                         .collect::<Vec<_>>()
                 };
@@ -759,7 +778,7 @@ impl<'a> QueryIntrospector<'a> {
         analysis: Option<&StatementAnalysis>,
         param_count: usize,
         report: bool,
-    ) -> Vec<(String, bool, Option<OID>, bool)> {
+    ) -> Vec<ParamInfo> {
         // Infer nullability from expression context (COALESCE, IS NULL, etc.)
         let context_nullability = infer_parameter_nullability_from_ast(parse_result, param_count);
 
@@ -850,7 +869,12 @@ impl<'a> QueryIntrospector<'a> {
                 self.diagnostics.redundant_nullable(&format!("query {query_name}"), &name);
             }
 
-            param_info.push((name, explicit_nullable || nullable, inferred_type, has_default));
+            param_info.push(ParamInfo {
+                name,
+                nullable: explicit_nullable || nullable,
+                inferred_type,
+                has_default,
+            });
             inferred_name.push(inferred);
         }
 
@@ -861,20 +885,20 @@ impl<'a> QueryIntrospector<'a> {
             .iter()
             .zip(&inferred_name)
             .filter(|(_, inferred)| !**inferred)
-            .map(|(info, _)| info.0.clone())
+            .map(|(info, _)| info.name.clone())
             .collect();
         for (i, info) in param_info.iter_mut().enumerate() {
             if !inferred_name[i] {
                 continue;
             }
-            if used.contains(&info.0) {
-                let mut candidate = format!("{}_{}", info.0, i + 1);
+            if used.contains(&info.name) {
+                let mut candidate = format!("{}_{}", info.name, i + 1);
                 while used.contains(&candidate) {
                     candidate.push('_');
                 }
-                info.0 = candidate;
+                info.name = candidate;
             }
-            used.insert(info.0.clone());
+            used.insert(info.name.clone());
         }
 
         param_info
@@ -1753,7 +1777,11 @@ mod tests {
         let ast = parse(sql);
         let introspector = fixture.introspector();
         let analysis = introspector.analyze_statement("test", &ast);
-        introspector.determine_parameter_info("test", specs, Some(&ast), analysis.as_ref(), count, true)
+        introspector
+            .determine_parameter_info("test", specs, Some(&ast), analysis.as_ref(), count, true)
+            .into_iter()
+            .map(|p| (p.name, p.nullable, p.inferred_type, p.has_default))
+            .collect()
     }
 
     /// The type each parameter takes from the column it is compared with.

@@ -56,10 +56,7 @@ impl FunctionIndex {
         rel_index: &RelIndex,
         errors_config: Option<&crate::config::ErrorsConfig>,
     ) -> anyhow::Result<Self> {
-        let search_path: Vec<String> = db
-            .query_one("SELECT current_schemas(true) AS path", &[])
-            .context("Failed to read search_path")?
-            .get("path");
+        let search_path = rel_index.search_path().to_vec();
 
         let fn_rows = db
             .query(FUNCTION_INTROSPECTION_QUERY, &[])
@@ -214,14 +211,14 @@ impl FunctionIndex {
                                 "{}.{} calls {} (oid {})",
                                 caller.schema,
                                 caller.name,
-                                target_display(target),
+                                target,
                                 oid
                             ),
                             None => log::trace!(
                                 "{}.{} calls {} which is not an indexed function",
                                 caller.schema,
                                 caller.name,
-                                target_display(target)
+                                target
                             ),
                         }
                         resolved
@@ -351,11 +348,4 @@ fn name_map(fns: &BTreeMap<OID, PgFn>) -> HashMap<(String, String), OID> {
     fns.values()
         .map(|f| ((f.schema.clone(), f.name.clone()), f.oid))
         .collect()
-}
-
-fn target_display(target: &CallTarget) -> String {
-    match &target.schema {
-        Some(schema) => format!("{}.{}", schema, target.name),
-        None => target.name.clone(),
-    }
 }

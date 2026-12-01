@@ -26,6 +26,16 @@ pub struct CallTarget {
     pub name: String,
 }
 
+/// As written: `schema.name` or `name`.
+impl std::fmt::Display for CallTarget {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match &self.schema {
+            Some(schema) => write!(f, "{}.{}", schema, self.name),
+            None => f.write_str(&self.name),
+        }
+    }
+}
+
 /// Leading `target :=` of a PL/pgSQL assignment, e.g. `v := `, `r.f := `,
 /// `arr[i] := `.
 static ASSIGN_PREFIX: LazyLock<Regex> =

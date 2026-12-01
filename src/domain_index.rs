@@ -29,16 +29,10 @@ pub struct DomainIndex {
 
 impl DomainIndex {
     /// Load every domain in all non-system schemas, resolving bare names
-    /// through the connection's effective search path.
-    pub fn new(client: &mut Client) -> anyhow::Result<Self> {
-        // Effective search path, in resolution order. `current_schemas(true)`
-        // includes implicitly-searched schemas (e.g. pg_catalog) and reflects
-        // any `SET search_path` on the connection — exactly what PostgreSQL
-        // uses to resolve an unqualified type name.
-        let search_path: Vec<String> = client
-            .query_one("SELECT current_schemas(true) AS path", &[])
-            .context("Failed to read search_path")?
-            .get("path");
+    /// through `search_path`: the connection's effective one, in resolution
+    /// order ([`crate::rel_index::RelIndex::search_path`]), which is what
+    /// PostgreSQL uses to resolve an unqualified type name.
+    pub fn new(client: &mut Client, search_path: &[String]) -> anyhow::Result<Self> {
 
         // All domains outside the system schemas. A cast may target a domain in
         // any reachable schema, independent of which schemas we generate code
@@ -75,7 +69,7 @@ impl DomainIndex {
         // that defines it — mirroring PostgreSQL's own name resolution. A schema
         // on the search path that doesn't exist (or has no domains) is simply
         // skipped. Later schemas never override an earlier match.
-        for schema in &search_path {
+        for schema in search_path {
             if let Some(domains) = by_schema.get(schema) {
                 for (name, &oid) in domains {
                     by_name.entry(name.clone()).or_insert(oid);
