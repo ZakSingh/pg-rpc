@@ -1,6 +1,5 @@
 use crate::annotations::Annotations;
 use crate::codegen::{SchemaName, OID};
-use crate::config::Config;
 use crate::ident::{
     schema_mod_ident, sql_to_rs_ident, sql_to_rs_string, unique_rs_idents, CaseType,
 };
@@ -81,12 +80,21 @@ pub enum PgType {
     Unsupported {
         name: String,
     },
-    /// A type the user mapped to a Rust type of their own with `[types]`.
-    /// `rust` is a type path that has been checked to parse; the type must
-    /// implement `FromSql`/`ToSql` (and `Clone`, `Debug`, serde) itself.
+    /// A type the user mapped to a Rust type of their own with
+    /// `type_mapping`. `rust` is a type that has been checked to parse; it
+    /// must implement `FromSql`/`ToSql` (and `Clone`, `Debug`, serde) itself.
+    ///
+    /// A mapped type outside `pg_catalog` is re-exported from its schema's
+    /// module under the name pgrpc would have generated, and referred to
+    /// there, so that `rust` is only ever written in the main output: a
+    /// `crate::` path works, query targets included.
     Mapped {
+        schema: String,
         name: String,
         rust: String,
+        /// The type is a domain. Postgres then asks for its base type where a
+        /// parameter is compared, see `runtime::DomainParam`.
+        domain: bool,
     },
     Geography,
     Geometry,
@@ -258,10 +266,7 @@ fn composite_shape(
 /// fields are all `Option` (`all_optional`) also derives `Default`, so one
 /// can be written as the fields that matter and `..Default::default()`.
 fn composite_struct_attrs(
-    schema: &str,
-    name: &str,
     comment: &Option<String>,
-    config: &Config,
     all_optional: bool,
 ) -> TokenStream {
     let comment_macro = if comment.is_some() {
@@ -270,11 +275,6 @@ fn composite_struct_attrs(
         quote! {}
     };
 
-    let deserialize_derive = if config.should_disable_deserialize(schema, name) {
-        quote! {}
-    } else {
-        quote! { serde::Deserialize, }
-    };
 
     let default_derive = if all_optional {
         quote! { Default, }
@@ -284,7 +284,7 @@ fn composite_struct_attrs(
 
     quote! {
         #comment_macro
-        #[derive(Clone, Debug, #default_derive serde::Serialize, #deserialize_derive)]
+        #[derive(Clone, Debug, #default_derive serde::Serialize, serde::Deserialize,)]
     }
 }
 
@@ -372,6 +372,7 @@ impl PgType {
             PgType::Enum { schema, .. } => schema,
             PgType::Array { schema, .. } => schema,
             PgType::Domain { schema, .. } => schema,
+            PgType::Mapped { schema, .. } => schema,
             _ => "pg_catalog",
         }
         .to_owned()
@@ -412,6 +413,13 @@ impl PgType {
             PgType::Time => "time",
             PgType::Pseudo(name) => name,
         }
+    }
+
+    /// Whether this is a mapped type that its schema's module re-exports
+    /// (see [`PgType::Mapped`]). `pg_catalog` has no module: a mapped
+    /// built-in is written out wherever it is used.
+    fn is_reexported(&self) -> bool {
+        matches!(self, PgType::Mapped { schema, .. } if schema != "pg_catalog")
     }
 
     /// The Rust type for a value of this Postgres type, as written from
@@ -469,7 +477,12 @@ impl PgType {
             // Should one slip through, the generated code fails to compile at
             // the place it is used rather than the generator panicking.
             PgType::Pseudo(name) | PgType::Unsupported { name } => no_rust_type(name),
-            PgType::Mapped { name, rust } => match syn::parse_str::<syn::Type>(rust) {
+            PgType::Mapped { schema, name, .. } if self.is_reexported() => {
+                let schema_mod = schema_mod_ident(schema);
+                let type_name = sql_to_rs_ident(name, CaseType::Pascal);
+                quote! { super::#schema_mod::#type_name }
+            }
+            PgType::Mapped { name, rust, .. } => match syn::parse_str::<syn::Type>(rust) {
                 Ok(ty) => quote! { #ty },
                 Err(_) => no_rust_type(name),
             },
@@ -507,11 +520,9 @@ impl PgType {
     fn to_rust_grouped_composite(
         rs_name: &TokenStream,
         pg_name: &str,
-        schema: &str,
         comment: &Option<String>,
         fields: &[PgField],
         types: &BTreeMap<OID, PgType>,
-        config: &Config,
         to_sql: bool,
     ) -> TokenStream {
         let nested_prefix = sql_to_rs_string(pg_name, CaseType::Pascal);
@@ -523,7 +534,7 @@ impl PgType {
             RowMember::Group(group) => group.optional,
         });
         let struct_defs = shape.emit_structs(
-            &composite_struct_attrs(schema, pg_name, comment, config, all_optional),
+            &composite_struct_attrs(comment, all_optional),
             &quote! { #[derive(Debug, Clone, serde::Serialize, serde::Deserialize)] },
         );
         // Generate an inner flat struct that matches the Postgres wire format.
@@ -1111,11 +1122,10 @@ fn determine_domain_traits(
 impl PgType {
     /// The Rust definition of the type. `to_sql`: whether values of it are
     /// sent to Postgres, so that a composite needs a `ToSql` impl.
-    pub fn to_rust(&self, types: &BTreeMap<OID, PgType>, config: &Config, to_sql: bool) -> TokenStream {
+    pub fn to_rust(&self, types: &BTreeMap<OID, PgType>, to_sql: bool) -> TokenStream {
         match self {
             PgType::Composite {
                 name,
-                schema,
                 comment,
                 fields,
                 relkind,
@@ -1130,20 +1140,14 @@ impl PgType {
 
                 if has_grouped_fields {
                     return Self::to_rust_grouped_composite(
-                        &rs_name, name, schema, comment, fields, types, config, to_sql,
+                        &rs_name, name, comment, fields, types, to_sql,
                     );
                 }
 
                 flat_composite(
                     &rs_name,
                     &[name.as_str()],
-                    &composite_struct_attrs(
-                        schema,
-                        name,
-                        comment,
-                        config,
-                        fields.iter().all(|f| f.nullable),
-                    ),
+                    &composite_struct_attrs(comment, fields.iter().all(|f| f.nullable)),
                     fields,
                     types,
                     to_sql,
@@ -1186,19 +1190,17 @@ impl PgType {
                         fields,
                         pg_inner_name,
                         types,
-                        config,
                         to_sql,
                     ),
-                    pg_type => wrapper_domain(&rs_name, schema, name, pg_type, types, config),
+                    pg_type => wrapper_domain(&rs_name, name, pg_type, types),
                 }
             }
             PgType::Enum {
                 name,
-                schema,
                 comment,
                 variants,
                 ..
-            } => pg_enum(schema, name, comment, variants, config),
+            } => pg_enum(name, comment, variants),
             // Skip base types like i32/i64 as they are already-defined primitives
             PgType::Int32
             | PgType::Int64
@@ -1229,6 +1231,29 @@ impl PgType {
             }
             // Pseudo types like `anyelement` are placeholders, and unsupported
             // types have no mapping — no Rust type to emit for either.
+            PgType::Mapped { name, rust, .. } if self.is_reexported() => {
+                let rs_name = sql_to_rs_ident(name, CaseType::Pascal);
+                // A path is re-exported, so that the name is the type itself
+                // (constructors and all); anything else (`String`,
+                // `Vec<u8>`) can only be aliased.
+                match syn::parse_str::<syn::Path>(rust) {
+                    Ok(path)
+                        if path.segments.len() > 1
+                            && path.segments.iter().all(|s| s.arguments.is_none()) =>
+                    {
+                        // `use a::Name as Name` is what rustfmt would trim.
+                        if path.segments.last().is_some_and(|last| last.ident == rs_name.to_string()) {
+                            quote! { pub use #path; }
+                        } else {
+                            quote! { pub use #path as #rs_name; }
+                        }
+                    }
+                    _ => match syn::parse_str::<syn::Type>(rust) {
+                        Ok(ty) => quote! { pub type #rs_name = #ty; },
+                        Err(_) => quote! {},
+                    },
+                }
+            }
             PgType::Pseudo(_) | PgType::Unsupported { .. } | PgType::Mapped { .. } => quote! {},
             // No need to create type aliases for arrays. Instead they'll be used as Vec<Inner>
             PgType::Array { .. } => quote! {},
@@ -1249,16 +1274,8 @@ fn domain_over_composite(
     fields: &[PgField],
     pg_inner_name: &str,
     types: &BTreeMap<OID, PgType>,
-    config: &Config,
     to_sql: bool,
 ) -> TokenStream {
-    if config.is_strict_domain(schema, name) {
-        log::warn!(
-            "strict_domains: {}.{} ignored: strict mode is not supported for domains over composite types",
-            schema, name
-        );
-    }
-
     // If the domain wraps a composite type, we want to create a new composite type
     // with the non-null constraints enforced by the domain rather than creating a new wrapper type.
     let checks: Vec<&str> = constraints
@@ -1290,7 +1307,7 @@ fn domain_over_composite(
     flat_composite(
         rs_name,
         &[name, pg_inner_name],
-        &composite_struct_attrs(schema, name, comment, config, fields.iter().all(|f| f.nullable)),
+        &composite_struct_attrs(comment, fields.iter().all(|f| f.nullable)),
         &fields,
         types,
         to_sql,
@@ -1300,61 +1317,16 @@ fn domain_over_composite(
 /// A domain over anything but a composite: a newtype around the base type.
 fn wrapper_domain(
     rs_name: &TokenStream,
-    schema: &str,
     name: &str,
     pg_type: &PgType,
     types: &BTreeMap<OID, PgType>,
-    config: &Config,
 ) -> TokenStream {
     // For any type besides composite types, domains are just a wrapper.
     let inner = pg_type.to_rust_ident(types);
     let (additional_derives, custom_impls) =
         determine_domain_traits(pg_type, rs_name, types);
 
-    let is_strict = config.is_strict_domain(schema, name);
-    let deserialize_disabled = config.should_disable_deserialize(schema, name);
-
-    let deserialize_derive = if deserialize_disabled {
-        quote! {}
-    } else {
-        quote! { serde::Deserialize, }
-    };
-
-    // Strict domains route Deserialize through the user's `TryFrom<#inner>` impl.
-    let serde_try_from_attr = if is_strict && !deserialize_disabled {
-        let inner_ty_str = inner.to_string().replace(' ', "");
-        quote! { #[serde(try_from = #inner_ty_str)] }
-    } else {
-        quote! {}
-    };
-
-    // Strict domains hide the inner field so values can only be
-    // built through the user's validating TryFrom impl (or the
-    // explicit unchecked escape hatch below).
-    let field_vis = if is_strict { quote! {} } else { quote! { pub } };
-
-    let strict_impls = if is_strict {
-        quote! {
-            impl #rs_name {
-                /// Constructs the value WITHOUT running domain validation.
-                /// Intended for trusted inputs and for use inside your
-                /// `TryFrom` impl. The database still enforces the CHECK
-                /// constraint on write.
-                pub fn new_unchecked(value: #inner) -> Self {
-                    Self(value)
-                }
-
-                /// Consumes the wrapper, returning the inner value.
-                pub fn into_inner(self) -> #inner {
-                    self.0
-                }
-            }
-        }
-    } else {
-        quote! {}
-    };
-
-    let base_derives = quote! { Debug, Clone, derive_more::Deref, serde::Serialize, #deserialize_derive postgres_types::ToSql, postgres_types::FromSql };
+    let base_derives = quote! { Debug, Clone, derive_more::Deref, serde::Serialize, serde::Deserialize, postgres_types::ToSql, postgres_types::FromSql };
     let all_derives = if additional_derives.is_empty() {
         base_derives
     } else {
@@ -1364,8 +1336,7 @@ fn wrapper_domain(
     quote! {
         #[derive(#all_derives)]
         #[postgres(name = #name)]
-        #serde_try_from_attr
-        pub struct #rs_name(#field_vis #inner);
+        pub struct #rs_name(pub #inner);
 
         impl #rs_name {
             /// Returns a reference to the inner (base-type) value.
@@ -1374,20 +1345,12 @@ fn wrapper_domain(
             }
         }
 
-        #strict_impls
-
         #(#custom_impls)*
     }
 }
 
 /// A Postgres enum type.
-fn pg_enum(
-    schema: &str,
-    name: &str,
-    comment: &Option<String>,
-    variants: &[String],
-    config: &Config,
-) -> TokenStream {
+fn pg_enum(name: &str, comment: &Option<String>, variants: &[String]) -> TokenStream {
     let rs_enum_name = sql_to_rs_ident(name, CaseType::Pascal);
     // Labels can fold to one Rust name (`A+`, `A-`) or to none
     // (`+`); the list is made valid and unique as a whole.
@@ -1411,11 +1374,6 @@ fn pg_enum(
         quote! {}
     };
 
-    let deserialize_derive = if config.should_disable_deserialize(schema, name) {
-        quote! {}
-    } else {
-        quote! { serde::Deserialize, }
-    };
 
     quote! {
         #comment_macro
@@ -1423,7 +1381,7 @@ fn pg_enum(
         // label added after this code was generated does not make
         // every read and write of the enum fail. Only a value
         // carrying an unknown label fails to decode.
-        #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, postgres_types::FromSql, postgres_types::ToSql, #deserialize_derive serde::Serialize)]
+        #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, postgres_types::FromSql, postgres_types::ToSql, serde::Deserialize, serde::Serialize)]
         #[postgres(name = #name, allow_mismatch)]
         pub enum #rs_enum_name {
             #(#rs_variants),*
@@ -1546,7 +1504,7 @@ mod tests {
             comment: None,
         };
 
-        let generated = int_domain.to_rust(&types, &Config::default(), false);
+        let generated = int_domain.to_rust(&types, false);
         let code_str = generated.to_string();
 
         // Should have Copy trait for int types
@@ -1557,10 +1515,8 @@ mod tests {
         assert!(code_str.contains("PartialOrd"));
         assert!(code_str.contains("Ord"));
 
-        // Non-strict domains keep a public inner field and still get as_inner()
         assert!(code_str.contains("pub struct UserId (pub i32)"));
         assert!(code_str.contains("fn as_inner"));
-        assert!(!code_str.contains("fn new_unchecked"));
 
         // Test text domain (should get Display impl + ordering traits)
         types.insert(2, PgType::Text);
@@ -1572,7 +1528,7 @@ mod tests {
             comment: None,
         };
 
-        let generated = text_domain.to_rust(&types, &Config::default(), false);
+        let generated = text_domain.to_rust(&types, false);
         let code_str = generated.to_string();
 
         // Should NOT have Copy trait for String types
@@ -1596,7 +1552,7 @@ mod tests {
             comment: None,
         };
 
-        let generated = numeric_domain.to_rust(&types, &Config::default(), false);
+        let generated = numeric_domain.to_rust(&types, false);
         let code_str = generated.to_string();
 
         // Should NOT have Copy trait for Decimal types
@@ -1609,80 +1565,5 @@ mod tests {
         assert!(code_str.contains("Hash"));
         assert!(code_str.contains("PartialOrd"));
         assert!(code_str.contains("Ord"));
-    }
-
-    fn strict_text_domain(comment: Option<&str>) -> (BTreeMap<OID, PgType>, PgType) {
-        let mut types = BTreeMap::new();
-        types.insert(1, PgType::Text);
-        let domain = PgType::Domain {
-            schema: "public".to_string(),
-            name: "zip".to_string(),
-            type_oid: 1,
-            constraints: vec![],
-            comment: comment.map(String::from),
-        };
-        (types, domain)
-    }
-
-    #[test]
-    fn test_strict_domain_via_config() {
-        let (types, domain) = strict_text_domain(None);
-        let config = Config {
-            strict_domains: vec!["public.zip".to_string()],
-            ..Default::default()
-        };
-        let code_str = domain.to_rust(&types, &config, false).to_string();
-
-        // Inner field is private
-        assert!(code_str.contains("pub struct Zip (String)"));
-        assert!(!code_str.contains("pub String"));
-        // Deserialize routed through the user's TryFrom impl
-        assert!(code_str.contains("serde :: Deserialize"));
-        assert!(code_str.contains(r#"try_from = "String""#));
-        // Constructor surface
-        assert!(code_str.contains("fn new_unchecked"));
-        assert!(code_str.contains("fn into_inner"));
-        assert!(code_str.contains("fn as_inner"));
-    }
-
-    #[test]
-    fn test_strict_domain_with_deserialize_disabled() {
-        let (types, domain) = strict_text_domain(None);
-        let config = Config {
-            strict_domains: vec!["public.zip".to_string()],
-            disable_deserialize: vec!["public.zip".to_string()],
-            ..Default::default()
-        };
-        let code_str = domain.to_rust(&types, &config, false).to_string();
-
-        // No Deserialize at all, so no try_from routing either
-        assert!(!code_str.contains("Deserialize"));
-        assert!(!code_str.contains("try_from"));
-        // Field still private with explicit constructor surface
-        assert!(code_str.contains("pub struct Zip (String)"));
-        assert!(code_str.contains("fn new_unchecked"));
-        assert!(code_str.contains("fn into_inner"));
-    }
-
-    #[test]
-    fn test_strict_domain_qualified_inner() {
-        let mut types = BTreeMap::new();
-        types.insert(1, PgType::Numeric);
-        let domain = PgType::Domain {
-            schema: "public".to_string(),
-            name: "price".to_string(),
-            type_oid: 1,
-            constraints: vec![],
-            comment: None,
-        };
-        let config = Config {
-            strict_domains: vec!["public.price".to_string()],
-            ..Default::default()
-        };
-        let code_str = domain.to_rust(&types, &config, false).to_string();
-
-        // Path-qualified inner types must render without spaces in the serde attr
-        assert!(code_str.contains(r#"try_from = "rust_decimal::Decimal""#));
-        assert!(code_str.contains("pub struct Price (rust_decimal :: Decimal)"));
     }
 }

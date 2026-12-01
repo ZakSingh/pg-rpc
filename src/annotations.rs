@@ -71,7 +71,7 @@ pub enum Site<'a> {
 /// Tags that used to exist, with what replaces them.
 fn removed(tag: &str) -> Option<&'static str> {
     Some(match tag {
-        "strict" => "list the domain under `strict_domains` in the config instead",
+        "strict" => "map the domain to a type of your own with `type_mapping` instead",
         "builder" => "a type whose fields are all nullable derives `Default` instead",
         "throws" => "errors are inferred from the function or query itself",
         "return_opt" => "return the row type (not SETOF) to get an `Option`",

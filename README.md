@@ -93,8 +93,6 @@ Everything is set through `PgrpcBuilder`.
 | `query_target` | | Query files generated into another crate (see [Query targets](#query-targets)) |
 | `type_mapping` | | Map a Postgres type name to a Rust type path: `("ltree", "String")` |
 | `exception` | | Name a SQLSTATE: `("P0001", "Custom application error")` |
-| `disable_deserialize` | | A `"schema.type"` that should not derive `serde::Deserialize` |
-| `strict_domain` | | A `"schema.domain"` generated as a validated newtype (see [Strict domain types](#strict-domain-types)) |
 | `enable_task_queue` | off | Schema of the task payload types; `task_queue_table_schema`, `task_queue_table_name`, `task_queue_task_name_column` and `task_queue_payload_column` override the `mq.task` / `task_name` / `payload` defaults (see [Task Queue Integration](#task-queue-integration)) |
 | `enable_errors` | off | Schema of the typed error payloads; `raise_function` overrides `core.raise_error` (see [Typed errors](#typed-errors)) |
 | `enable_tracing` | `false` | Run each query inside a `tracing` span named `queries.name` (INFO), covering its round trips to the database. Arguments are never recorded. Requires `tracing = "0.1"` |
@@ -260,8 +258,7 @@ query file):
 The rule for the two forms: bare means "this object", a list names its children.
 
 Annotations state facts about the database that pgrpc cannot see for itself.
-Preferences about the generated Rust (`strict_domain`,
-`disable_deserialize`, `type_mapping`) are set on the builder instead.
+Preferences about the generated Rust (`type_mapping`) are set on the builder instead.
 
 Annotations are checked. Generation fails, listing every problem and where it
 is, on a tag that is unknown (`@pgrpc_not_nul`), malformed, on an object where it
@@ -330,7 +327,38 @@ value, in declaration order). `Display` and `FromStr` are left for you to define
 ```
 
 The Rust type must implement `FromSql`/`ToSql` for that Postgres type, plus `Clone`,
-`Debug` and serde's traits; the path is used verbatim inside the generated modules.
+`Debug` and serde's traits.
+
+A mapped type of your own schema (a domain, usually) is re-exported from its schema's
+module under the name pgrpc would have generated, and everything else refers to it
+there. So write the path as the crate that holds the main output names it; a `crate::`
+path works, in [query targets](#query-targets) too, and code that uses the type does not
+care which of the two wrote it:
+
+```rust
+.type_mapping("public.postcode", "crate::models::Postcode")
+// generated/public/postcode.rs:  pub use crate::models::Postcode;
+```
+
+This is how a domain gets a Rust type that checks its values on the way in: write the
+newtype yourself, with a private field and whatever constructors and `Deserialize` it
+should have, and derive the rest.
+
+```rust
+#[derive(Debug, Clone, PartialEq, serde::Serialize, postgres_types::ToSql, postgres_types::FromSql)]
+#[postgres(name = "postcode")]
+pub struct Postcode(String);
+```
+
+The derives are enough. Postgres asks for a domain's base type wherever a parameter is
+compared (`where postal_code = :p`) and for the domain where it is stored, and the
+derived `ToSql` only accepts the domain; the generated code presents the base type to it
+as the domain (`runtime::DomainParam`). pgrpc knows nothing else about a mapped type: a
+composite or domain that contains one derives no `Eq`, `Hash` or `Ord`.
+
+A mapped built-in (`macaddr`, anything in `pg_catalog`) has no module to live in, so its
+path is written out wherever the type is used: give one that resolves in every crate that
+holds generated code.
 
 Functions with unnamed arguments get `arg1`, `arg2`, …; `VARIADIC` arguments are passed
 as a slice.
@@ -1212,63 +1240,3 @@ declared. Nothing is inferred for a `STRICT` function that has a defaulted argum
 since a NULL default makes it return NULL without running. PL/pgSQL bodies are not
 analyzed: annotate those with `@pgrpc_not_null`.
 
-## Strict domain types
-
-Domains normally generate transparent newtypes:
-
-```rust
-#[derive(Debug, Clone, /* ... */, serde::Deserialize)]
-pub struct Zip(pub String);
-```
-
-Nothing stops Rust code from constructing or deserializing a value that violates
-the domain's CHECK constraint — `Zip("not a zip".into())` compiles fine. Mark a
-domain "strict" with `PgrpcBuilder::strict_domain` to opt into validation:
-
-```rust
-.strict_domain("public.zip")
-```
-
-This changes the generated type to:
-
-```rust
-#[serde(try_from = "String")]
-pub struct Zip(String);          // field is private
-
-impl Zip {
-    pub fn new_unchecked(value: String) -> Self;  // bypasses validation
-    pub fn into_inner(self) -> String;
-    pub fn as_inner(&self) -> &String;            // read access (also via Deref)
-}
-```
-
-You provide the validation by implementing `TryFrom` — the generated code is
-`include!`-d into your crate, so coherence allows this:
-
-```rust
-impl TryFrom<String> for db::public::Zip {
-    type Error = ZipError;  // must implement Display
-
-    fn try_from(s: String) -> Result<Self, Self::Error> {
-        if s.len() == 9 && s.bytes().all(|b| b.is_ascii_digit()) {
-            Ok(Self::new_unchecked(s))
-        } else {
-            Err(ZipError)
-        }
-    }
-}
-```
-
-Notes:
-
-- All serde deserialization (JSON APIs, task-queue payloads) now runs your
-  validator, and `Zip::try_from(s)` / `s.try_into()` is the validated constructor.
-- Values read from Postgres skip validation — the database already enforces the
-  CHECK constraint.
-- Forgetting the impl fails compilation with
-  ``the trait bound `Zip: TryFrom<String>` is not satisfied``.
-- Strict mode is not supported for domains over composite types (a warning is
-  logged and the annotation is ignored).
-- If the domain is also listed in `disable_deserialize`, no `Deserialize` impl is
-  generated at all; the field still becomes private and `new_unchecked` /
-  `into_inner` are still generated.

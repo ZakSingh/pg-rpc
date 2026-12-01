@@ -349,3 +349,135 @@ fn configured_type_mapping_is_used() {
         assert!(format!("{err:#}").contains("macaddr"), "{err:#}");
     });
 }
+
+/// A domain mapped to a type of the user's own, written the obvious way (a
+/// newtype with the `postgres-types` derives): it is re-exported from its
+/// schema's module, so a `crate::` path also works in a query target; it is
+/// sent both where Postgres asks for the domain (an assignment) and where it
+/// asks for the base type (a comparison); and the domain's CHECK is still in
+/// the error analysis.
+#[test]
+fn a_mapped_domain_is_reexported_and_sent_in_every_position() {
+    use crate::integration::compile_helpers::{
+        create_test_cargo_project, regenerate_test_cargo_project,
+    };
+    use crate::integration::run_helpers::run_binary;
+
+    with_isolated_database_and_container(|client, _container, conn_string| {
+        execute_sql(
+            client,
+            r#"
+            create domain public.slug as text constraint slug_lowercase check (value = lower(value));
+            create type public.tagged as (slug public.slug, weight int);
+            create table public.page (
+                id    serial primary key,
+                slug  public.slug not null unique,
+                alias public.slug
+            );
+            "#,
+        )
+        .expect("schema");
+
+        let project = create_test_cargo_project(conn_string);
+        let sql = project.path().join("sql");
+        std::fs::create_dir_all(sql.join("owned")).unwrap();
+        std::fs::write(
+            sql.join("main.sql"),
+            indoc! {"
+                -- name: create_page :one
+                insert into public.page (slug, alias) values (:slug, :alias) returning id;
+
+                -- name: page_slug :opt
+                select slug from public.page where id = :id;
+
+                -- name: page_by_slug :opt
+                select id, slug, alias from public.page where slug = :slug;
+
+                -- name: pages_by_alias :many
+                select id from public.page where :alias::public.slug is null or alias = :alias order by id;
+
+                -- name: echo_tagged :one
+                select (:tagged::public.tagged).slug;
+            "},
+        )
+        .unwrap();
+        std::fs::write(
+            sql.join("owned/owned.sql"),
+            indoc! {"
+                -- name: page_id_of :opt
+                select id from public.page where slug = :slug;
+            "},
+        )
+        .unwrap();
+        regenerate_test_cargo_project(project.path(), conn_string, |builder| {
+            builder
+                .query_path(sql.join("**/*.sql").to_string_lossy())
+                .query_target(
+                    [sql.join("owned/*.sql").to_string_lossy()],
+                    project.path().join("src/owned").to_string_lossy(),
+                    "crate::generated",
+                )
+                .type_mapping("public.slug", "crate::slug::Slug")
+        });
+
+        let src = project.path().join("src");
+        let unit = crate::integration::read_generated(src.join("generated/public/slug.rs")).unwrap();
+        assert_eq!(unit.trim(), "pub use crate::slug::Slug;", "{unit}");
+        // The user's path is written once; everything else names the re-export.
+        for file in ["generated/queries/page_by_slug.rs", "owned/queries/page_id_of.rs", "generated/public/tagged.rs"] {
+            let code = crate::integration::read_generated(src.join(file)).unwrap();
+            assert!(code.contains("super::public::Slug"), "{file}:\n{code}");
+            assert!(!code.contains("crate::slug"), "{file}:\n{code}");
+        }
+        let errors = crate::integration::read_generated(src.join("generated/errors.rs")).unwrap();
+        assert!(errors.contains("SlugLowercase"), "the domain's CHECK is still analyzed");
+
+        let mut lib_rs = std::fs::read_to_string(src.join("lib.rs")).unwrap();
+        lib_rs.push_str(indoc! {r#"
+            pub mod owned;
+            pub mod slug {
+                #[derive(
+                    Debug, Clone, PartialEq, serde::Serialize, serde::Deserialize,
+                    postgres_types::ToSql, postgres_types::FromSql,
+                )]
+                #[postgres(name = "slug")]
+                pub struct Slug(pub String);
+            }
+        "#});
+        std::fs::write(src.join("lib.rs"), lib_rs).unwrap();
+
+        run_binary(
+            &project,
+            conn_string,
+            "mapped_domain",
+            "use test_project::public::{Slug, Tagged};",
+            r#"
+    let home = Slug("home".to_string());
+    // Assignment: Postgres asks for the domain.
+    let id = queries::CreatePage { slug: &home, alias: None }.exec(&client).await.expect("insert");
+    let about = Slug("about".to_string());
+    let about_id = queries::CreatePage { slug: &about, alias: Some(&home) }.exec(&client).await.expect("insert");
+
+    // A result column, which Postgres reports as the base type.
+    assert_eq!(queries::PageSlug { id }.exec(&client).await.expect("read"), Some(home.clone()));
+
+    // Comparison: Postgres asks for the base type.
+    let row = queries::PageBySlug { slug: &about }.exec(&client).await.expect("compare").expect("row");
+    assert_eq!((row.id, row.slug, row.alias), (about_id, about.clone(), Some(home.clone())));
+    // ...from a query target too, and when the parameter is nullable.
+    assert_eq!(owned::queries::PageIdOf { slug: &home }.exec(&client).await.expect("target"), Some(id));
+    assert_eq!(queries::PagesByAlias { alias: Some(&home) }.exec(&client).await.expect("some"), vec![about_id]);
+    assert_eq!(queries::PagesByAlias { alias: None }.exec(&client).await.expect("none"), vec![id, about_id]);
+
+    // Inside a composite, where the field's type is the domain.
+    let tagged = Tagged { slug: Some(home.clone()), weight: Some(1) };
+    assert_eq!(queries::EchoTagged { tagged: &tagged }.exec(&client).await.expect("composite"), Some("home".to_string()));
+
+    // The CHECK is the database's to enforce, and is a typed error.
+    let shouting = Slug("LOUD".to_string());
+    let err = queries::CreatePage { slug: &shouting, alias: None }.exec(&client).await.expect_err("check");
+    assert_eq!(err.as_db_error().and_then(|db| db.constraint()), Some("slug_lowercase"), "{err:?}");
+"#,
+        );
+    });
+}

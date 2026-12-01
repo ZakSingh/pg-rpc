@@ -61,11 +61,14 @@ impl TypeIndex {
                     .get(&format!("{schema}.{name}"))
                     .or_else(|| type_overrides.get(&name));
                 if let Some(rust) = mapped {
+                    let domain = row.try_get::<_, i8>("typtype")? as u8 as char == 'd';
                     return Ok((
                         oid,
                         PgType::Mapped {
+                            schema,
                             name,
                             rust: rust.clone(),
+                            domain,
                         },
                     ));
                 }

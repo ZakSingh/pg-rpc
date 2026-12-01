@@ -7,8 +7,6 @@ pub struct Config {
     pub exceptions: BTreeMap<String, String>,
     pub task_queue: Option<TaskQueueConfig>,
     pub errors: Option<ErrorsConfig>,
-    pub disable_deserialize: Vec<String>,
-    pub strict_domains: Vec<String>,
     /// Glob patterns for the SQL query files of the main output
     pub queries: Vec<String>,
     /// Query files whose generated code goes to another crate.
@@ -87,19 +85,5 @@ impl ErrorsConfig {
 pub struct QueriesConfig {
     /// Glob patterns for SQL query files
     pub paths: Vec<String>,
-}
-
-impl Config {
-    /// Check if a type should have Deserialize disabled
-    pub fn should_disable_deserialize(&self, schema: &str, type_name: &str) -> bool {
-        let full_name = format!("{}.{}", schema, type_name);
-        self.disable_deserialize.contains(&full_name)
-    }
-
-    /// Check if a domain should be generated in strict (validated) mode
-    pub fn is_strict_domain(&self, schema: &str, type_name: &str) -> bool {
-        let full_name = format!("{}.{}", schema, type_name);
-        self.strict_domains.contains(&full_name)
-    }
 }
 
