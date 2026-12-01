@@ -11,7 +11,6 @@ use postgres::Client;
 use rayon::iter::ParallelIterator;
 use rayon::prelude::IntoParallelIterator;
 use std::collections::{BTreeMap, BTreeSet, HashMap};
-use std::ops::{Deref, DerefMut};
 
 const FUNCTION_INTROSPECTION_QUERY: &str =
     include_str!("./queries/function_introspection.sql");
@@ -21,7 +20,8 @@ const FUNCTION_INTROSPECTION_QUERY: &str =
 /// The whole database is indexed: a query may call any function, and error
 /// analysis follows calls from there into helpers in other schemas (see
 /// [`Self::follow_calls`]). No Rust is generated for a function itself.
-#[derive(Debug)]
+/// `Default` is the empty index: no call resolves.
+#[derive(Debug, Default)]
 pub struct FunctionIndex {
     fns: BTreeMap<OID, PgFn>,
     /// `(schema, name)` -> OID, for resolving calls by name.
@@ -42,21 +42,12 @@ const VOLATILITY_QUERY: &str = "
     join pg_namespace n on n.oid = p.pronamespace
     group by 1, 2";
 
-impl Deref for FunctionIndex {
-    type Target = BTreeMap<OID, PgFn>;
-
-    fn deref(&self) -> &Self::Target {
-        &self.fns
-    }
-}
-
-impl DerefMut for FunctionIndex {
-    fn deref_mut(&mut self) -> &mut Self::Target {
-        &mut self.fns
-    }
-}
-
 impl FunctionIndex {
+    /// Every indexed function, in OID order.
+    pub fn values(&self) -> impl Iterator<Item = &PgFn> {
+        self.fns.values()
+    }
+
     /// Indexes and analyzes every function and follows calls between them.
     /// Trigger exceptions are layered on afterwards with [`Self::apply_triggers`],
     /// because trigger functions may themselves call indexed functions.
@@ -310,6 +301,7 @@ impl FunctionIndex {
         rel_index: &RelIndex,
         view_nullability_cache: &crate::view_nullability::ViewNullabilityCache,
         composite_index: &crate::composite_index::CompositeIndex,
+        diagnostics: &crate::diagnostics::Diagnostics,
     ) -> anyhow::Result<()> {
         log::info!("Applying nullability inference to SQL functions...");
 
@@ -328,6 +320,7 @@ impl FunctionIndex {
                 rel_index,
                 view_nullability_cache,
                 composite_index,
+                diagnostics,
             ) {
                 Ok(()) => {
                     log::debug!("Successfully analyzed SQL function: {}", pg_fn.name);

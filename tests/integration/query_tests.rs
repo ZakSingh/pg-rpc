@@ -145,14 +145,18 @@ fn test_query_introspection() {
 
         let domain_index = pgrpc::domain_index::DomainIndex::empty();
         let composite_index = pgrpc::composite_index::CompositeIndex::empty();
+        let trigger_index = pgrpc::trigger_index::TriggerIndex::default();
+        let fn_index = pgrpc::fn_index::FunctionIndex::default();
+        let diagnostics = pgrpc::Diagnostics::default();
         let introspector = pgrpc::query_introspector::QueryIntrospector::new(
             &rel_index,
             &view_cache,
-            None, // No trigger index for this test
+            &trigger_index,
             &domain_index,
             &composite_index,
-            None, // No function index: calls are not followed in this test
+            &fn_index,
             None, // No errors config
+            &diagnostics,
         );
 
         let introspected = introspector.introspect(client, parsed).unwrap();
@@ -228,14 +232,18 @@ WHERE u.id = :user_id;
 
         let domain_index = pgrpc::domain_index::DomainIndex::empty();
         let composite_index = pgrpc::composite_index::CompositeIndex::empty();
+        let trigger_index = pgrpc::trigger_index::TriggerIndex::default();
+        let fn_index = pgrpc::fn_index::FunctionIndex::default();
+        let diagnostics = pgrpc::Diagnostics::default();
         let introspector = pgrpc::query_introspector::QueryIntrospector::new(
             &rel_index,
             &view_cache,
-            None, // No trigger index for this test
+            &trigger_index,
             &domain_index,
             &composite_index,
-            None, // No function index: calls are not followed in this test
+            &fn_index,
             None, // No errors config
+            &diagnostics,
         );
 
         let introspected = introspector.introspect(client, parsed).unwrap();
@@ -1947,14 +1955,18 @@ RETURNING users.id, t.name, upper(users.name) AS shout;
         let view_cache = pgrpc::view_nullability::ViewNullabilityCache::new();
         let domain_index = pgrpc::domain_index::DomainIndex::empty();
         let composite_index = pgrpc::composite_index::CompositeIndex::empty();
+        let trigger_index = pgrpc::trigger_index::TriggerIndex::default();
+        let fn_index = pgrpc::fn_index::FunctionIndex::default();
+        let diagnostics = pgrpc::Diagnostics::default();
         let introspector = pgrpc::query_introspector::QueryIntrospector::new(
             &rel_index,
             &view_cache,
-            None,
+            &trigger_index,
             &domain_index,
             &composite_index,
+            &fn_index,
             None,
-            None,
+            &diagnostics,
         );
 
         let mut introspect = |name: &str| {

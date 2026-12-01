@@ -1,16 +1,15 @@
 //! The one emitter for "a struct with a field per result column, plus the
 //! code that reads it from a row".
 //!
-//! Query rows, function OUT/TABLE rows, composites and views all describe
-//! their struct as a [`RowShape`] and get the struct definitions from
-//! [`RowShape::emit_structs`] and the `TryFrom<Row>` impl from
+//! Query rows, composites and views all describe their struct as a
+//! [`RowShape`] and get the struct definitions from
+//! [`RowShape::emit_structs`]; a query row also gets its decoder from
 //! [`RowShape::emit_decoder`]. Columns named `prefix__field` can be folded
 //! into nested structs (see [`crate::column_grouping`]); a group whose columns
 //! all come from the nullable side of an outer join is `Option<Struct>`.
 //!
-//! What genuinely differs between the callers is data, not code: the
-//! attributes on each struct and field, the name a decode error reports, and
-//! how a column is located in the row ([`Decode`]).
+//! What differs between the callers is data, not code: the attributes on
+//! each struct and field, and the name a decode error reports.
 
 use crate::column_grouping::{group_by_double_underscore, GroupedField};
 use crate::ident::{dedupe_idents, ident_tokens, sql_to_rs_string, CaseType};
@@ -113,17 +112,6 @@ pub struct RowGroup {
 pub enum RowMember {
     Field(RowField),
     Group(RowGroup),
-}
-
-/// How the generated decoder finds a column in a row.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum Decode {
-    /// By name, resolved to positions once per result set: emits `COLUMNS`,
-    /// `decode_all` and `decode(row, at)` next to `TryFrom<Row>` (queries).
-    ResolvedName,
-    /// By name on every read (composites and views selected as rows).
-    /// `locals` binds each column to a local before the struct is built.
-    Name { locals: bool },
 }
 
 /// A row struct: its name and, in order, its fields and groups.
@@ -284,53 +272,27 @@ impl RowShape {
         }
     }
 
-    /// `impl TryFrom<tokio_postgres::Row>` for the row struct, plus whatever
-    /// else `decode` calls for.
-    pub fn emit_decoder(&self, decode: Decode) -> TokenStream {
-        let locals = decode == Decode::Name { locals: true };
-        let value = |f: &RowField| {
-            if locals {
-                let local = local_ident(f);
-                quote! { #local }
-            } else {
-                self.read(f, decode)
-            }
-        };
-        let bind = |f: &RowField| {
-            let local = local_ident(f);
-            let read = self.read(f, decode);
-            quote! { let #local = #read; }
+    /// The decoder of the row struct. Columns are found by name, resolved to
+    /// positions once per result set: `COLUMNS`, `decode_all` and
+    /// `decode(row, at)`, next to `TryFrom<Row>` for a single row.
+    pub fn emit_decoder(&self) -> TokenStream {
+        let assign = |f: &RowField| {
+            let ident = &f.ident;
+            let value = self.read(f);
+            quote! { #ident: #value }
         };
 
-        // Locals read before the struct is built (`locals` only).
-        let mut bindings: Vec<TokenStream> = Vec::new();
         let mut assignments: Vec<TokenStream> = Vec::new();
         for member in &self.members {
             match member {
-                RowMember::Field(f) => {
-                    let ident = &f.ident;
-                    let value = value(f);
-                    if locals {
-                        bindings.push(bind(f));
-                    }
-                    assignments.push(quote! { #ident: #value });
-                }
+                RowMember::Field(f) => assignments.push(assign(f)),
                 RowMember::Group(group) => {
                     let RowGroup { ident, struct_name, .. } = group;
-                    let fields = group.fields.iter().map(|f| {
-                        let ident = &f.ident;
-                        let value = value(f);
-                        quote! { #ident: #value }
-                    });
+                    let fields = group.fields.iter().map(assign);
                     let construct = quote! {
                         #struct_name {
                             #(#fields),*
                         }
-                    };
-                    let group_bindings: Vec<TokenStream> = if locals {
-                        group.fields.iter().map(bind).collect()
-                    } else {
-                        Vec::new()
                     };
                     if group.optional {
                         // Every member comes from the same outer-joined
@@ -339,17 +301,15 @@ impl RowShape {
                         // `NullProbe` accepts any Postgres type, where a
                         // typed sentinel would fail the type check for every
                         // column that is not of that type.
-                        let is_null = self.probe(&group.fields[0], decode);
+                        let is_null = self.probe(&group.fields[0]);
                         assignments.push(quote! {
                             #ident: if #is_null {
                                 None
                             } else {
-                                #(#group_bindings)*
                                 Some(#construct)
                             }
                         });
                     } else {
-                        bindings.extend(group_bindings);
                         assignments.push(quote! { #ident: #construct });
                     }
                 }
@@ -358,21 +318,6 @@ impl RowShape {
 
         let name = &self.name;
         let item = &self.item;
-        if decode != Decode::ResolvedName {
-            return quote! {
-                impl TryFrom<tokio_postgres::Row> for #name {
-                    type Error = super::errors::DecodeError;
-
-                    fn try_from(row: tokio_postgres::Row) -> Result<Self, Self::Error> {
-                        #(#bindings)*
-
-                        Ok(Self {
-                            #(#assignments),*
-                        })
-                    }
-                }
-            };
-        }
 
         // `decode(row, at)` reads column `i` of the generated list from
         // position `at[i]`.
@@ -416,46 +361,31 @@ impl RowShape {
         }
     }
 
-    /// `row.try_get(<column>)?`, a failure attributed to this struct and the
-    /// column as a `DecodeError`.
-    fn read(&self, f: &RowField, decode: Decode) -> TokenStream {
-        let (at, err) = self.locate(f, decode);
+    /// `row.try_get(<position>)?`, a failure attributed to this struct and
+    /// the column as a `DecodeError`.
+    fn read(&self, f: &RowField) -> TokenStream {
+        let (at, err) = self.locate(f);
         quote! { row.try_get(#at).map_err(#err)? }
     }
 
     /// Whether the column is NULL, read without committing to its type.
-    fn probe(&self, f: &RowField, decode: Decode) -> TokenStream {
-        let (at, err) = self.locate(f, decode);
-        let key = match decode {
-            Decode::Name { .. } => quote! { &str },
-            Decode::ResolvedName => quote! { usize },
-        };
+    fn probe(&self, f: &RowField) -> TokenStream {
+        let (at, err) = self.locate(f);
         quote! {
-            row.try_get::<#key, super::nullable::NullProbe>(#at)
+            row.try_get::<usize, super::nullable::NullProbe>(#at)
                 .map_err(#err)?
                 .is_null
         }
     }
 
     /// The `try_get` argument for a column and the `map_err` closure for it.
-    fn locate(&self, f: &RowField, decode: Decode) -> (TokenStream, TokenStream) {
-        let RowField { index, column, label, .. } = f;
+    fn locate(&self, f: &RowField) -> (TokenStream, TokenStream) {
+        let RowField { index, label, .. } = f;
         let item = &self.item;
-        let (at, position) = match decode {
-            Decode::ResolvedName => (quote! { at[#index] }, quote! { at[#index] }),
-            Decode::Name { .. } => (quote! { #column }, quote! { #index }),
-        };
-        (
-            at,
-            quote! { super::errors::DecodeError::at(#item, #label, #position) },
-        )
+        let at = quote! { at[#index] };
+        let err = quote! { super::errors::DecodeError::at(#item, #label, #at) };
+        (at, err)
     }
-}
-
-/// The local a column is bound to, named by position so that no column name
-/// can yield an invalid or clashing identifier.
-fn local_ident(f: &RowField) -> proc_macro2::Ident {
-    format_ident!("__c{}", f.index)
 }
 
 #[cfg(test)]
@@ -503,13 +433,11 @@ mod tests {
         let shape = shape(&[("id", false), ("o__a", true), ("o__b", true)]);
         assert!(compact(shape.emit_structs(&quote! {}, &quote! {})).contains("pubo:Option<RowO>"));
 
-        let resolved = compact(shape.emit_decoder(Decode::ResolvedName));
+        let resolved = compact(shape.emit_decoder());
         assert!(resolved.contains(r#"constCOLUMNS:[&'staticstr;3usize]=["id","o__a","o__b"];"#));
         assert!(resolved.contains("b:row.try_get(at[2usize])"));
-
-        let by_name = compact(shape.emit_decoder(Decode::Name { locals: true }));
-        assert!(by_name.contains(r#"let__c0=row.try_get("id")"#));
-        assert!(by_name.contains(r#"else{let__c1=row.try_get("o__a")"#), "{by_name}");
-        assert!(by_name.contains("Some(RowO{a:__c1,b:__c2})"));
+        // The group is read only past the probe of its first column.
+        assert!(resolved.contains("NullProbe>(at[1usize])"), "{resolved}");
+        assert!(resolved.contains("else{Some(RowO{a:row.try_get(at[1usize])"), "{resolved}");
     }
 }

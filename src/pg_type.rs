@@ -7,7 +7,7 @@ use crate::ident::{
 };
 use crate::parse_domain::non_null_cols_from_checks;
 use crate::row_struct::{
-    flat_layout, grouped_layout, Decode, FieldParts, RowMember, RowShape,
+    flat_layout, grouped_layout, FieldParts, RowMember, RowShape,
 };
 use itertools::izip;
 use postgres::Row;
@@ -287,8 +287,7 @@ fn composite_struct_attrs(
 }
 
 /// A struct with one field per attribute of a composite, with its by-name
-/// codec and `TryFrom<Row>` (used when a function returns rows of the type).
-/// `pg_names` are the type names the codec accepts. The write half of the
+/// codec. `pg_names` are the type names the codec accepts. The write half of the
 /// codec is only emitted with `to_sql`.
 fn flat_composite(
     rs_name: &TokenStream,
@@ -310,16 +309,12 @@ fn flat_composite(
     } else {
         quote! {}
     };
-    let try_from_impl = shape.emit_decoder(Decode::Name { locals: false });
-
     quote! {
         #struct_def
 
         #from_sql_impl
 
         #to_sql_impl
-
-        #try_from_impl
     }
 }
 
@@ -420,26 +415,10 @@ impl PgType {
     /// The Rust type for a value of this Postgres type, as written from
     /// inside a generated schema module (`super::schema::Name`).
     pub fn to_rust_ident(&self, types: &BTreeMap<OID, PgType>) -> TokenStream {
-        self.rust_type(types, true, &mut BTreeSet::new())
+        self.rust_type(types)
     }
 
-    /// The Rust type as written from a module that imports the schema
-    /// modules it needs (`schema::Name`), and the modules to import.
-    pub fn to_rust_ident_with_schemas(
-        &self,
-        types: &BTreeMap<OID, PgType>,
-    ) -> (TokenStream, BTreeSet<String>) {
-        let mut schemas = BTreeSet::new();
-        let tokens = self.rust_type(types, false, &mut schemas);
-        (tokens, schemas)
-    }
-
-    fn rust_type(
-        &self,
-        types: &BTreeMap<OID, PgType>,
-        via_super: bool,
-        schemas: &mut BTreeSet<String>,
-    ) -> TokenStream {
+    fn rust_type(&self, types: &BTreeMap<OID, PgType>) -> TokenStream {
         match self {
             // User-defined types live in their schema's module.
             PgType::Domain { schema, name, .. }
@@ -447,18 +426,13 @@ impl PgType {
             | PgType::Enum { schema, name, .. } => {
                 let schema_mod = schema_mod_ident(schema);
                 let type_name = sql_to_rs_ident(name, CaseType::Pascal);
-                schemas.insert(schema_mod.to_string());
-                if via_super {
-                    quote! { super::#schema_mod::#type_name }
-                } else {
-                    quote! { #schema_mod::#type_name }
-                }
+                quote! { super::#schema_mod::#type_name }
             }
             PgType::Array {
                 element_type_oid, ..
             } => {
                 let inner = match types.get(element_type_oid) {
-                    Some(element) => element.rust_type(types, via_super, schemas),
+                    Some(element) => element.rust_type(types),
                     None => no_rust_type(&format!("array element (oid {element_type_oid})")),
                 };
                 quote! { Vec<#inner> }
@@ -523,9 +497,8 @@ impl PgType {
     /// Generate code for a composite type (view/matview) with double-underscore
     /// column grouping. This produces nested structs for grouped columns.
     ///
-    /// Unlike regular composites, grouped composites do NOT derive
-    /// `postgres_types::FromSql`/`ToSql` because the struct shape doesn't match
-    /// the Postgres wire format. They only use `TryFrom<Row>`.
+    /// The grouped struct's shape doesn't match the Postgres wire format, so
+    /// its `FromSql`/`ToSql` go through a flat twin that does.
     #[allow(clippy::too_many_arguments)]
     fn to_rust_grouped_composite(
         rs_name: &TokenStream,
@@ -544,10 +517,6 @@ impl PgType {
             &composite_struct_attrs(schema, pg_name, comment, config),
             &quote! { #[derive(Debug, Clone, serde::Serialize, serde::Deserialize)] },
         );
-        // An optional group is probed first and its columns only read when it
-        // is present, so each column is bound to a local where it is read.
-        let try_from_impl = shape.emit_decoder(Decode::Name { locals: true });
-
         // Generate an inner flat struct that matches the Postgres wire format.
         // This is needed so that other composite types referencing this view
         // can still use FromSql/ToSql.
@@ -852,8 +821,6 @@ impl PgType {
             }
 
             #to_sql_impls
-
-            #try_from_impl
         }
     }
 }

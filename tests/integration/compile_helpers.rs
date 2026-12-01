@@ -38,6 +38,15 @@ pub fn create_test_cargo_project_with(
     conn_string: &str,
     configure: impl FnOnce(pgrpc::PgrpcBuilder) -> pgrpc::PgrpcBuilder,
 ) -> TempDir {
+    create_test_cargo_project_reporting(conn_string, configure).0
+}
+
+/// Like [`create_test_cargo_project_with`], also returning what the run
+/// reported.
+pub fn create_test_cargo_project_reporting(
+    conn_string: &str,
+    configure: impl FnOnce(pgrpc::PgrpcBuilder) -> pgrpc::PgrpcBuilder,
+) -> (TempDir, pgrpc::Diagnostics) {
     let temp_dir = TempDir::new().expect("Failed to create temp directory");
     let project_dir = temp_dir.path();
 
@@ -55,7 +64,7 @@ pub fn create_test_cargo_project_with(
             .output_path(&pgrpc_dir),
     );
 
-    builder.build().expect("Code generation should succeed");
+    let diagnostics = builder.build().expect("Code generation should succeed");
 
     write_lib_rs(project_dir);
 
@@ -86,7 +95,7 @@ pub fn create_test_cargo_project_with(
     std::fs::write(project_dir.join("Cargo.toml"), cargo_toml_content)
         .expect("Should write Cargo.toml");
 
-    temp_dir
+    (temp_dir, diagnostics)
 }
 
 /// Write `src/lib.rs` so that it re-exports every generated module.

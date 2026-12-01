@@ -2,7 +2,6 @@ use crate::annotations::{self, Site};
 use crate::config::Config;
 use crate::exceptions::PgException;
 use crate::fn_index::FunctionIndex;
-use crate::ident::schema_mod_ident;
 use crate::pg_type::{field_serde_attrs, unsupported_type, PgType};
 use crate::rel_index::RelIndex;
 use crate::ty_index::TypeIndex;
@@ -250,6 +249,9 @@ fn format_tokens(tokens: &TokenStream) -> String {
 }
 
 /// Lint suppressions prepended to every generated module file.
+/// How every generated module file has always begun (see [`WARNING_IGNORES`]).
+pub const GENERATED_MODULE_PREFIX: &str = "#![allow(dead_code)]\n";
+
 const WARNING_IGNORES: &str = "#![allow(dead_code)]\n#![allow(unused_variables)]\n#![allow(unused_imports)]\n#![allow(unused_mut)]\n#![allow(non_snake_case)]\n\n";
 
 /// Check every `@pgrpc_*` annotation the run has read: on all indexed
@@ -348,20 +350,17 @@ pub fn codegen_split(
     // Generate unified error types
     let error_types_code = generate_unified_errors(fn_index, &table_constraints, config);
 
-    // Generate types and collect referenced schemas
-    let (type_def_code, mut schema_refs) = codegen_types_with_refs(ty_index, config);
-
     let mut schema_code: BTreeMap<SchemaName, Module> = BTreeMap::new();
-    for (schema, units) in type_def_code {
-        let referenced_schemas = schema_refs.remove(&schema).unwrap_or_default();
-        let module = schema_code.entry(schema.clone()).or_default();
-        module.header = schema_header(&schema, referenced_schemas);
+    for (schema, units) in codegen_types(ty_index, config) {
+        let module = schema_code.entry(schema).or_default();
+        // Fields name the shared codecs in `#[serde(with = "date_serde")]`.
+        module.header = datetime_serde_reexport();
         for (name, tokens) in units {
             module.add_unit(&name, tokens);
         }
     }
 
-    let shared = shared_modules(error_types_code, config)
+    let shared = shared_modules(error_types_code, ty_index, config)
         .into_iter()
         .map(|(module, code)| (module, Module::single(code)))
         .collect();
@@ -369,43 +368,17 @@ pub fn codegen_split(
     Ok((schema_code, shared))
 }
 
-/// The head of one schema module: imports of the schema modules it refers
-/// to and the shared runtime modules. Its types and functions follow as units.
-fn schema_header(schema: &SchemaName, referenced_schemas: BTreeSet<SchemaName>) -> TokenStream {
-    // Generate use statements for referenced schemas
-    let schema_imports: Vec<TokenStream> = referenced_schemas
-        .into_iter()
-        .filter(|s| s != schema) // Don't import self
-        .map(|s| {
-            let schema_ident = schema_mod_ident(&s);
-            quote! { use super::#schema_ident; }
-        })
-        .collect();
-
-    // The shared runtime modules that used to be defined in every
-    // schema module, still reachable under their old paths.
-    let datetime_serde = datetime_serde_reexport();
-
-    quote! {
-            #(#schema_imports)*
-
-            use postgres_types::private::BytesMut;
-            use postgres_types::{IsNull, ToSql, Type};
-            use rust_decimal::Decimal;
-            use postgis_butmaintained::ewkb;
-
-            #datetime_serde
-            pub use super::tsvector;
-        }
-}
-
 /// The modules generated once and shared by every schema module, `queries`,
 /// `tasks` and `custom_errors`, by module name.
 fn shared_modules(
     error_types_code: TokenStream,
+    ty_index: &TypeIndex,
     config: &Config,
 ) -> Vec<(&'static str, TokenStream)> {
-    vec![
+    let uses_tsvector = ty_index
+        .iter()
+        .any(|(oid, t)| ty_index.is_used(*oid) && matches!(t, PgType::TsVector | PgType::TsQuery));
+    let mut modules = vec![
         // The `Query` trait, and what prepares and runs a statement: every
         // query's `exec` goes through it, as `super::runtime::*`.
         ("runtime", generate_runtime_module(config)),
@@ -424,10 +397,13 @@ fn shared_modules(
         // Serde codecs for date and timestamp fields, named by
         // `#[serde(with = ...)]` in every module that has such a field.
         (DATETIME_SERDE_MODULE, generate_datetime_serde_module()),
-        // `TsVector` / `TsQuery`, one definition for all schemas:
-        // `super::tsvector::TsVector`.
-        (TSVECTOR_MODULE, generate_tsvector_module()),
-    ]
+    ];
+    // `TsVector` / `TsQuery`, one definition for all schemas:
+    // `super::tsvector::TsVector`. Only where a type in use is one.
+    if uses_tsvector {
+        modules.push((TSVECTOR_MODULE, generate_tsvector_module()));
+    }
+    modules
 }
 
 /// Codegen for the shared `runtime` module: the `Query` trait every query
@@ -797,97 +773,21 @@ fn generate_nullable_module() -> TokenStream {
 /// Each schema's types, as (name, code).
 type TypeUnits = BTreeMap<SchemaName, Vec<(String, TokenStream)>>;
 
-/// Generate type definitions and collect referenced schemas
-fn codegen_types_with_refs(
-    type_index: &TypeIndex,
-    config: &Config,
-) -> (TypeUnits, BTreeMap<SchemaName, BTreeSet<SchemaName>>) {
-    let mut schema_refs: BTreeMap<SchemaName, BTreeSet<SchemaName>> = BTreeMap::new();
-
-    let type_code: BTreeMap<SchemaName, Vec<(String, TokenStream, BTreeSet<String>)>> = type_index
+/// The definition of every type in use, by schema.
+fn codegen_types(type_index: &TypeIndex, config: &Config) -> TypeUnits {
+    type_index
         .deref()
         .iter()
         // Only what a query, a task or an error uses.
         .filter(|(oid, _)| type_index.is_used(**oid))
         .map(|(oid, t)| {
-            let schema = t.schema();
             let tokens = t.to_rust(type_index, config, type_index.is_written(*oid));
-            let refs = collect_type_refs(t, type_index);
-            (schema, (t.name().to_string(), tokens, refs))
+            (t.schema(), (t.name().to_string(), tokens))
         })
-        .filter(|(_, (_, tokens, _))| !tokens.is_empty())
+        .filter(|(_, (_, tokens))| !tokens.is_empty())
         .into_group_map()
         .into_iter()
-        .collect();
-
-    let result: TypeUnits = type_code
-        .into_iter()
-        .map(|(schema, items)| {
-            let mut all_refs = BTreeSet::new();
-            let units: Vec<(String, TokenStream)> = items
-                .into_iter()
-                .map(|(name, tokens, refs)| {
-                    all_refs.extend(refs);
-                    (name, tokens)
-                })
-                .collect();
-
-            schema_refs.insert(schema.clone(), all_refs);
-
-            (schema, units)
-        })
-        .collect();
-
-    (result, schema_refs)
-}
-
-/// Collect all schema references for a type
-fn collect_type_refs(pg_type: &PgType, type_index: &TypeIndex) -> BTreeSet<String> {
-    let mut refs = BTreeSet::new();
-
-    match pg_type {
-        PgType::Composite { fields, .. } => {
-            for field in fields {
-                if let Some(field_type) = type_index.get(&field.type_oid) {
-                    if let Some(schema) = get_type_schema(field_type) {
-                        refs.insert(schema);
-                    }
-                    refs.extend(collect_type_refs(field_type, type_index));
-                }
-            }
-        }
-        PgType::Domain { type_oid, .. } => {
-            if let Some(base_type) = type_index.get(type_oid) {
-                if let Some(schema) = get_type_schema(base_type) {
-                    refs.insert(schema);
-                }
-                refs.extend(collect_type_refs(base_type, type_index));
-            }
-        }
-        PgType::Array {
-            element_type_oid, ..
-        } => {
-            if let Some(elem_type) = type_index.get(element_type_oid) {
-                if let Some(schema) = get_type_schema(elem_type) {
-                    refs.insert(schema);
-                }
-                refs.extend(collect_type_refs(elem_type, type_index));
-            }
-        }
-        _ => {}
-    }
-
-    refs
-}
-
-/// Get the schema of a type if it's a user-defined type
-fn get_type_schema(pg_type: &PgType) -> Option<String> {
-    match pg_type {
-        PgType::Domain { schema, .. }
-        | PgType::Composite { schema, .. }
-        | PgType::Enum { schema, .. } => Some(schema.clone()),
-        _ => None,
-    }
+        .collect()
 }
 
 /// Generate unified error types for all functions
@@ -1755,7 +1655,7 @@ fn generate_row_struct(
     type_index: &TypeIndex,
 ) -> TokenStream {
     use crate::ident::{sql_to_rs_string, CaseType};
-    use crate::row_struct::{grouped_layout, Decode, FieldParts, RowShape};
+    use crate::row_struct::{grouped_layout, FieldParts, RowShape};
 
     let layout = grouped_layout(
         columns
@@ -1788,7 +1688,7 @@ fn generate_row_struct(
 
     let derives = quote! { #[derive(Debug, Clone, serde::Serialize)] };
     let structs = shape.emit_structs(&derives, &derives);
-    let decoder = shape.emit_decoder(Decode::ResolvedName);
+    let decoder = shape.emit_decoder();
     quote! {
         #structs
 

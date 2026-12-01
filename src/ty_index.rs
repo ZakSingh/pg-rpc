@@ -5,7 +5,7 @@ use crate::view_nullability::ViewNullabilityCache;
 use anyhow::Context;
 use postgres::Client;
 use std::collections::{BTreeMap, BTreeSet, HashMap};
-use std::ops::{Deref, DerefMut};
+use std::ops::Deref;
 
 const TYPES_INTROSPECTION_QUERY: &str = include_str!("./queries/type_introspection.sql");
 
@@ -27,12 +27,6 @@ impl Deref for TypeIndex {
 
     fn deref(&self) -> &Self::Target {
         &self.types
-    }
-}
-
-impl DerefMut for TypeIndex {
-    fn deref_mut(&mut self) -> &mut Self::Target {
-        &mut self.types
     }
 }
 
@@ -223,6 +217,7 @@ impl TypeIndex {
     pub fn apply_view_nullability_from_cache(
         &mut self,
         nullability_cache: &ViewNullabilityCache,
+        diagnostics: &crate::diagnostics::Diagnostics,
     ) -> anyhow::Result<()> {
         log::info!("Applying view nullability from pre-built cache");
 
@@ -270,7 +265,7 @@ impl TypeIndex {
                     // Inference already proves it: the annotation is dead
                     // weight, and hides a later change that makes it wrong.
                     if nullability_map.get(&field.name).is_some_and(|cn| cn.is_not_null()) {
-                        crate::annotations::warn_redundant(
+                        diagnostics.redundant_not_null(
                             &format!("view {}.{}", schema, name),
                             &field.name,
                         );

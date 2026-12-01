@@ -20,7 +20,7 @@
 //!
 //! A function left `VOLATILE` whose body only reads is the usual reason a
 //! plain read is not read-only. Bodies are not trusted to make a query
-//! read-only, but such a function is reported (see [`stable_hints`]) so its
+//! read-only, but such a function is reported (see [`Diagnostics::stable_hints`]) so its
 //! author can declare it `STABLE`; Postgres then enforces that it does not
 //! write.
 //!
@@ -29,6 +29,7 @@
 
 use crate::call_graph::{call_target, CallTarget};
 use crate::codegen::OID;
+use crate::diagnostics::Diagnostics;
 use crate::fn_index::FunctionIndex;
 use crate::pg_rel::PgRelKind;
 use crate::ast::walk_statements;
@@ -36,7 +37,7 @@ use crate::rel_index::RelIndex;
 use pg_query::protobuf as pb;
 use pg_query::protobuf::node::Node as N;
 use crate::pg_fn::PgFn;
-use once_cell::sync::Lazy;
+use std::sync::LazyLock;
 use regex::Regex;
 use std::collections::{BTreeSet, HashMap};
 use std::sync::Mutex;
@@ -45,22 +46,12 @@ use std::sync::Mutex;
 /// DDL, dynamic SQL, row locks, transaction control, sequence and setting
 /// changes. Deliberately crude (it also sees comments): a function with any
 /// of these is simply not suggested.
-static MAY_WRITE: Lazy<Regex> = Lazy::new(|| {
+static MAY_WRITE: LazyLock<Regex> = LazyLock::new(|| {
     Regex::new(
         r"(?i)\b(insert|update|delete|merge|truncate|execute|copy|notify|listen|lock|create|drop|alter|refresh|call|commit|rollback|nextval|setval|set_config|share|set\s+local)\b",
     )
     .unwrap()
 });
-
-/// `schema.function` of every function reported so far as `VOLATILE` but
-/// apparently only reading.
-static STABLE_HINTS: Mutex<BTreeSet<String>> = Mutex::new(BTreeSet::new());
-
-/// The functions that keep a query from being read-only only by being
-/// declared `VOLATILE`: nothing in their body, or in what they call, writes.
-pub fn stable_hints() -> Vec<String> {
-    STABLE_HINTS.lock().unwrap().iter().cloned().collect()
-}
 
 /// Built-in functions that are `VOLATILE` because their result changes from
 /// call to call, not because they change anything. They run on a standby.
@@ -77,16 +68,22 @@ const VOLATILE_BUT_READ_ONLY: &[&str] = &[
 pub struct ReadOnlyAnalyzer<'a> {
     rel_index: &'a RelIndex,
     fn_index: &'a FunctionIndex,
+    diagnostics: &'a Diagnostics,
     /// Per view: why reading it is not read-only, `None` if it is. Queries
     /// are analyzed in parallel and mostly read the same views.
     views: Mutex<HashMap<OID, Option<String>>>,
 }
 
 impl<'a> ReadOnlyAnalyzer<'a> {
-    pub fn new(rel_index: &'a RelIndex, fn_index: &'a FunctionIndex) -> Self {
+    pub fn new(
+        rel_index: &'a RelIndex,
+        fn_index: &'a FunctionIndex,
+        diagnostics: &'a Diagnostics,
+    ) -> Self {
         Self {
             rel_index,
             fn_index,
+            diagnostics,
             views: Mutex::new(HashMap::new()),
         }
     }
@@ -141,13 +138,7 @@ impl<'a> ReadOnlyAnalyzer<'a> {
                     .resolve_unique(&target)
                     .is_some_and(|f| self.only_reads(f, &mut BTreeSet::new()));
                 if only_reads {
-                    let name = format!("{}.{}", schema, target.name);
-                    if STABLE_HINTS.lock().unwrap().insert(name.clone()) {
-                        log::warn!(
-                            "{name} is VOLATILE but looks like it only reads; declare it STABLE \
-                             and the queries that call it can be READ_ONLY"
-                        );
-                    }
+                    self.diagnostics.stable_hint(&format!("{}.{}", schema, target.name));
                 }
                 Some(format!(
                     "it calls {}.{}, which is VOLATILE{}",
@@ -282,7 +273,7 @@ mod tests {
 
     fn blocker(sql: &str) -> Option<String> {
         let (rel_index, fn_index) = (rel_index(), fn_index());
-        ReadOnlyAnalyzer::new(&rel_index, &fn_index).blocker(&pg_query::parse(sql).unwrap())
+        ReadOnlyAnalyzer::new(&rel_index, &fn_index, &Diagnostics::default()).blocker(&pg_query::parse(sql).unwrap())
     }
 
     #[test]

@@ -1,5 +1,5 @@
 use crate::config::{Config, ErrorsConfig};
-use crate::constraint_analysis::{extract_queries, RelDep};
+use crate::constraint_analysis::RelDep;
 use crate::ident::sql_to_rs_ident;
 use crate::ident::CaseType::Pascal;
 use crate::sql_state::{SqlState, SYM_SQL_STATE_TO_CODE};
@@ -34,22 +34,21 @@ impl PgException {
     }
 }
 
-/// Get exceptions from a function body JSON parse, given the relation
-/// dependencies already extracted from it (with trigger exceptions populated
-/// if the caller wants them).
+/// Get exceptions from a function body JSON parse, given the statements and
+/// expressions already parsed out of it (`queries`, from `extract_queries`)
+/// and the relation dependencies extracted from those (with trigger
+/// exceptions populated if the caller wants them).
 ///
 /// Constraint violations are not part of the result: callers derive those
-/// from `rel_deps` directly. `_rel_index` is unused and kept only so existing
-/// call sites keep compiling.
+/// from `rel_deps` directly.
 pub fn get_exceptions_from_deps(
     parsed: &Value,
+    queries: &[ParseResult],
     rel_deps: &[RelDep],
-    _rel_index: &crate::rel_index::RelIndex,
     errors_config: Option<&ErrorsConfig>,
-    scope: &str,
 ) -> anyhow::Result<Vec<PgException>> {
     let (raised_sql_states, custom_errors) =
-        get_raised_sql_states_and_custom_errors(parsed, errors_config, scope)?;
+        get_raised_sql_states_and_custom_errors(parsed, queries, errors_config)?;
 
     // Collect trigger exceptions from all relation dependencies
     let trigger_exceptions = rel_deps
@@ -71,8 +70,8 @@ pub fn get_exceptions_from_deps(
 /// Collect all explicit raise sqlstate codes and custom error types
 fn get_raised_sql_states_and_custom_errors(
     fn_json: &Value,
+    queries: &[ParseResult],
     errors_config: Option<&ErrorsConfig>,
-    scope: &str,
 ) -> anyhow::Result<(BTreeSet<SqlState>, BTreeSet<String>)> {
     let sql_states = raised_sql_states(fn_json)?;
 
@@ -82,8 +81,7 @@ fn get_raised_sql_states_and_custom_errors(
         // Every statement *and* bare expression of the body: the raise helper
         // may be called from an assignment or a condition as well as from
         // `CALL` / `PERFORM`.
-        let queries = extract_queries(fn_json, scope);
-        custom_errors.extend(extract_custom_errors_from_queries(&queries, config));
+        custom_errors.extend(extract_custom_errors_from_queries(queries, config));
 
         // A hand-written `RAISE ... USING HINT = 'application/json', MESSAGE =
         // jsonb_build_object('type', 'some_error', ...)` is the same contract
@@ -249,7 +247,7 @@ fn raised_sql_states(fn_json: &Value) -> anyhow::Result<BTreeSet<SqlState>> {
 /// Error type names from `RAISE` statements that set `HINT = 'application/json'`
 /// and build their message with a literal `'type', '<name>'` pair.
 fn json_hint_raise_types(fn_json: &Value) -> anyhow::Result<BTreeSet<String>> {
-    static TYPE_LITERAL: once_cell::sync::Lazy<regex::Regex> = once_cell::sync::Lazy::new(|| {
+    static TYPE_LITERAL: std::sync::LazyLock<regex::Regex> = std::sync::LazyLock::new(|| {
         regex::Regex::new(r#"'type'\s*,\s*'([A-Za-z_][A-Za-z0-9_]*)'"#).unwrap()
     });
 
@@ -331,7 +329,16 @@ fn get_assert_exceptions(parsed: &Value) -> anyhow::Result<Vec<PgException>> {
 #[cfg(test)]
 mod test {
     use super::*;
+    use crate::constraint_analysis::extract_queries;
     use pg_query::parse_plpgsql;
+
+    fn raised(
+        fn_json: &Value,
+        errors_config: Option<&ErrorsConfig>,
+    ) -> anyhow::Result<(BTreeSet<SqlState>, BTreeSet<String>)> {
+        let queries = extract_queries(fn_json, "test");
+        get_raised_sql_states_and_custom_errors(fn_json, &queries, errors_config)
+    }
 
     fn states_of(body: &str) -> BTreeSet<String> {
         let def = format!(
@@ -468,11 +475,7 @@ mod test {
     }
 
     fn custom_errors_of(body: &str, raise_function: &str) -> BTreeSet<String> {
-        get_raised_sql_states_and_custom_errors(
-            &plpgsql(body),
-            Some(&errors_config(raise_function)),
-            "test",
-        )
+        raised(&plpgsql(body), Some(&errors_config(raise_function)))
         .unwrap()
         .1
     }
@@ -577,7 +580,7 @@ mod test {
         "#;
 
         let (exceptions, _) =
-            get_raised_sql_states_and_custom_errors(&parse_plpgsql(fn_def)?, None, "test")?;
+            raised(&parse_plpgsql(fn_def)?, None)?;
 
         assert_eq!(exceptions.len(), 5);
 
@@ -610,7 +613,7 @@ mod test {
         };
 
         let (_sql_states, custom_errors) =
-            get_raised_sql_states_and_custom_errors(&parsed, Some(&errors_config), "test")?;
+            raised(&parsed, Some(&errors_config))?;
 
         // Should detect both custom error types
         assert!(
@@ -647,7 +650,7 @@ mod test {
         };
 
         let (sql_states, _custom_errors) =
-            get_raised_sql_states_and_custom_errors(&parsed, Some(&errors_config), "test")?;
+            raised(&parsed, Some(&errors_config))?;
 
         // Should detect the SQLSTATE 23505 (unique violation)
         assert!(
@@ -679,7 +682,7 @@ mod test {
         };
 
         let (_sql_states, custom_errors) =
-            get_raised_sql_states_and_custom_errors(&parsed, Some(&errors_config), "test")?;
+            raised(&parsed, Some(&errors_config))?;
 
         // Should detect the validation_error type
         assert!(
@@ -710,7 +713,7 @@ mod test {
         };
 
         let (_sql_states, custom_errors) =
-            get_raised_sql_states_and_custom_errors(&parsed, Some(&errors_config), "test")?;
+            raised(&parsed, Some(&errors_config))?;
 
         // Should detect custom error with different function name
         assert!(

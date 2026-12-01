@@ -3,7 +3,7 @@ use crate::pg_rel::PgRel;
 use anyhow::Context;
 use postgres::Client;
 use std::collections::{BTreeMap, HashMap, HashSet};
-use std::ops::{Deref, DerefMut};
+use std::ops::Deref;
 use std::sync::OnceLock;
 
 const RELATION_INTROSPECTION_QUERY: &str = include_str!("./queries/relation_introspection.sql");
@@ -52,7 +52,9 @@ impl Deref for RelIndex {
     }
 }
 
-impl DerefMut for RelIndex {
+/// Fixtures are built by inserting into the map.
+#[cfg(test)]
+impl std::ops::DerefMut for RelIndex {
     fn deref_mut(&mut self) -> &mut Self::Target {
         // Whatever the caller changes, the name index is rebuilt afterwards.
         self.by_name = OnceLock::new();

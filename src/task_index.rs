@@ -1,99 +1,29 @@
 use crate::codegen::OID;
-use crate::config::{Config, TaskQueueConfig};
-use crate::db::{
-    check_schema_composites, composite_type_oids, load_schema_composites, SchemaComposite,
-};
+use crate::config::TaskQueueConfig;
+use crate::db::SchemaComposite;
 use crate::ident::{sql_to_rs_string, CaseType};
+use crate::payload::{payload_struct, PayloadIndex};
 use crate::pg_type::PgType;
-use crate::ty_index::TypeIndex;
-use postgres::Client;
 use proc_macro2::TokenStream;
 use quote::{format_ident, quote};
-use std::collections::{BTreeMap, BTreeSet};
-use std::ops::{Deref, DerefMut};
+use std::collections::BTreeMap;
 
-/// The composite types of the task schema, keyed (and emitted) by name.
-#[derive(Debug, Default)]
-pub struct TaskIndex(BTreeMap<String, SchemaComposite>);
-
-impl Deref for TaskIndex {
-    type Target = BTreeMap<String, SchemaComposite>;
-
-    fn deref(&self) -> &Self::Target {
-        &self.0
-    }
-}
-
-impl DerefMut for TaskIndex {
-    fn deref_mut(&mut self) -> &mut Self::Target {
-        &mut self.0
-    }
-}
-
-impl TaskIndex {
-    /// Construct the task index by introspecting the configured task schema
-    pub fn new(db: &mut Client, task_config: &TaskQueueConfig) -> anyhow::Result<Self> {
-        let types = load_schema_composites(db, &task_config.schema)?;
-        check_schema_composites(&types, &task_config.schema, false)?;
-        Ok(Self::from_types(types))
-    }
-
-    fn from_types(types: impl IntoIterator<Item = SchemaComposite>) -> Self {
-        Self(types.into_iter().map(|t| (t.name.clone(), t)).collect())
-    }
-
-    /// Check if the index is empty (no task types found)
-    pub fn is_empty(&self) -> bool {
-        self.0.is_empty()
-    }
-}
-
-/// Collect all type OIDs from task types in the database
-pub fn collect_task_type_oids(
-    db_client: &mut postgres::Client,
-    task_config: &TaskQueueConfig,
-) -> anyhow::Result<Vec<OID>> {
-    Ok(composite_type_oids(&load_schema_composites(
-        db_client,
-        &task_config.schema,
-    )?))
-}
-
-/// Generate task payload enum from task index
+/// The task payload structs and the `TaskPayload` enum over them. Nothing
+/// without task types.
 pub fn generate_task_enum(
-    task_index: &TaskIndex,
-    type_index: &TypeIndex,
-    config: &Config,
-) -> (TokenStream, BTreeSet<String>) {
-    task_enum(task_index, type_index.deref(), config)
-}
-
-fn task_enum(
-    task_index: &TaskIndex,
-    type_index: &BTreeMap<OID, PgType>,
-    config: &Config,
-) -> (TokenStream, BTreeSet<String>) {
-    let mut referenced_schemas = BTreeSet::new();
-
+    task_index: &PayloadIndex,
+    types: &BTreeMap<OID, PgType>,
+    task_config: &TaskQueueConfig,
+) -> TokenStream {
     if task_index.is_empty() {
-        return (TokenStream::new(), referenced_schemas);
+        return TokenStream::new();
     }
-
-    let Some(task_config) = config.task_queue.as_ref() else {
-        log::error!(
-            "Task types were introspected but no task_queue configuration is present; \
-             no task payload code is generated"
-        );
-        return (TokenStream::new(), referenced_schemas);
-    };
 
     // First, generate all payload structs
     let payload_structs: Vec<TokenStream> = task_index
         .values()
         .map(|task_type| {
-            let (struct_def, schemas) = generate_payload_struct(task_type, type_index, config);
-            referenced_schemas.extend(schemas);
-            struct_def
+            payload_struct(task_type, task_index.schema(), &payload_struct_name(task_type), types)
         })
         .collect();
 
@@ -196,103 +126,19 @@ fn task_enum(
         }
     };
 
-    (enum_code, referenced_schemas)
+    enum_code
 }
 
-/// Generate a payload struct for a task type
-fn generate_payload_struct(
-    task_type: &SchemaComposite,
-    type_index: &BTreeMap<OID, PgType>,
-    config: &Config,
-) -> (TokenStream, BTreeSet<String>) {
-    let mut referenced_schemas = BTreeSet::new();
-    let struct_name = format_ident!(
-        "{}Payload",
-        sql_to_rs_string(&task_type.name, CaseType::Pascal)
-    );
-
-    // Get the task queue schema from config
-    let task_schema = config
-        .task_queue
-        .as_ref()
-        .map(|tc| tc.schema.as_str())
-        .unwrap_or("tasks");
-
-    let fields: Vec<TokenStream> = task_type
-        .fields
-        .iter()
-        .map(|field| {
-            let field_name = format_ident!("{}", sql_to_rs_string(&field.name, CaseType::Snake));
-            let pg_field_name = &field.name;
-
-            // Fields are nullable unless annotated `@pgrpc_not_null`, on the
-            // field or by name on the type (see `SchemaComposite::is_nullable`).
-            let is_nullable = task_type.is_nullable(field);
-
-            let (base_type, datetime_serde_attr) = match type_index.get(&field.type_oid) {
-                Some(pg_type) => {
-                    let (type_tokens, schemas) = pg_type.to_rust_ident_with_schemas(type_index);
-                    referenced_schemas.extend(schemas);
-                    (
-                        type_tokens,
-                        crate::pg_type::generate_datetime_serde_attr(pg_type, is_nullable),
-                    )
-                }
-                // Every field type is collected by `collect_task_type_oids`,
-                // so this means type introspection skipped it. Guessing a
-                // Rust type from the type's name would produce a payload that
-                // fails to (de)serialize; `serde_json::Value` round-trips
-                // whatever JSON the task carries.
-                None => {
-                    log::warn!(
-                        "Task type {}.{}: field `{}` has type {} which was not introspected; \
-                         generating it as serde_json::Value",
-                        task_schema,
-                        task_type.name,
-                        field.name,
-                        field.postgres_type
-                    );
-                    (quote! { serde_json::Value }, None)
-                }
-            };
-
-            let rust_type = if is_nullable {
-                quote! { Option<#base_type> }
-            } else {
-                base_type
-            };
-            let serde_attr = if is_nullable {
-                quote! { #[serde(rename = #pg_field_name, default)] }
-            } else {
-                quote! { #[serde(rename = #pg_field_name)] }
-            };
-
-            quote! {
-                #serde_attr
-                #datetime_serde_attr
-                pub #field_name: #rust_type
-            }
-        })
-        .collect();
-
-    let payload_struct = quote! {
-        #[derive(Debug, Clone, serde::Serialize, serde::Deserialize)]
-        pub struct #struct_name {
-            #(#fields),*
-        }
-    };
-
-    (payload_struct, referenced_schemas)
+/// `{Task}Payload`
+fn payload_struct_name(task_type: &SchemaComposite) -> proc_macro2::Ident {
+    format_ident!("{}Payload", sql_to_rs_string(&task_type.name, CaseType::Pascal))
 }
 
 /// Generate a single task variant: a tuple variant wrapping the payload
 /// struct (which exists, empty, even for a task with no fields).
 fn generate_task_variant(task_type: &SchemaComposite) -> TokenStream {
     let variant_name = format_ident!("{}", sql_to_rs_string(&task_type.name, CaseType::Pascal));
-    let payload_struct_name = format_ident!(
-        "{}Payload",
-        sql_to_rs_string(&task_type.name, CaseType::Pascal)
-    );
+    let payload_struct_name = payload_struct_name(task_type);
     let task_name = &task_type.name;
 
     quote! {
@@ -320,17 +166,8 @@ mod tests {
         ])
     }
 
-    fn config() -> Config {
-        Config {
-            task_queue: Some(TaskQueueConfig {
-                schema: "tasks".to_string(),
-                table_schema: "mq".to_string(),
-                table_name: "task".to_string(),
-                task_name_column: "task_name".to_string(),
-                payload_column: "payload".to_string(),
-            }),
-            ..Default::default()
-        }
+    fn config() -> TaskQueueConfig {
+        TaskQueueConfig::new("tasks")
     }
 
     /// Token text with all whitespace removed, so assertions do not depend on
@@ -340,7 +177,7 @@ mod tests {
     }
 
     fn payload_struct(task_type: &SchemaComposite) -> String {
-        squash(&generate_payload_struct(task_type, &types(), &config()).0)
+        squash(&super::payload_struct(task_type, "tasks", &payload_struct_name(task_type), &types()))
     }
 
     #[test]
@@ -425,12 +262,11 @@ mod tests {
 
     #[test]
     fn enum_covers_every_task_in_name_order() {
-        let index = TaskIndex::from_types([
+        let index = PayloadIndex::from_types("tasks", [
             composite("send_verification_code", 2, None, vec![field("email", TEXT, None)]),
             composite("cleanup_files", 1, None, vec![]),
         ]);
-        let (tokens, _) = task_enum(&index, &types(), &config());
-        let generated = squash(&tokens);
+        let generated = squash(&generate_task_enum(&index, &types(), &config()));
 
         // Payload structs, variants, and both match-arm lists.
         for expected in [
@@ -447,7 +283,7 @@ mod tests {
     }
 
     #[test]
-    fn enum_reports_schemas_of_user_defined_field_types() {
+    fn user_defined_field_types_are_named_through_their_schema_module() {
         let mut types = types();
         types.insert(
             5000,
@@ -458,25 +294,16 @@ mod tests {
                 comment: None,
             },
         );
-        let index = TaskIndex::from_types([composite(
-            "charge",
-            1,
-            None,
-            vec![field("currency", 5000, None)],
-        )]);
-        let (tokens, schemas) = task_enum(&index, &types, &config());
-        assert!(squash(&tokens).contains("pubcurrency:Option<billing::Currency>"));
-        assert_eq!(schemas, BTreeSet::from(["billing".to_string()]));
+        let index = PayloadIndex::from_types(
+            "tasks",
+            [composite("charge", 1, None, vec![field("currency", 5000, None)])],
+        );
+        let generated = squash(&generate_task_enum(&index, &types, &config()));
+        assert!(generated.contains("pubcurrency:Option<super::billing::Currency>"), "{generated}");
     }
 
     #[test]
-    fn nothing_is_generated_without_tasks_or_without_config() {
-        let (tokens, schemas) = task_enum(&TaskIndex::default(), &types(), &config());
-        assert!(tokens.is_empty() && schemas.is_empty());
-
-        // Task types but no `task_queue` section: skipped, not a panic.
-        let index = TaskIndex::from_types([composite("t", 1, None, vec![])]);
-        let (tokens, _) = task_enum(&index, &types(), &Config::default());
-        assert!(tokens.is_empty());
+    fn nothing_is_generated_without_tasks() {
+        assert!(generate_task_enum(&PayloadIndex::default(), &types(), &config()).is_empty());
     }
 }

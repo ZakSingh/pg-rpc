@@ -119,6 +119,14 @@ that map to the same module name. The errors and tasks schemas are the exception
 payload types live in `custom_errors` and `tasks`. The generated modules refer to each
 other as `super::<module>`, so keep them together in one directory.
 
+`tsvector` is only written when a type in use is a `tsvector` or `tsquery` (its name is
+reserved either way). A module file an earlier run generated and this one did not (a
+schema that no longer has a type in use) is deleted, with its directory of units; files
+pgrpc did not generate are left alone.
+
+`build()` returns what the run noticed that is not an error: `redundant_annotations()`,
+`redundant_casts()` and `stable_hints()`. The same is summarized on stderr.
+
 ### Query targets
 
 Every query matched by `query_path` is generated into the main output. In a workspace where

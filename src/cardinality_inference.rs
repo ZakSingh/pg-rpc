@@ -1,4 +1,5 @@
 use crate::ast::{self, first_stmt, name_parts};
+use crate::builtins::{self, builtin_name};
 use crate::call_graph::CallTarget;
 use crate::fn_index::FunctionIndex;
 use crate::pg_constraint::Constraint;
@@ -88,19 +89,11 @@ pub enum InferenceReason {
     /// SELECT without a FROM clause and without set-returning functions
     SelectWithoutFrom,
     /// WHERE clause matches primary key columns
-    PrimaryKeyMatch { table: String, columns: Vec<String> },
+    PrimaryKeyMatch,
     /// WHERE clause matches unique constraint columns
-    UniqueConstraintMatch {
-        table: String,
-        constraint_name: String,
-        columns: Vec<String>,
-    },
+    UniqueConstraintMatch,
     /// WHERE clause matches unique constraint with to-one joins
-    UniqueMatchWithJoins {
-        base_table: String,
-        columns: Vec<String>,
-        joins: Vec<String>,
-    },
+    UniqueMatchWithJoins,
     /// `SELECT f(...)` of a function returning `void`
     VoidFunctionCall,
     /// `CALL` of a known procedure
@@ -117,13 +110,6 @@ pub enum InferenceReason {
 }
 
 const VOID_TYPE_OID: u32 = 2278;
-
-/// Internal type to track which uniqueness constraint matched
-#[derive(Debug, Clone)]
-enum MatchedConstraint {
-    PrimaryKey,
-    Unique { name: String },
-}
 
 /// A table reference as written in the query.
 #[derive(Debug, Clone)]
@@ -238,44 +224,6 @@ enum FunctionKind {
     Unknown,
 }
 
-/// Built-in aggregates. A call to one of these without `OVER` collapses the
-/// query to a single group.
-const AGGREGATES: &[&str] = &[
-    "count", "sum", "avg", "min", "max", "array_agg", "string_agg", "bool_and", "bool_or",
-    "every", "bit_and", "bit_or", "bit_xor", "json_agg", "jsonb_agg", "json_agg_strict",
-    "jsonb_agg_strict", "json_object_agg", "jsonb_object_agg", "json_object_agg_strict",
-    "jsonb_object_agg_strict", "json_object_agg_unique", "jsonb_object_agg_unique", "xmlagg",
-    "any_value", "range_agg", "range_intersect_agg", "stddev", "stddev_pop", "stddev_samp",
-    "variance", "var_pop", "var_samp", "corr", "covar_pop", "covar_samp",
-];
-
-/// Built-in set-returning functions. In a target list these multiply rows.
-const SET_RETURNING: &[&str] = &[
-    "unnest", "generate_series", "generate_subscripts", "regexp_matches",
-    "regexp_split_to_table", "string_to_table", "json_array_elements", "jsonb_array_elements",
-    "json_array_elements_text", "jsonb_array_elements_text", "json_each", "jsonb_each",
-    "json_each_text", "jsonb_each_text", "json_object_keys", "jsonb_object_keys",
-    "json_populate_recordset", "jsonb_populate_recordset", "json_to_recordset",
-    "jsonb_to_recordset", "jsonb_path_query", "ts_stat", "ts_parse", "ts_token_type",
-    "ts_debug", "aclexplode", "xpath_table", "pg_listening_channels",
-];
-
-/// Built-in functions known to return exactly one value. Only consulted where
-/// a function must be *proven* single-valued (a SELECT without FROM).
-const SCALARS: &[&str] = &[
-    "now", "clock_timestamp", "statement_timestamp", "transaction_timestamp", "timeofday",
-    "gen_random_uuid", "random", "version", "current_database", "current_schema",
-    "current_setting", "set_config", "nextval", "currval", "setval", "lastval", "txid_current",
-    "pg_advisory_lock", "pg_advisory_xact_lock", "pg_try_advisory_lock",
-    "pg_try_advisory_xact_lock", "pg_advisory_unlock", "pg_notify", "lower", "upper", "length",
-    "char_length", "concat", "concat_ws", "format", "md5", "abs", "round", "ceil", "floor",
-    "trim", "btrim", "ltrim", "rtrim", "replace", "to_char", "to_date", "to_timestamp",
-    "to_number", "date_trunc", "date_part", "age", "to_json", "to_jsonb", "row_to_json",
-    "json_build_object", "jsonb_build_object", "json_build_array", "jsonb_build_array",
-    "array_length", "cardinality", "array_append", "array_cat", "array_position",
-    "pg_typeof", "nullif",
-];
-
 fn low(reason: InferenceReason) -> CardinalityInference {
     CardinalityInference {
         cardinality: InferredCardinality::Many,
@@ -344,75 +292,6 @@ fn value_key(node: &pb::Node) -> Option<String> {
     }
 }
 
-/// Direct sub-expressions of an expression node. A `SubLink`'s subquery is not
-/// entered: it is a query of its own and yields a single value to this one.
-/// `None` for node kinds this walker does not know.
-fn expr_children(node: &pb::Node) -> Option<Vec<&pb::Node>> {
-    let mut out: Vec<&pb::Node> = Vec::new();
-    match node.node.as_ref()? {
-        N::ColumnRef(_)
-        | N::ParamRef(_)
-        | N::AConst(_)
-        | N::AStar(_)
-        | N::String(_)
-        | N::Integer(_)
-        | N::Float(_)
-        | N::SqlvalueFunction(_)
-        | N::SetToDefault(_) => {}
-        N::ResTarget(t) => {
-            out.extend(t.val.as_deref());
-            out.extend(&t.indirection);
-        }
-        N::FuncCall(f) => {
-            out.extend(&f.args);
-            out.extend(&f.agg_order);
-            out.extend(f.agg_filter.as_deref());
-            if let Some(over) = &f.over {
-                out.extend(&over.partition_clause);
-                out.extend(&over.order_clause);
-                out.extend(over.start_offset.as_deref());
-                out.extend(over.end_offset.as_deref());
-            }
-        }
-        N::TypeCast(t) => out.extend(t.arg.as_deref()),
-        N::CollateClause(c) => out.extend(c.arg.as_deref()),
-        N::NamedArgExpr(a) => out.extend(a.arg.as_deref()),
-        N::AExpr(a) => {
-            out.extend(a.lexpr.as_deref());
-            out.extend(a.rexpr.as_deref());
-        }
-        N::BoolExpr(b) => out.extend(&b.args),
-        N::NullTest(t) => out.extend(t.arg.as_deref()),
-        N::BooleanTest(t) => out.extend(t.arg.as_deref()),
-        N::CoalesceExpr(c) => out.extend(&c.args),
-        N::MinMaxExpr(m) => out.extend(&m.args),
-        N::CaseExpr(c) => {
-            out.extend(c.arg.as_deref());
-            out.extend(&c.args);
-            out.extend(c.defresult.as_deref());
-        }
-        N::CaseWhen(w) => {
-            out.extend(w.expr.as_deref());
-            out.extend(w.result.as_deref());
-        }
-        N::AIndirection(i) => {
-            out.extend(i.arg.as_deref());
-            out.extend(&i.indirection);
-        }
-        N::AIndices(i) => {
-            out.extend(i.lidx.as_deref());
-            out.extend(i.uidx.as_deref());
-        }
-        N::AArrayExpr(a) => out.extend(&a.elements),
-        N::RowExpr(r) => out.extend(&r.args),
-        N::List(l) => out.extend(&l.items),
-        N::SortBy(s) => out.extend(s.node.as_deref()),
-        N::SubLink(s) => out.extend(s.testexpr.as_deref()),
-        _ => return None,
-    }
-    Some(out)
-}
-
 impl<'a> CardinalityAnalyzer<'a> {
     pub fn new(rel_index: &'a RelIndex) -> Self {
         Self {
@@ -429,6 +308,7 @@ impl<'a> CardinalityAnalyzer<'a> {
     }
 
     /// Infer the cardinality of a SQL query.
+    #[cfg(test)]
     pub fn infer(&self, sql: &str) -> Result<CardinalityInference> {
         let parse_result =
             pg_query::parse(sql).map_err(|e| anyhow!("Failed to parse SQL: {}", e))?;
@@ -607,7 +487,7 @@ impl<'a> CardinalityAnalyzer<'a> {
                     if let Some(constraint) =
                         Self::find_matching_uniqueness_constraint(rel, &scan.pinned_columns(0))
                     {
-                        return Self::create_uniqueness_inference(rel.id.name(), constraint);
+                        return Self::uniqueness_inference(constraint);
                     }
                 }
                 return CardinalityInference {
@@ -616,18 +496,7 @@ impl<'a> CardinalityAnalyzer<'a> {
                     reason: InferenceReason::SingleRowSource,
                 };
             }
-            let mut columns: Vec<String> = scan.pinned.iter().map(|(_, c)| c.clone()).collect();
-            columns.sort();
-            columns.dedup();
-            return CardinalityInference {
-                cardinality: InferredCardinality::Opt,
-                confidence: InferenceConfidence::Medium,
-                reason: InferenceReason::UniqueMatchWithJoins {
-                    base_table: scan.items[0].name.clone(),
-                    columns,
-                    joins: scan.items[1..].iter().map(|item| item.name.clone()).collect(),
-                },
-            };
+            return Self::uniqueness_inference(InferenceReason::UniqueMatchWithJoins);
         }
 
         // Rows that are not one row may still be one group: every GROUP BY
@@ -676,29 +545,37 @@ impl<'a> CardinalityAnalyzer<'a> {
     }
 
     fn scan_expr(&self, node: &pb::Node, scan: &mut TargetScan) {
-        if let Some(N::FuncCall(func_call)) = &node.node {
-            self.scan_func_call(func_call, scan);
+        if let Some(node) = &node.node {
+            self.scan_node(node, scan);
         }
-        match expr_children(node) {
-            Some(children) => {
-                for child in children {
-                    self.scan_expr(child, scan);
+    }
+
+    fn scan_node(&self, node: &N, scan: &mut TargetScan) {
+        match node {
+            N::FuncCall(func_call) => self.scan_func_call(func_call, scan),
+            // A subquery is its own query level: what it aggregates or
+            // returns as a set is not this level's. Only its test expression
+            // (`x IN (SELECT …)`) is.
+            N::SubLink(sublink) => {
+                if let Some(test) = sublink.testexpr.as_deref() {
+                    self.scan_expr(test, scan);
                 }
+                return;
             }
-            None => {
-                // A node kind the walker does not know: nothing in it can be
-                // proven single-valued. Still look for known set-returning
-                // functions anywhere beneath it.
-                scan.unproven = true;
-                if let Some(inner) = &node.node {
-                    for (descendant, _, _, _) in inner.nodes() {
-                        if let pg_query::NodeRef::FuncCall(func_call) = descendant {
-                            if func_call.over.is_none()
-                                && self.classify_function(func_call) == FunctionKind::SetReturning
-                            {
-                                scan.set_returning = true;
-                            }
-                        }
+            _ => {}
+        }
+        let known = ast::for_each_child(node, &mut |child| self.scan_node(child, scan));
+        if !known {
+            // A node kind the walker does not know: nothing in it can be
+            // proven single-valued. Still look for known set-returning
+            // functions anywhere beneath it.
+            scan.unproven = true;
+            for (descendant, _, _, _) in node.nodes() {
+                if let pg_query::NodeRef::FuncCall(func_call) = descendant {
+                    if func_call.over.is_none()
+                        && self.classify_function(func_call) == FunctionKind::SetReturning
+                    {
+                        scan.set_returning = true;
                     }
                 }
             }
@@ -732,10 +609,7 @@ impl<'a> CardinalityAnalyzer<'a> {
         {
             return true;
         }
-        match name_parts(&func_call.funcname).as_deref() {
-            Some([name]) | Some(["pg_catalog", name]) => AGGREGATES.contains(name),
-            _ => false,
-        }
+        builtin_name(&func_call.funcname).is_some_and(builtins::is_aggregate)
     }
 
     fn classify_function(&self, func_call: &pb::FuncCall) -> FunctionKind {
@@ -746,7 +620,7 @@ impl<'a> CardinalityAnalyzer<'a> {
         };
         let builtin = matches!(schema, None | Some("pg_catalog"));
 
-        if builtin && SET_RETURNING.contains(&name) {
+        if builtin && builtins::is_set_returning(name) {
             return FunctionKind::SetReturning;
         }
 
@@ -764,7 +638,7 @@ impl<'a> CardinalityAnalyzer<'a> {
             }
         }
 
-        if builtin && SCALARS.contains(&name) {
+        if builtin && builtins::is_scalar(name) {
             return FunctionKind::Scalar;
         }
         FunctionKind::Unknown
@@ -1099,53 +973,30 @@ impl<'a> CardinalityAnalyzer<'a> {
     }
 
     /// The primary key or unique constraint whose columns are all pinned by
-    /// `equality_columns`, if any. Shared by SELECT, UPDATE and DELETE.
+    /// `equality_columns`, if any, as the reason it gives. Shared by SELECT,
+    /// UPDATE and DELETE.
     fn find_matching_uniqueness_constraint(
         table_rel: &PgRel,
         equality_columns: &HashSet<String>,
-    ) -> Option<(MatchedConstraint, Vec<String>)> {
+    ) -> Option<InferenceReason> {
         let covered = |columns: &[ustr::Ustr]| {
             !columns.is_empty() && columns.iter().all(|c| equality_columns.contains(c.as_str()))
         };
-        let names = |columns: &[ustr::Ustr]| columns.iter().map(|c| c.to_string()).collect();
-
-        for constraint in &table_rel.constraints {
-            match constraint {
-                Constraint::PrimaryKey(pk) if covered(&pk.columns) => {
-                    return Some((MatchedConstraint::PrimaryKey, names(&pk.columns)));
-                }
-                // A partial / expression unique index does not make its
-                // plain columns unique on their own.
-                Constraint::Unique(unique) if !unique.conditional && covered(&unique.columns) => {
-                    return Some((
-                        MatchedConstraint::Unique {
-                            name: unique.name.to_string(),
-                        },
-                        names(&unique.columns),
-                    ));
-                }
-                _ => {}
+        table_rel.constraints.iter().find_map(|constraint| match constraint {
+            Constraint::PrimaryKey(pk) if covered(&pk.columns) => {
+                Some(InferenceReason::PrimaryKeyMatch)
             }
-        }
-        None
+            // A partial / expression unique index does not make its
+            // plain columns unique on their own.
+            Constraint::Unique(unique) if !unique.conditional && covered(&unique.columns) => {
+                Some(InferenceReason::UniqueConstraintMatch)
+            }
+            _ => None,
+        })
     }
 
-    /// Create a uniqueness inference result
-    fn create_uniqueness_inference(
-        table_name: &str,
-        (matched, columns): (MatchedConstraint, Vec<String>),
-    ) -> CardinalityInference {
-        let reason = match matched {
-            MatchedConstraint::PrimaryKey => InferenceReason::PrimaryKeyMatch {
-                table: table_name.to_string(),
-                columns,
-            },
-            MatchedConstraint::Unique { name } => InferenceReason::UniqueConstraintMatch {
-                table: table_name.to_string(),
-                constraint_name: name,
-                columns,
-            },
-        };
+    /// At most one row, because a key is pinned.
+    fn uniqueness_inference(reason: InferenceReason) -> CardinalityInference {
         CardinalityInference {
             cardinality: InferredCardinality::Opt,
             confidence: InferenceConfidence::Medium,
@@ -1352,7 +1203,7 @@ impl<'a> CardinalityAnalyzer<'a> {
                 columns.extend(Self::columns_for(&equalities, &[""]));
             }
             let constraint = Self::find_matching_uniqueness_constraint(table_rel, &columns)?;
-            Some(Self::create_uniqueness_inference(&target.name, constraint))
+            Some(Self::uniqueness_inference(constraint))
         };
 
         // No unique match: could return multiple rows.
@@ -1613,7 +1464,7 @@ mod tests {
         assert_eq!(inference.confidence, InferenceConfidence::Medium);
         assert!(matches!(
             inference.reason,
-            InferenceReason::UniqueConstraintMatch { .. }
+            InferenceReason::UniqueConstraintMatch
         ));
     }
 
@@ -1681,7 +1532,7 @@ mod tests {
         assert_eq!(inference.cardinality, InferredCardinality::Opt);
         assert!(matches!(
             inference.reason,
-            InferenceReason::UniqueMatchWithJoins { .. }
+            InferenceReason::UniqueMatchWithJoins
         ));
     }
 
@@ -1713,7 +1564,7 @@ mod tests {
         assert_eq!(inference.cardinality, InferredCardinality::Opt);
         assert!(matches!(
             inference.reason,
-            InferenceReason::UniqueMatchWithJoins { .. }
+            InferenceReason::UniqueMatchWithJoins
         ));
     }
 
@@ -1751,7 +1602,7 @@ mod tests {
         assert_eq!(inference.cardinality, InferredCardinality::Opt);
         assert!(matches!(
             inference.reason,
-            InferenceReason::PrimaryKeyMatch { .. }
+            InferenceReason::PrimaryKeyMatch
         ));
     }
 
@@ -1795,7 +1646,7 @@ mod tests {
         assert_eq!(inference.cardinality, InferredCardinality::Opt);
         assert!(matches!(
             inference.reason,
-            InferenceReason::PrimaryKeyMatch { .. }
+            InferenceReason::PrimaryKeyMatch
         ));
     }
 
@@ -1928,6 +1779,13 @@ mod tests {
             "SELECT 1",
             "SELECT $1::int + 1 AS next, now() AS at",
             "SELECT coalesce($1, 'x'), (SELECT max(id) FROM users)",
+            // Known single-valued by its nullability rule alone.
+            "SELECT sqrt($1::float8) AS root, split_part($2, '/', 1) AS head",
+            // Expression kinds only the shared walker knows.
+            "SELECT xmlelement(name a, $1::text)",
+            "SELECT GROUPING($1::int) AS g",
+            // What a subquery returns as a set is its own business.
+            "SELECT ARRAY(SELECT unnest($1::int[])) AS all_of_them",
         ] {
             assert_eq!(cardinality_of(&analyzer, sql), InferredCardinality::One, "{sql}");
         }
@@ -1984,7 +1842,7 @@ mod tests {
             let inference = analyzer.infer(sql).unwrap();
             assert_eq!(inference.cardinality, InferredCardinality::Opt, "{sql}");
             assert!(
-                matches!(inference.reason, InferenceReason::PrimaryKeyMatch { .. }),
+                matches!(inference.reason, InferenceReason::PrimaryKeyMatch),
                 "{sql}"
             );
         }
@@ -2344,7 +2202,7 @@ mod tests {
         assert_eq!(inference.cardinality, InferredCardinality::Opt);
         assert!(matches!(
             inference.reason,
-            InferenceReason::UniqueMatchWithJoins { .. }
+            InferenceReason::UniqueMatchWithJoins
         ));
     }
 
@@ -2360,7 +2218,7 @@ mod tests {
         assert_eq!(inference.cardinality, InferredCardinality::Opt);
         assert!(matches!(
             inference.reason,
-            InferenceReason::UniqueMatchWithJoins { .. }
+            InferenceReason::UniqueMatchWithJoins
         ));
     }
 
@@ -2384,7 +2242,7 @@ mod tests {
         assert_eq!(inference.cardinality, InferredCardinality::Opt);
         assert!(matches!(
             inference.reason,
-            InferenceReason::UniqueMatchWithJoins { .. }
+            InferenceReason::UniqueMatchWithJoins
         ));
     }
 

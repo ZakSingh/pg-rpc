@@ -3,10 +3,10 @@ use crate::config::Config;
 use crate::db::Db;
 use crate::fn_index::FunctionIndex;
 use crate::rel_index::RelIndex;
-use crate::task_index::{generate_task_enum, TaskIndex};
+use crate::payload::PayloadIndex;
+use crate::task_index::generate_task_enum;
 use crate::ty_index::TypeIndex;
 use anyhow::Context;
-use proc_macro2::TokenStream;
 use quote::quote;
 use std::collections::{BTreeMap, HashMap};
 use std::fs;
@@ -17,46 +17,51 @@ use std::time::Instant;
 pub use crate::config::{QueriesConfig, QueryTarget};
 use crate::config::TaskQueueConfig;
 
-pub mod annotations;
+mod annotations;
 mod ast;
-pub mod call_graph;
-pub mod cardinality_inference;
+mod builtins;
+mod call_graph;
+mod cardinality_inference;
 mod check_expr;
 mod codegen;
 mod column_grouping;
 mod config;
-pub mod constraint_analysis;
+mod constraint_analysis;
 mod db;
+mod diagnostics;
 pub mod composite_index;
 pub mod domain_index;
 mod error_type_index;
 mod exceptions;
-mod fn_index;
+pub mod fn_index;
 mod ident;
 mod parse_check_facts;
 mod parse_domain;
+mod payload;
 mod where_predicates;
 mod pg_constraint;
 mod pg_fn;
 mod pg_id;
 mod pg_rel;
 mod pg_type;
-pub mod query_index;
+mod query_index;
 pub mod query_introspector;
-pub mod read_only;
+mod read_only;
 pub mod rel_index;
 mod row_struct;
 pub mod sql_parser;
 mod sql_state;
 pub(crate) mod task_index;
-mod trigger_index;
+pub mod trigger_index;
+// Copied into the output as text (see `codegen`); compiled here only for
+// its tests.
+#[cfg(test)]
 mod tsvector;
-pub mod ty_index;
+mod ty_index;
 mod unified_error;
 pub mod view_nullability;
 
-// Re-export tsvector types for use in generated code
-pub use tsvector::{TsQuery, TsVector};
+pub use diagnostics::Diagnostics;
 
 /// Builder for configuring and running pgrpc code generation
 #[derive(Default)]
@@ -268,8 +273,12 @@ impl PgrpcBuilder {
         self
     }
 
-    /// Generate and write the code to the specified output directory
-    pub fn build(&self) -> anyhow::Result<()> {
+    /// Generate and write the code to the specified output directory.
+    ///
+    /// Returns what the run noticed that is not an error (redundant
+    /// annotations and casts, functions that could be `STABLE`); the same is
+    /// summarized on stderr, or as cargo warnings from a build script.
+    pub fn build(&self) -> anyhow::Result<Diagnostics> {
         // Initialize env_logger if not already initialized
         let _ = env_logger::try_init();
 
@@ -288,6 +297,7 @@ impl PgrpcBuilder {
         };
 
         let config = &self.config;
+        let diagnostics = Diagnostics::default();
 
         let mut db = Db::new(&connection_string)?;
         let rel_index = RelIndex::new(&mut db.client)?;
@@ -320,22 +330,25 @@ impl PgrpcBuilder {
         let mut type_oids = rel_index.get_view_type_oids(&mut db.client)?;
         let mut used_oids: Vec<codegen::OID> = Vec::new();
 
-        // If task queue is configured, collect task type OIDs as well
-        if let Some(task_config) = &config.task_queue {
-            let task_type_oids = task_index::collect_task_type_oids(&mut db.client, task_config)?;
-            used_oids.extend(task_type_oids);
-        }
-
-        // If errors are configured, collect error type OIDs as well
-        if let Some(errors_config) = &config.errors {
-            let error_type_oids =
-                error_type_index::collect_error_type_oids(&mut db.client, errors_config)?;
-            used_oids.extend(error_type_oids);
+        // The task and error payload types, where configured.
+        let task_index = match &config.task_queue {
+            Some(tasks) => Some(PayloadIndex::load(&mut db.client, &tasks.schema, false)?),
+            None => None,
+        };
+        let error_index = match &config.errors {
+            Some(errors) => Some(PayloadIndex::load(&mut db.client, &errors.schema, true)?),
+            None => None,
+        };
+        for payloads in task_index.iter().chain(&error_index) {
+            used_oids.extend(payloads.type_oids());
         }
 
         // Shared between TypeIndex (for view types) and QueryIndex (for query analysis)
-        let view_nullability_cache =
-            build_view_nullability_cache(&mut db.client, &rel_index, &composite_index)?;
+        let view_nullability_cache = view_nullability::ViewNullabilityCache::build(
+            &mut db.client,
+            &rel_index,
+            &composite_index,
+        )?;
 
         // Infer what SQL language functions can return NULL in. Before the
         // queries are looked at: a query that calls a function takes the
@@ -344,6 +357,7 @@ impl PgrpcBuilder {
             &rel_index,
             &view_nullability_cache,
             &composite_index,
+            &diagnostics,
         )?;
 
         // If queries are configured, parse and introspect to collect type OIDs
@@ -376,11 +390,12 @@ impl PgrpcBuilder {
                 &rel_index,
                 &view_nullability_cache,
                 queries_config,
-                Some(&trigger_index),
+                &trigger_index,
                 &domain_index,
                 &composite_index,
-                Some(&fn_index),
+                &fn_index,
                 config.errors.as_ref(),
+                &diagnostics,
             )?;
 
             // Collect query type OIDs
@@ -401,7 +416,7 @@ impl PgrpcBuilder {
         ty_index.mark_domain_parts_written();
 
         // Apply view nullability inference using the pre-built cache
-        ty_index.apply_view_nullability_from_cache(&view_nullability_cache)?;
+        ty_index.apply_view_nullability_from_cache(&view_nullability_cache, &diagnostics)?;
 
         let (schema_files, shared_modules) =
             codegen_split(&fn_index, &ty_index, &rel_index, config)?;
@@ -424,6 +439,16 @@ impl PgrpcBuilder {
         // same name. That is how the payload types of the errors and tasks
         // schemas end up in `custom_errors` and `tasks` only; for any other
         // schema it would lose the schema's types.
+        // `tsvector` is only generated when a type in use needs it, but the
+        // name is taken either way: a schema must not become ungeneratable
+        // the day a query returns a `tsvector`.
+        if let Some(schema) = schema_of_module.get(codegen::TSVECTOR_MODULE) {
+            anyhow::bail!(
+                "schema \"{schema}\" cannot be generated: its module name `{}` is \
+                 reserved for a module pgrpc generates itself",
+                codegen::TSVECTOR_MODULE
+            );
+        }
         let mut add_own_module = |name: &str, code: Module| -> anyhow::Result<()> {
             if let Some(schema) = schema_of_module.get(name) {
                 let payload_schema = config.errors.as_ref().is_some_and(|e| &e.schema == schema)
@@ -442,18 +467,15 @@ impl PgrpcBuilder {
             add_own_module(name, code)?;
         }
 
-        if let Some(task_config) = &config.task_queue {
-            let task_code = generate_task_code(&mut db.client, task_config, &ty_index, config)
-                .context("failed to generate task queue types")?;
-            if let Some(task_code) = task_code {
-                add_own_module(TASKS_MODULE, task_code)?;
+        if let (Some(task_config), Some(task_index)) = (&config.task_queue, &task_index) {
+            // Without task types there is no module.
+            if !task_index.is_empty() {
+                add_own_module(TASKS_MODULE, generate_task_code(task_index, task_config, &ty_index))?;
             }
         }
 
-        if let Some(errors_config) = &config.errors {
-            let error_code = generate_error_code(&mut db.client, errors_config, &ty_index, config)
-                .context("failed to generate custom error types")?;
-            add_own_module(CUSTOM_ERRORS_MODULE, error_code)?;
+        if let Some(error_index) = &error_index {
+            add_own_module(CUSTOM_ERRORS_MODULE, generate_error_code(error_index, &ty_index))?;
         }
 
         // Each query goes to the first target whose patterns match its file,
@@ -507,6 +529,7 @@ impl PgrpcBuilder {
                     }
                     remove_stale_units(&unit_dir, module, &files)?;
                 }
+                remove_stale_modules(dir, modules)?;
                 write("mod.rs", mod_file)
             };
 
@@ -522,29 +545,8 @@ impl PgrpcBuilder {
         }
 
         // Not worth a line each in a build log, but worth knowing about.
-        let redundant = annotations::redundant_count();
-        let redundant_casts = annotations::redundant_cast_count();
-        if redundant > 0 || redundant_casts > 0 {
-            let note = format!(
-                "pgrpc: {redundant} @pgrpc annotation(s) and {redundant_casts} parameter cast(s) \
-                 are redundant (already inferred); run with RUST_LOG=pgrpc=warn to list them"
-            );
+        for note in diagnostics.summary() {
             // `OUT_DIR` is set for build scripts, where stderr is hidden.
-            if std::env::var_os("OUT_DIR").is_some() {
-                println!("cargo:warning={note}");
-            } else {
-                eprintln!("{note}");
-            }
-        }
-
-        let stable = read_only::stable_hints();
-        if !stable.is_empty() {
-            let note = format!(
-                "pgrpc: {} function(s) are VOLATILE but look like they only read, which keeps \
-                 the queries calling them from being READ_ONLY; declare them STABLE: {}",
-                stable.len(),
-                stable.join(", ")
-            );
             if std::env::var_os("OUT_DIR").is_some() {
                 println!("cargo:warning={note}");
             } else {
@@ -571,7 +573,7 @@ impl PgrpcBuilder {
             update_message, total_files, duration
         );
 
-        Ok(())
+        Ok(diagnostics)
     }
 }
 
@@ -584,92 +586,40 @@ fn module_name(schema: &str) -> String {
     crate::ident::sql_to_rs_ident(schema, crate::ident::CaseType::Snake).to_string()
 }
 
-/// Generate task queue code if task types are found
+/// The `tasks` module: the payload structs and the enum over them.
 fn generate_task_code(
-    db_client: &mut postgres::Client,
+    task_index: &PayloadIndex,
     task_config: &TaskQueueConfig,
     ty_index: &TypeIndex,
-    config: &Config,
-) -> anyhow::Result<Option<Module>> {
-    let task_index = TaskIndex::new(db_client, task_config)?;
-
-    if task_index.is_empty() {
-        return Ok(None);
-    }
-
-    let (task_enum_code, referenced_schemas) = generate_task_enum(&task_index, ty_index, config);
-
-    // Generate use statements for referenced schemas
-    let schema_imports: Vec<TokenStream> = referenced_schemas
-        .into_iter()
-        .map(|schema| {
-            let schema_ident = quote::format_ident!("{}", module_name(&schema));
-            quote! { use super::#schema_ident; }
-        })
-        .collect();
-
+) -> Module {
     let date_serde_module = datetime_serde_reexport();
+    let task_enum_code = generate_task_enum(task_index, ty_index, task_config);
+    Module::single(quote! {
+        #date_serde_module
 
-    let task_code = quote::quote! {
-            #(#schema_imports)*
-
-            use serde_json;
-            use time;
-            use uuid;
-            use rust_decimal;
-            use std::net::IpAddr;
-
-            #date_serde_module
-
-            #task_enum_code
-        };
-
-    Ok(Some(Module::single(task_code)))
+        #task_enum_code
+    })
 }
 
-/// Generate the custom error module.
+/// The `custom_errors` module.
 ///
 /// Always emitted when errors are configured: `errors.rs` refers to this
 /// module (`PgRpcError::CustomError`, `custom_error_message`) even when the
 /// errors schema has no types yet.
-fn generate_error_code(
-    db_client: &mut postgres::Client,
-    errors_config: &config::ErrorsConfig,
-    ty_index: &TypeIndex,
-    config: &Config,
-) -> anyhow::Result<Module> {
-    let error_index = error_type_index::ErrorTypeIndex::new(db_client, errors_config)?;
+fn generate_error_code(error_index: &PayloadIndex, ty_index: &TypeIndex) -> Module {
+    let date_serde_module = datetime_serde_reexport();
+    let payload_structs = error_type_index::generate_error_payload_structs(error_index, ty_index);
+    let error_enum = error_type_index::generate_error_type_enum(error_index);
+    let message_lookup = error_type_index::generate_custom_error_message_lookup(error_index);
+    Module::single(quote! {
+        #date_serde_module
 
-    let (payload_structs, referenced_schemas) =
-        error_type_index::generate_error_payload_structs(&error_index, ty_index, config);
-    let error_enum = error_type_index::generate_error_type_enum(&error_index);
-    let message_lookup = error_type_index::generate_custom_error_message_lookup(&error_index);
-    let schema_imports: Vec<TokenStream> = referenced_schemas
-        .iter()
-        .filter(|s: &&String| s.as_str() != "custom_errors")
-        .map(|s| {
-            let ident = quote::format_ident!("{}", module_name(s));
-            quote::quote! { use super::#ident; }
-        })
-        .collect();
+        #payload_structs
 
-    let error_code = quote::quote! {
-            use serde::{Deserialize, Serialize};
-            use serde_json;
-            use time;
-            use uuid;
-            use rust_decimal;
-            use std::net::IpAddr;
-            #(#schema_imports)*
+        #error_enum
 
-            #payload_structs
-
-            #error_enum
-
-            #message_lookup
-        };
-
-    Ok(Module::single(error_code))
+        #message_lookup
+    })
 }
 
 fn generate_mod_file(modules: &BTreeMap<String, Module>) -> String {
@@ -699,160 +649,6 @@ fn generate_target_mod_file(
     }
     file.push_str(&format!("\npub mod {QUERIES_MODULE};\n"));
     Ok(file)
-}
-
-/// Build view nullability cache by analyzing all views in the database
-fn build_view_nullability_cache(
-    db: &mut postgres::Client,
-    rel_index: &RelIndex,
-    composite_index: &composite_index::CompositeIndex,
-) -> anyhow::Result<view_nullability::ViewNullabilityCache> {
-    use petgraph::algo::toposort;
-    use petgraph::graph::{DiGraph, NodeIndex};
-    use std::collections::{HashMap, HashSet};
-
-    log::info!("Building view nullability cache");
-
-    // Query all views from the database
-    let view_query = r#"
-        SELECT
-            n.nspname as schema,
-            c.relname as view_name,
-            pg_get_viewdef(c.oid) as view_definition,
-            array_agg(a.attname ORDER BY a.attnum) as column_names,
-            c.oid as oid
-        FROM pg_class c
-        JOIN pg_namespace n ON c.relnamespace = n.oid
-        JOIN pg_attribute a ON a.attrelid = c.oid AND a.attnum > 0 AND NOT a.attisdropped
-        WHERE c.relkind IN ('v', 'm')
-        GROUP BY n.nspname, c.relname, c.oid
-    "#;
-
-    let rows = db.query(view_query, &[])?;
-
-    // Collect all views. Ordered so that graph construction — and therefore
-    // the topological sort's tie-breaking — is the same on every run.
-    let mut views: BTreeMap<(String, String), (String, Vec<String>)> = BTreeMap::new();
-    // The cache and the dependency extraction identify a view by relation OID.
-    let mut view_oids: HashMap<(String, String), u32> = HashMap::new();
-    let mut views_by_oid: HashMap<u32, (String, String)> = HashMap::new();
-
-    for row in rows {
-        let schema: String = row.get(0);
-        let view_name: String = row.get(1);
-        let view_def: String = row.get(2);
-        let column_names: Vec<String> = row.get(3);
-
-        let oid: u32 = row.get(4);
-
-        let view_key = (schema, view_name);
-        view_oids.insert(view_key.clone(), oid);
-        views_by_oid.insert(oid, view_key.clone());
-        views.insert(view_key, (view_def, column_names));
-    }
-
-    log::info!("Found {} views to analyze", views.len());
-
-    if views.is_empty() {
-        return Ok(view_nullability::ViewNullabilityCache::new());
-    }
-
-    // Build dependency graph
-    let mut graph = DiGraph::new();
-    let mut node_map: HashMap<(String, String), NodeIndex> = HashMap::new();
-    let mut node_to_view: HashMap<NodeIndex, (String, String)> = HashMap::new();
-
-    // Add nodes
-    for view_key in views.keys() {
-        let node = graph.add_node(view_key.clone());
-        node_map.insert(view_key.clone(), node);
-        node_to_view.insert(node, view_key.clone());
-    }
-
-    // Create a temporary cache for dependency extraction
-    let temp_cache = view_nullability::ViewNullabilityCache::new();
-
-    // Add edges based on dependencies
-    for (view_key, (view_def, _columns)) in &views {
-        let analyzer = view_nullability::ViewNullabilityAnalyzer::new(rel_index, &temp_cache);
-
-        // Extract dependencies, but only consider views we're actually analyzing
-        if let Ok(raw_deps) = analyzer.extract_view_dependencies(view_def) {
-            // Filter to only include views that exist in our set
-            let deps: HashSet<_> = raw_deps
-                .into_iter()
-                .filter_map(|dep| views_by_oid.get(&dep).cloned())
-                .collect();
-
-            log::debug!("View {:?} depends on: {:?}", view_key, deps);
-
-            let from_node = node_map[view_key];
-            for dep in deps {
-                if let Some(&to_node) = node_map.get(&dep) {
-                    // Add edge from dependency TO dependent (reversed for topological sort)
-                    graph.add_edge(to_node, from_node, ());
-                }
-            }
-        }
-    }
-
-    // Perform topological sort
-    let sorted_nodes = match toposort(&graph, None) {
-        Ok(nodes) => nodes,
-        Err(_) => {
-            log::warn!("Circular dependency detected in views, falling back to name-ordered analysis");
-            let mut nodes: Vec<NodeIndex> = node_to_view.keys().cloned().collect();
-            nodes.sort_by(|a, b| node_to_view[a].cmp(&node_to_view[b]));
-            nodes
-        }
-    };
-
-    // Analyze views in topological order
-    let mut nullability_cache = view_nullability::ViewNullabilityCache::new();
-
-    for node in sorted_nodes {
-        if let Some(view_key) = node_to_view.get(&node) {
-            if let Some((view_def, column_names)) = views.get(view_key) {
-                log::info!("Analyzing view {:?} in topological order", view_key);
-
-                let mut analyzer =
-                    view_nullability::ViewNullabilityAnalyzer::new(rel_index, &nullability_cache)
-                        .with_composite_index(composite_index);
-
-                match analyzer.analyze_view(view_def, column_names) {
-                    Ok(nullability_map) => {
-                        log::info!(
-                            "View nullability analysis results for {:?}: {:?}",
-                            view_key,
-                            nullability_map
-                        );
-
-                        // Store in cache for dependent views
-                        nullability_cache.insert(
-                            view_oids[view_key],
-                            &view_key.0,
-                            &view_key.1,
-                            nullability_map,
-                        );
-                    }
-                    Err(e) => {
-                        log::warn!(
-                            "Failed to analyze view nullability for {:?}: {}",
-                            view_key,
-                            e
-                        );
-                    }
-                }
-            }
-        }
-    }
-
-    log::info!(
-        "Built view nullability cache with {} entries",
-        nullability_cache.len()
-    );
-
-    Ok(nullability_cache)
 }
 
 /// Generate query code from parsed SQL files
@@ -901,6 +697,36 @@ fn remove_stale_units(
         if is_rs && path.is_file() && !current.contains(&format!("{module}/{file_name}")) {
             fs::remove_file(&path)?;
         }
+    }
+    Ok(())
+}
+
+/// Delete the module files in `dir` that an earlier run generated and this
+/// one did not: the schema or feature they were for is gone. A file counts
+/// as generated when it opens the way every generated module does, so a file
+/// someone put next to the output is left alone. A stale module's unit
+/// directory goes with it.
+fn remove_stale_modules(dir: &Path, modules: &BTreeMap<String, Module>) -> std::io::Result<()> {
+    for entry in fs::read_dir(dir)? {
+        let path = entry?.path();
+        let Some(stem) = path.file_stem().and_then(|s| s.to_str()) else {
+            continue;
+        };
+        let is_rs = path.extension().is_some_and(|e| e == "rs");
+        if !is_rs || !path.is_file() || stem == "mod" || modules.contains_key(stem) {
+            continue;
+        }
+        let generated = fs::read_to_string(&path)
+            .is_ok_and(|content| content.starts_with(codegen::GENERATED_MODULE_PREFIX));
+        if !generated {
+            continue;
+        }
+        log::info!("removing stale generated module {}", path.display());
+        let unit_dir = dir.join(stem);
+        remove_stale_units(&unit_dir, stem, &[])?;
+        // Only if that emptied it.
+        let _ = fs::remove_dir(&unit_dir);
+        fs::remove_file(&path)?;
     }
     Ok(())
 }

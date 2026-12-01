@@ -1812,7 +1812,6 @@ dependencies = [
  "jsonpath-rust",
  "libc",
  "log",
- "once_cell",
  "petgraph 0.8.3",
  "pg_query",
  "postgres",

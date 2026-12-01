@@ -152,17 +152,15 @@ pub fn populate_trigger_exceptions(rel_deps: &mut [RelDep], trigger_index: &Trig
 }
 
 /// Relation dependencies of one parsed statement (implied writes included),
-/// with trigger exceptions populated when a trigger index is given.
+/// with the exceptions of the triggers they fire.
 pub fn sql_rel_deps(
     parsed: &ParseResult,
     rel_index: &RelIndex,
-    trigger_index: Option<&TriggerIndex>,
+    trigger_index: &TriggerIndex,
     scope: &str,
 ) -> Vec<RelDep> {
     let mut rel_deps = expand_implied_deps(get_query_deps(parsed, rel_index, scope), rel_index);
-    if let Some(trigger_idx) = trigger_index {
-        populate_trigger_exceptions(&mut rel_deps, trigger_idx);
-    }
+    populate_trigger_exceptions(&mut rel_deps, trigger_index);
     rel_deps
 }
 
@@ -769,7 +767,7 @@ mod tests {
     }
 
     fn deps_of(sql: &str, rel_index: &RelIndex) -> Vec<RelDep> {
-        sql_rel_deps(&pg_query::parse(sql).unwrap(), rel_index, None, "test")
+        sql_rel_deps(&pg_query::parse(sql).unwrap(), rel_index, &TriggerIndex::default(), "test")
     }
 
     /// `(table name, command)` for each dependency, in order.

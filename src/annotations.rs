@@ -18,13 +18,12 @@
 //! or on an object where it means nothing is an error ([`Annotations::misplaced`]),
 //! never silently ignored.
 
-use once_cell::sync::Lazy;
+use std::sync::LazyLock;
 use regex::Regex;
 use std::collections::BTreeSet;
-use std::sync::atomic::{AtomicUsize, Ordering};
 
-static TAG: Lazy<Regex> = Lazy::new(|| Regex::new(r"@pgrpc_([A-Za-z0-9_]*)").unwrap());
-static NAME: Lazy<Regex> = Lazy::new(|| Regex::new(r"^[A-Za-z_][A-Za-z0-9_$]*$").unwrap());
+static TAG: LazyLock<Regex> = LazyLock::new(|| Regex::new(r"@pgrpc_([A-Za-z0-9_]*)").unwrap());
+static NAME: LazyLock<Regex> = LazyLock::new(|| Regex::new(r"^[A-Za-z_][A-Za-z0-9_$]*$").unwrap());
 
 /// The annotations found in one comment.
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
@@ -328,54 +327,6 @@ pub fn fail_on(problems: Vec<String>) -> anyhow::Result<()> {
         "invalid @pgrpc annotations:\n  {}",
         problems.into_iter().collect::<BTreeSet<_>>().into_iter().collect::<Vec<_>>().join("\n  ")
     )
-}
-
-static REDUNDANT: AtomicUsize = AtomicUsize::new(0);
-
-/// Report a `@pgrpc_not_null` that asserts what the analysis already proves.
-/// Such an annotation changes nothing today and would hide the day a schema
-/// change makes it wrong, so it is better deleted.
-pub fn warn_redundant(owner: &str, name: &str) {
-    REDUNDANT.fetch_add(1, Ordering::Relaxed);
-    log::warn!("{owner}: @pgrpc_not_null on `{name}` is redundant, it is already inferred NOT NULL");
-}
-
-/// Report a `@pgrpc_nullable` naming a query parameter that is inferred
-/// nullable anyway.
-pub fn warn_redundant_nullable(owner: &str, name: &str) {
-    REDUNDANT.fetch_add(1, Ordering::Relaxed);
-    log::warn!("{owner}: @pgrpc_nullable on `{name}` is redundant, it is already inferred nullable");
-}
-
-static REDUNDANT_CASTS: std::sync::Mutex<Vec<(String, String, String)>> =
-    std::sync::Mutex::new(Vec::new());
-
-/// Report a query parameter whose casts (`places` of them, the first to
-/// `type_text`) change nothing: the parameter has that type without them.
-pub fn warn_redundant_cast(owner: &str, param: &str, type_text: &str, places: usize, at: &str) {
-    REDUNDANT_CASTS.lock().unwrap().push((
-        owner.to_string(),
-        param.to_string(),
-        type_text.to_string(),
-    ));
-    let places = if places > 1 { format!(" (written {places} times)") } else { String::new() };
-    log::warn!("{at}: {owner}: the cast `::{type_text}` on `{param}`{places} is redundant, the parameter has that type without it");
-}
-
-/// The redundant parameter casts reported so far, as (owner, parameter,
-/// type): `("query get_user", ":id", "bigint")`.
-pub fn redundant_casts() -> Vec<(String, String, String)> {
-    REDUNDANT_CASTS.lock().unwrap().clone()
-}
-
-/// How many redundant parameter casts have been reported.
-pub fn redundant_cast_count() -> usize {
-    REDUNDANT_CASTS.lock().unwrap().len()
-}
-
-/// How many redundant annotations have been reported.
-pub fn redundant_count() -> usize {
-    REDUNDANT.load(Ordering::Relaxed)
 }
 
 #[cfg(test)]
