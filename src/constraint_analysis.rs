@@ -21,7 +21,6 @@ use crate::pg_id::PgId;
 use crate::pg_rel::{PgRel, PgRelKind};
 use crate::rel_index::RelIndex;
 use crate::trigger_index::{TriggerEvent, TriggerIndex};
-use jsonpath_rust::JsonPath;
 use log::{debug, warn};
 use pg_query::protobuf::node::Node;
 use pg_query::protobuf::{
@@ -89,16 +88,9 @@ impl RelDep {
 ///
 /// `scope` names the function (or query) being analyzed, for diagnostics.
 pub fn extract_queries(fn_json: &Value, scope: &str) -> Vec<ParseResult> {
-    let exprs = match fn_json.query("$..PLpgSQL_expr.query") {
-        Ok(exprs) => exprs,
-        Err(e) => {
-            warn!("{scope}: could not walk the PL/pgSQL parse tree, no statements analyzed: {e}");
-            return Vec::new();
-        }
-    };
-
-    exprs
+    crate::call_graph::descendants(fn_json, "PLpgSQL_expr")
         .into_iter()
+        .filter_map(|expr| expr.get("query"))
         .filter_map(|data| {
             let Some(query_str) = data.as_str() else {
                 warn!("{scope}: PL/pgSQL expression is not a string: {data:?}");
