@@ -1,3 +1,4 @@
+use crate::ast::{self, first_stmt, string_value};
 use crate::codegen::OID;
 use crate::composite_index::{CompositeIndex, ResolvedAttr};
 use crate::fn_index::FunctionIndex;
@@ -140,6 +141,10 @@ impl ViewNullabilityCache {
         self.by_oid.len()
     }
 
+    pub fn is_empty(&self) -> bool {
+        self.by_oid.is_empty()
+    }
+
 }
 
 /// Columns of a relation that has no catalog entry: a CTE, a FROM-clause
@@ -198,7 +203,7 @@ fn rename_positional<T>(
     colnames: &[protobuf::Node],
 ) -> Vec<(String, T)> {
     for ((name, _), alias) in cols.iter_mut().zip(colnames) {
-        if let Some(alias) = string_field(alias) {
+        if let Some(alias) = string_value(alias) {
             *name = alias.to_string();
         }
     }
@@ -491,8 +496,8 @@ fn predicate_implies(
 /// with any other schema is a user function that merely shares the name.
 fn builtin_function_name(func: &protobuf::FuncCall) -> Option<&str> {
     match func.funcname.as_slice() {
-        [name] => string_field(name),
-        [schema, name] if string_field(schema) == Some("pg_catalog") => string_field(name),
+        [name] => string_value(name),
+        [schema, name] if string_value(schema) == Some("pg_catalog") => string_value(name),
         _ => None,
     }
 }
@@ -850,12 +855,7 @@ impl<'a> ViewNullabilityAnalyzer<'a> {
     ) -> anyhow::Result<StatementAnalysis> {
         self.reset();
         self.refs = Some(HashMap::new());
-        let node = parse_result
-            .stmts
-            .first()
-            .and_then(|s| s.stmt.as_ref())
-            .and_then(|n| n.node.as_ref());
-        let shape = self.analyze_top_level(node, true);
+        let shape = self.analyze_top_level(first_stmt(parse_result), true);
         let column_refs = self.refs.take().unwrap_or_default();
         let columns = shape?.map(|cols| {
             cols.into_iter()
@@ -1072,7 +1072,7 @@ impl<'a> ViewNullabilityAnalyzer<'a> {
             let Some(val) = &res_target.val else {
                 continue;
             };
-            if self.is_star_expression(val) {
+            if ast::is_star(val) {
                 let Some(mut expanded) = self.expand_star_expression(val) else {
                     return Ok(None);
                 };
@@ -1096,7 +1096,7 @@ impl<'a> ViewNullabilityAnalyzer<'a> {
                 let name = if !res_target.name.is_empty() {
                     res_target.name.clone()
                 } else {
-                    self.extract_column_name(val).unwrap_or_default()
+                    ast::column_name(val).unwrap_or_default().to_string()
                 };
                 // Only a plain column reference or a call of a user
                 // function hands its source on: a cast or any other
@@ -1224,7 +1224,7 @@ impl<'a> ViewNullabilityAnalyzer<'a> {
                 let mut result = Ok(());
                 // A node kind whose children aren't enumerated is skipped:
                 // its references stay unresolved.
-                crate::query_introspector::for_each_child(other, &mut |child| {
+                ast::for_each_child(other, &mut |child| {
                     if result.is_ok() {
                         result = self.record(child);
                     }
@@ -1390,7 +1390,7 @@ impl<'a> ViewNullabilityAnalyzer<'a> {
         let function_name = |func: &protobuf::FuncCall| {
             func.funcname
                 .last()
-                .and_then(string_field)
+                .and_then(string_value)
                 .unwrap_or_default()
                 .to_string()
         };
@@ -1472,7 +1472,7 @@ impl<'a> ViewNullabilityAnalyzer<'a> {
                             .or_insert(Col::from(NOT_NULL));
                     }
                 } else {
-                    for name in colnames.iter().filter_map(string_field) {
+                    for name in colnames.iter().filter_map(string_value) {
                         columns.insert(name.to_string(), Col::from(NULLABLE));
                     }
                 }
@@ -1532,14 +1532,7 @@ impl<'a> ViewNullabilityAnalyzer<'a> {
     /// still registered, with unknown columns: the name must shadow any table
     /// of the same name.
     fn analyze_with_clause(&mut self, with: &protobuf::WithClause) -> anyhow::Result<()> {
-        let ctes: Vec<&protobuf::CommonTableExpr> = with
-            .ctes
-            .iter()
-            .filter_map(|n| match &n.node {
-                Some(N::CommonTableExpr(c)) => Some(&**c),
-                _ => None,
-            })
-            .collect();
+        let ctes: Vec<&protobuf::CommonTableExpr> = ast::ctes(Some(with)).collect();
 
         // Under WITH RECURSIVE every CTE name is in scope in every body,
         // including its own. Until a body has been analyzed its columns are
@@ -1921,7 +1914,7 @@ impl<'a> ViewNullabilityAnalyzer<'a> {
 
                 // `USING (...)` columns collapse to a single output column
                 // sourced from the join's preserved side.
-                let using: Vec<&str> = join.using_clause.iter().filter_map(string_field).collect();
+                let using: Vec<&str> = join.using_clause.iter().filter_map(string_value).collect();
                 let merged: Vec<StarColumn> = using
                     .iter()
                     .map(|column| {
@@ -2010,7 +2003,6 @@ impl<'a> ViewNullabilityAnalyzer<'a> {
             N::AArrayExpr(_) => Ok(false),
             // ROW constructor creates a non-null composite value
             N::RowExpr(_) => Ok(false),
-            N::FieldSelect(field_select) => self.is_field_select_nullable(field_select),
             // AIndirection is used for field selection like (t.item_subtotal).amount
             N::AIndirection(indirection) => self.is_aindirection_nullable(indirection),
             // IS [NOT] NULL and IS [NOT] TRUE/FALSE/UNKNOWN always return a
@@ -2030,29 +2022,6 @@ impl<'a> ViewNullabilityAnalyzer<'a> {
                 log::trace!("Unknown expression, defaulting to nullable: {:?}", node);
                 Ok(true)
             }
-        }
-    }
-
-    fn extract_column_name(&self, node: &protobuf::Node) -> Option<String> {
-        match &node.node {
-            // The last field is the column name
-            Some(N::ColumnRef(col_ref)) => col_ref
-                .fields
-                .last()
-                .and_then(string_field)
-                .map(str::to_string),
-            _ => None,
-        }
-    }
-
-    /// Check if an expression is a star expression (SELECT * or SELECT table.*)
-    fn is_star_expression(&self, expr: &protobuf::Node) -> bool {
-        match &expr.node {
-            Some(N::ColumnRef(col_ref)) => matches!(
-                col_ref.fields.last().and_then(|f| f.node.as_ref()),
-                Some(N::AStar(_))
-            ),
-            _ => false,
         }
     }
 
@@ -2220,7 +2189,7 @@ impl<'a> ViewNullabilityAnalyzer<'a> {
                 })
                 .collect(),
             [table, _] => {
-                let alias = string_field(table)?;
+                let alias = string_value(table)?;
                 self.table_columns(scope, alias, scope.aliases.get(alias)?)
             }
             _ => None,
@@ -2254,17 +2223,6 @@ impl<'a> ViewNullabilityAnalyzer<'a> {
                     nullable_due_to_join: base.nullable_due_to_join,
                     nullable_on_base: base.nullable_on_base
                         || !self.attribute_chain_not_null(arg, &ind.indirection),
-                })
-            }
-            N::FieldSelect(fs) => {
-                let Some(arg) = &fs.arg else {
-                    return Ok(NULLABLE);
-                };
-                let base = self.expression_nullability_detailed(arg)?;
-                Ok(ColumnNullability {
-                    nullable_due_to_join: base.nullable_due_to_join,
-                    nullable_on_base: base.nullable_on_base
-                        || !self.field_select_not_null(arg, fs.fieldnum),
                 })
             }
             // Type casts preserve the nullability of the argument
@@ -2326,7 +2284,7 @@ impl<'a> ViewNullabilityAnalyzer<'a> {
         let found = |col: Option<Col>| col.map_or(Lookup::Unknown, Lookup::Found);
         match col_ref.fields.as_slice() {
             [field] => {
-                let Some(name) = string_field(field) else {
+                let Some(name) = string_value(field) else {
                     return Lookup::Unknown;
                 };
 
@@ -2360,7 +2318,7 @@ impl<'a> ViewNullabilityAnalyzer<'a> {
                 }
             }
             [table, field] => {
-                let Some(alias) = string_field(table) else {
+                let Some(alias) = string_value(table) else {
                     return Lookup::Unknown;
                 };
                 let Some(info) = scope.aliases.get(alias) else {
@@ -2683,7 +2641,7 @@ impl<'a> ViewNullabilityAnalyzer<'a> {
             AExprKind::AexprDistinct | AExprKind::AexprNotDistinct => Ok(false),
             AExprKind::AexprOp => {
                 let op = match aexpr.name.as_slice() {
-                    [name] => string_field(name),
+                    [name] => string_value(name),
                     // `OPERATOR(schema.op)`: could be anyone's operator.
                     _ => None,
                 };
@@ -2863,25 +2821,6 @@ impl<'a> ViewNullabilityAnalyzer<'a> {
         }
     }
 
-    /// `FieldSelect` is the post-analysis form of attribute projection
-    /// (raw parsing yields `AIndirection`); it addresses the attribute by
-    /// `attnum` rather than by name.
-    ///
-    /// Nullable if the composite value can be NULL, or if nothing proves the
-    /// selected attribute NOT NULL.
-    fn is_field_select_nullable(
-        &self,
-        field_select: &protobuf::FieldSelect,
-    ) -> anyhow::Result<bool> {
-        let Some(arg) = &field_select.arg else {
-            return Ok(true);
-        };
-        if self.is_expression_nullable(arg)? {
-            return Ok(true);
-        }
-        Ok(!self.field_select_not_null(arg, field_select.fieldnum))
-    }
-
     /// `(expr).a.b` — attribute projection as the raw parser produces it. All
     /// hops of one node share the node; nested parentheses produce nested
     /// nodes, which recurse through [`Self::is_expression_nullable`].
@@ -2911,15 +2850,6 @@ impl<'a> ViewNullabilityAnalyzer<'a> {
             .is_some_and(|a| a.not_null)
     }
 
-    /// [`Self::attribute_chain_not_null`] for a `FieldSelect`, which names the
-    /// attribute by `attnum`.
-    fn field_select_not_null(&self, arg: &protobuf::Node, fieldnum: i32) -> bool {
-        self.composite_index
-            .zip(self.resolve_expression_type(arg))
-            .and_then(|(index, base)| index.attribute_by_num(base, fieldnum))
-            .is_some_and(|a| a.not_null)
-    }
-
     /// Follow a chain of attribute names from a composite (or domain over
     /// composite) type. The result is NOT NULL only if every hop is.
     /// `None` if any hop isn't a plain attribute name or can't be resolved.
@@ -2930,10 +2860,7 @@ impl<'a> ViewNullabilityAnalyzer<'a> {
             not_null: true,
         };
         for hop in hops {
-            let name = match hop.node.as_ref()? {
-                N::String(s) => &s.sval,
-                _ => return None,
-            };
+            let name = string_value(hop)?;
             let attr = index.attribute(current.type_oid, name)?;
             current = ResolvedAttr {
                 type_oid: attr.type_oid,
@@ -2957,12 +2884,6 @@ impl<'a> ViewNullabilityAnalyzer<'a> {
                 self.walk_attribute_chain(base, &ind.indirection)
                     .map(|a| a.type_oid)
             }
-            N::FieldSelect(fs) => {
-                let base = self.resolve_expression_type(fs.arg.as_deref()?)?;
-                self.composite_index?
-                    .attribute_by_num(base, fs.fieldnum)
-                    .map(|a| a.type_oid)
-            }
             _ => None,
         }
     }
@@ -2974,14 +2895,6 @@ impl<'a> ViewNullabilityAnalyzer<'a> {
     fn resolve_column_ref_type(&self, col_ref: &protobuf::ColumnRef) -> Option<OID> {
         let source = self.resolve_column_ref(col_ref)?.source?;
         self.source_type(source)
-    }
-}
-
-/// The string payload of a `ColumnRef` field node, if it is one.
-fn string_field(node: &protobuf::Node) -> Option<&str> {
-    match node.node.as_ref()? {
-        N::String(s) => Some(&s.sval),
-        _ => None,
     }
 }
 
@@ -3269,8 +3182,8 @@ mod tests {
             DISTANCE_COMPOSITE_OID,
             None,
             vec![
-                RawAttr::new("amount", 1, NUMERIC_OID, Some("@pgrpc_not_null")),
-                RawAttr::new("unit", 2, TEXT_OID, None),
+                RawAttr::new("amount", NUMERIC_OID, Some("@pgrpc_not_null")),
+                RawAttr::new("unit", TEXT_OID, None),
             ],
         );
         index.insert_domain(
@@ -3282,9 +3195,9 @@ mod tests {
             SPAN_COMPOSITE_OID,
             None,
             vec![
-                RawAttr::new("length", 1, DISTANCE_DOMAIN_OID, Some("@pgrpc_not_null")),
-                RawAttr::new("label", 2, TEXT_OID, None),
-                RawAttr::new("tags", 3, TEXT_ARRAY_OID, Some("@pgrpc_not_null")),
+                RawAttr::new("length", DISTANCE_DOMAIN_OID, Some("@pgrpc_not_null")),
+                RawAttr::new("label", TEXT_OID, None),
+                RawAttr::new("tags", TEXT_ARRAY_OID, Some("@pgrpc_not_null")),
             ],
         );
         index

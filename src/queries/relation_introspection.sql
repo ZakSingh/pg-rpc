@@ -147,14 +147,12 @@ with recursive user_relations as (
                                             'on_delete', con.confdeltype,
                                             'on_update', con.confupdtype,
                                             'comment', obj_description(con.oid, 'pg_constraint'),
-                                            'ref_table', ref_class.relname::text,
                                             'ref_table_oid', con.confrelid::bigint,
                                             'ref_columns', (select array_agg(a.attname order by array_position(con.confkey::int[], a.attnum::int))
                                                             from unnest(con.confkey) k
                                                                      join pg_attribute a on a.attrelid = con.confrelid and a.attnum = k))::json as constraint_info
                    from user_relations ur
                             join pg_constraint con on con.conrelid = ur.oid
-                            join pg_class ref_class on ref_class.oid = con.confrelid
                    where con.contype = 'f'
 
                    union all

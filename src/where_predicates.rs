@@ -11,6 +11,7 @@
 //! entirely (we'd have to track per-arm refinements, and the safe default is to
 //! drop the disjunction rather than over-claim).
 
+use crate::ast::{self, is_equality_op, string_literal};
 use crate::parse_check_facts::{Literal, Predicate};
 use pg_query::protobuf::{AExprKind, BoolExprType, NullTestType};
 use pg_query::{Node, NodeEnum};
@@ -86,23 +87,13 @@ fn recognize_equality(node: &Node) -> Option<ScopedPredicate> {
 
 fn build_predicate(col_side: &Node, lit_side: &Node) -> Option<ScopedPredicate> {
     let (column, qualifier) = extract_column_ref(col_side)?;
-    let lit = extract_string_literal(lit_side)?;
+    let lit = string_literal(lit_side)?;
     Some(ScopedPredicate {
         qualifier,
         predicate: Predicate::Eq {
             column,
             value: Literal::Text(lit),
         },
-    })
-}
-
-fn is_equality_op(name: &[Node]) -> bool {
-    name.iter().any(|n| {
-        if let Some(NodeEnum::String(s)) = &n.node {
-            s.sval == "="
-        } else {
-            false
-        }
     })
 }
 
@@ -113,35 +104,8 @@ fn is_equality_op(name: &[Node]) -> bool {
 /// look alike here, and reading the latter as a column of a table named
 /// `col` would be wrong.
 fn extract_column_ref(node: &Node) -> Option<(String, Option<String>)> {
-    let inner = match &node.node {
-        Some(NodeEnum::TypeCast(tc)) => tc.arg.as_deref()?,
-        _ => node,
-    };
-    let Some(NodeEnum::ColumnRef(col_ref)) = &inner.node else {
-        return None;
-    };
-    let name = |f: &Node| match &f.node {
-        Some(NodeEnum::String(s)) => Some(s.sval.clone()),
-        _ => None,
-    };
-    match col_ref.fields.as_slice() {
-        [column] => Some((name(column)?, None)),
-        [qualifier, column] => Some((name(column)?, Some(name(qualifier)?))),
-        _ => None,
-    }
-}
-
-fn extract_string_literal(node: &Node) -> Option<String> {
-    match &node.node {
-        Some(NodeEnum::AConst(c)) => {
-            if let Some(pg_query::protobuf::a_const::Val::Sval(s)) = &c.val {
-                return Some(s.sval.clone());
-            }
-            None
-        }
-        Some(NodeEnum::TypeCast(tc)) => tc.arg.as_deref().and_then(extract_string_literal),
-        _ => None,
-    }
+    let (qualifier, column) = ast::column_ref(ast::strip_cast(node))?;
+    Some((column.to_string(), qualifier.map(str::to_string)))
 }
 
 #[cfg(test)]

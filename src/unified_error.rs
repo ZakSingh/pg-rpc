@@ -495,7 +495,7 @@ fn domain_check_owners(
                 if let (Some(domain), Some(schema)) = (&d.domain, &d.domain_schema) {
                     owners
                         .entry((schema.clone(), domain.clone(), d.name.to_string()))
-                        .or_insert_with(|| table_id.clone());
+                        .or_insert_with(|| *table_id);
                 }
             }
         }
@@ -1193,13 +1193,13 @@ mod tests {
         let first = PgId::new(Some(ustr("a")), ustr("account"));
         let second = PgId::new(Some(ustr("a")), ustr("chat"));
         let table_constraints = BTreeMap::from([
-            (first.clone(), vec![domain_check("valid_id", "id")]),
-            (second.clone(), vec![domain_check("valid_id", "id")]),
+            (first, vec![domain_check("valid_id", "id")]),
+            (second, vec![domain_check("valid_id", "id")]),
         ]);
         let narrow = |tables: &[&PgId]| {
             let constraints: BTreeMap<PgId, Vec<Constraint>> = tables
                 .iter()
-                .map(|id| ((*id).clone(), table_constraints[*id].clone()))
+                .map(|id| (**id, table_constraints[*id].clone()))
                 .collect();
             generate_error_enum(
                 &quote! { DoItError },

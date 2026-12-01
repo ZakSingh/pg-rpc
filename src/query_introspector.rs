@@ -1,3 +1,4 @@
+use crate::ast::{self, first_stmt, walk_statements};
 use crate::cardinality_inference::CardinalityAnalyzer;
 use crate::codegen::OID;
 use crate::call_graph;
@@ -121,7 +122,7 @@ impl<'a> QueryIntrospector<'a> {
 
         if let Some(cfg) = self.errors_config {
             exceptions.extend(
-                crate::pg_fn::extract_custom_errors_from_queries(std::slice::from_ref(parsed), cfg)
+                crate::exceptions::extract_custom_errors_from_queries(std::slice::from_ref(parsed), cfg)
                     .into_iter()
                     .map(PgException::CustomError),
             );
@@ -518,8 +519,7 @@ impl<'a> QueryIntrospector<'a> {
     /// The procedure a `CALL` statement calls, when it is a known one whose
     /// name is not overloaded.
     fn called_procedure(&self, ast: &pg_query::ParseResult) -> Option<&'a crate::pg_fn::PgFn> {
-        let stmt = ast.protobuf.stmts.first()?.stmt.as_ref()?.node.as_ref()?;
-        let N::CallStmt(call) = stmt else {
+        let N::CallStmt(call) = first_stmt(&ast.protobuf)? else {
             return None;
         };
         let target = call_graph::call_target(&call.funccall.as_ref()?.funcname)?;
@@ -698,18 +698,12 @@ impl<'a> QueryIntrospector<'a> {
 
         // The list that names the result columns: a SELECT's target list, or
         // the RETURNING list of a data-modifying statement.
-        use pg_query::protobuf::node::Node;
-        let targets = match parse_result
-            .stmts
-            .first()
-            .and_then(|s| s.stmt.as_ref())
-            .and_then(|n| n.node.as_ref())
-        {
-            Some(Node::SelectStmt(select)) => &select.target_list,
-            Some(Node::InsertStmt(insert)) => &insert.returning_list,
-            Some(Node::UpdateStmt(update)) => &update.returning_list,
-            Some(Node::DeleteStmt(delete)) => &delete.returning_list,
-            Some(Node::MergeStmt(merge)) => &merge.returning_list,
+        let targets = match first_stmt(parse_result) {
+            Some(N::SelectStmt(select)) => &select.target_list,
+            Some(N::InsertStmt(insert)) => &insert.returning_list,
+            Some(N::UpdateStmt(update)) => &update.returning_list,
+            Some(N::DeleteStmt(delete)) => &delete.returning_list,
+            Some(N::MergeStmt(merge)) => &merge.returning_list,
             _ => return result,
         };
 
@@ -734,36 +728,16 @@ impl<'a> QueryIntrospector<'a> {
                 Some(tn) => tn,
                 None => continue,
             };
-            let name_parts: Vec<String> = type_name
-                .names
-                .iter()
-                .filter_map(|n| match &n.node {
-                    Some(pg_query::protobuf::node::Node::String(s)) => Some(s.sval.clone()),
-                    _ => None,
-                })
-                .collect();
-            if name_parts.is_empty() {
+            let Some(domain_oid) = self.domain_index.resolve(&ast::names(&type_name.names)) else {
                 continue;
-            }
-            // Try the fully-qualified name, then the bare type name. The
-            // DomainIndex stores both forms (bare omitted only when ambiguous
-            // across schemas).
-            let qualified_name = name_parts.join(".");
-            let domain_oid = self
-                .domain_index
-                .get(&qualified_name)
-                .or_else(|| self.domain_index.get(name_parts.last().unwrap()));
-            let domain_oid = match domain_oid {
-                Some(oid) => oid,
-                None => continue,
             };
 
             // Output name: explicit alias, else the cast argument's column name.
             let output_name = if !res_target.name.is_empty() {
                 res_target.name.clone()
             } else if let Some(arg) = &type_cast.arg {
-                match self.extract_column_name_from_node(arg) {
-                    Some(name) => name,
+                match ast::column_name(arg) {
+                    Some(name) => name.to_string(),
                     None => continue,
                 }
             } else {
@@ -774,19 +748,6 @@ impl<'a> QueryIntrospector<'a> {
         }
 
         result
-    }
-
-    /// Extract the column name from a node (for simple column references)
-    fn extract_column_name_from_node(&self, node: &pg_query::protobuf::Node) -> Option<String> {
-        if let Some(pg_query::protobuf::node::Node::ColumnRef(col_ref)) = &node.node {
-            // Get the last field (column name)
-            if let Some(last) = col_ref.fields.last() {
-                if let Some(pg_query::protobuf::node::Node::String(s)) = &last.node {
-                    return Some(s.sval.clone());
-                }
-            }
-        }
-        None
     }
 
     /// Determine parameter names, nullable flags, inferred type OIDs, and has_default from specs, inference, or fallback.
@@ -841,10 +802,7 @@ impl<'a> QueryIntrospector<'a> {
             // (which the statement's own metadata would report as its base
             // type).
             let inferred_type = match casts.get(&position) {
-                Some(type_name) => self
-                    .domain_index
-                    .get(&type_name.join("."))
-                    .or_else(|| self.domain_index.get(type_name.last()?)),
+                Some(type_name) => self.domain_index.resolve(type_name),
                 None => compared_column
                     .filter(|compared| compared.same_type)
                     .and_then(|compared| analysis?.column_ref_source(compared.location))
@@ -1007,7 +965,7 @@ impl<'a> QueryIntrospector<'a> {
 
 /// The target relation of a top-level INSERT / UPDATE / DELETE / MERGE.
 fn dml_target(ast: &pg_query::ParseResult) -> Option<&pb::RangeVar> {
-    match ast.protobuf.stmts.first()?.stmt.as_ref()?.node.as_ref()? {
+    match first_stmt(&ast.protobuf)? {
         N::InsertStmt(stmt) => stmt.relation.as_ref(),
         N::UpdateStmt(stmt) => stmt.relation.as_ref(),
         N::DeleteStmt(stmt) => stmt.relation.as_ref(),
@@ -1077,14 +1035,7 @@ fn param_casts(parse_result: &pg_query::ParseResult) -> HashMap<usize, Vec<Strin
         // An array cast (`$N::text[]`) names the element type; whatever that
         // is, the parameter is not a value of it.
         let names: Vec<String> = if type_name.array_bounds.is_empty() {
-            type_name
-                .names
-                .iter()
-                .filter_map(|n| match &n.node {
-                    Some(N::String(s)) => Some(s.sval.clone()),
-                    _ => None,
-                })
-                .collect()
+            ast::names(&type_name.names).into_iter().map(str::to_string).collect()
         } else {
             Vec::new()
         };
@@ -1127,17 +1078,8 @@ fn removable_param_casts(
         if !type_name.typmods.is_empty() || type_name.pct_type || type_name.setof {
             return;
         }
-        let names: Vec<&str> = type_name
-            .names
-            .iter()
-            .filter_map(|n| match &n.node {
-                Some(N::String(s)) => Some(s.sval.as_str()),
-                _ => None,
-            })
-            .collect();
-        let is_domain = domain_index.get(&names.join(".")).is_some()
-            || names.last().is_some_and(|name| domain_index.get(name).is_some());
-        if is_domain {
+        let names = ast::names(&type_name.names);
+        if domain_index.resolve(&names).is_some() {
             return;
         }
         let Ok(start) = usize::try_from(type_cast.location) else { return };
@@ -1206,15 +1148,7 @@ fn plain_column_ref(node: &pb::Node) -> Option<(Option<String>, String, i32)> {
     let Some(N::ColumnRef(col_ref)) = &node.node else {
         return None;
     };
-    let fields: Vec<&str> = col_ref
-        .fields
-        .iter()
-        .map(|f| match &f.node {
-            Some(N::String(s)) => Some(s.sval.as_str()),
-            _ => None,
-        })
-        .collect::<Option<_>>()?;
-    match fields.as_slice() {
+    match ast::column_fields(node)?.as_slice() {
         [column] => Some((None, (*column).to_string(), col_ref.location)),
         [.., qualifier, column] => Some((
             Some((*qualifier).to_string()),
@@ -1372,7 +1306,7 @@ fn extract_param_targets(parse_result: &pg_query::ParseResult) -> HashMap<usize,
                     .target_list
                     .iter()
                     .map(|target| match &target.node {
-                        Some(N::ResTarget(t)) => t.val.as_deref().filter(|v| !is_star(v)),
+                        Some(N::ResTarget(t)) => t.val.as_deref().filter(|v| !ast::is_star(v)),
                         _ => None,
                     })
                     .collect();
@@ -1405,17 +1339,6 @@ fn extract_param_targets(parse_result: &pg_query::ParseResult) -> HashMap<usize,
             == occurrences.get(position).copied().unwrap_or(0);
     }
     result
-}
-
-/// `*` or `t.*`
-fn is_star(node: &pb::Node) -> bool {
-    match &node.node {
-        Some(N::ColumnRef(col_ref)) => col_ref
-            .fields
-            .iter()
-            .any(|f| matches!(f.node, Some(N::AStar(_)))),
-        _ => false,
-    }
 }
 
 /// Infer parameter nullability from SQL expression context.
@@ -1489,259 +1412,6 @@ fn mark_params_nullable_in_expr(node: &pb::Node, nullable: &mut [bool]) {
         }
         _ => {}
     }
-}
-
-// ---------------------------------------------------------------------------
-// AST traversal
-// ---------------------------------------------------------------------------
-
-/// Call `visit` on every node of every statement, parents before children.
-///
-/// pg_query's own `nodes()` skips several clauses (RETURNING, ON CONFLICT,
-/// LIMIT/OFFSET, FILTER, window definitions, array constructors, ...), so the
-/// query-shaped part of the tree is walked here by hand. Node kinds not listed
-/// fall back to `nodes()`, which is better than not looking at all.
-/// Visit every node of every statement, at any depth.
-pub(crate) fn walk_statements(parse_result: &pg_query::ParseResult, visit: &mut dyn FnMut(&N)) {
-    for raw_stmt in &parse_result.protobuf.stmts {
-        if let Some(inner) = raw_stmt.stmt.as_deref().and_then(|n| n.node.as_ref()) {
-            visit(inner);
-            walk_children(inner, visit);
-        }
-    }
-}
-
-/// Visit every descendant of `node`.
-fn walk_children(node: &N, visit: &mut dyn FnMut(&N)) {
-    let known = for_each_child(node, &mut |child| {
-        visit(child);
-        walk_children(child, visit);
-    });
-    if !known {
-        // Whatever pg_query's generic traversal reaches.
-        for (descendant, _, _, _) in node.nodes() {
-            visit(&descendant.to_enum());
-        }
-    }
-}
-
-// The helpers below report *direct* children only; recursion is the
-// caller's (see `walk_children`).
-
-fn walk_opt(node: Option<&pb::Node>, visit: &mut dyn FnMut(&N)) {
-    if let Some(inner) = node.and_then(|n| n.node.as_ref()) {
-        visit(inner);
-    }
-}
-
-fn walk_all(nodes: &[pb::Node], visit: &mut dyn FnMut(&N)) {
-    for node in nodes {
-        walk_opt(Some(node), visit);
-    }
-}
-
-fn walk_with(with_clause: Option<&pb::WithClause>, visit: &mut dyn FnMut(&N)) {
-    if let Some(with_clause) = with_clause {
-        walk_all(&with_clause.ctes, visit);
-    }
-}
-
-fn walk_window(window: &pb::WindowDef, visit: &mut dyn FnMut(&N)) {
-    walk_all(&window.partition_clause, visit);
-    walk_all(&window.order_clause, visit);
-    walk_opt(window.start_offset.as_deref(), visit);
-    walk_opt(window.end_offset.as_deref(), visit);
-}
-
-fn walk_select(select: &pb::SelectStmt, visit: &mut dyn FnMut(&N)) {
-    walk_with(select.with_clause.as_ref(), visit);
-    walk_all(&select.distinct_clause, visit);
-    walk_all(&select.target_list, visit);
-    walk_all(&select.from_clause, visit);
-    walk_opt(select.where_clause.as_deref(), visit);
-    walk_all(&select.group_clause, visit);
-    walk_opt(select.having_clause.as_deref(), visit);
-    walk_all(&select.window_clause, visit);
-    walk_all(&select.values_lists, visit);
-    walk_all(&select.sort_clause, visit);
-    walk_opt(select.limit_offset.as_deref(), visit);
-    walk_opt(select.limit_count.as_deref(), visit);
-    // UNION / INTERSECT / EXCEPT arms
-    for arm in [&select.larg, &select.rarg].into_iter().flatten() {
-        walk_select(arm, visit);
-    }
-}
-
-fn walk_on_conflict(on_conflict: &pb::OnConflictClause, visit: &mut dyn FnMut(&N)) {
-    if let Some(infer) = &on_conflict.infer {
-        walk_all(&infer.index_elems, visit);
-        walk_opt(infer.where_clause.as_deref(), visit);
-    }
-    walk_all(&on_conflict.target_list, visit);
-    walk_opt(on_conflict.where_clause.as_deref(), visit);
-}
-
-fn walk_json_value(value: Option<&pb::JsonValueExpr>, visit: &mut dyn FnMut(&N)) {
-    if let Some(value) = value {
-        walk_opt(value.raw_expr.as_deref(), visit);
-    }
-}
-
-/// Call `visit` on each direct child of `node` (the arms of a set operation
-/// count as part of their `SelectStmt`, so their children are reported too).
-/// Returns `false`, having visited nothing, for a node kind whose children
-/// are not enumerated here.
-pub(crate) fn for_each_child(node: &N, visit: &mut dyn FnMut(&N)) -> bool {
-    match node {
-        // Leaves
-        N::ColumnRef(_)
-        | N::ParamRef(_)
-        | N::AConst(_)
-        | N::AStar(_)
-        | N::String(_)
-        | N::Integer(_)
-        | N::Float(_)
-        | N::Boolean(_)
-        | N::BitString(_)
-        | N::RangeVar(_)
-        | N::TypeName(_)
-        | N::ColumnDef(_)
-        | N::SqlvalueFunction(_)
-        | N::SetToDefault(_)
-        | N::CurrentOfExpr(_)
-        | N::LockingClause(_) => {}
-
-        // Statements
-        N::SelectStmt(select) => walk_select(select, visit),
-        N::InsertStmt(insert) => {
-            walk_with(insert.with_clause.as_ref(), visit);
-            walk_opt(insert.select_stmt.as_deref(), visit);
-            if let Some(on_conflict) = &insert.on_conflict_clause {
-                walk_on_conflict(on_conflict, visit);
-            }
-            walk_all(&insert.returning_list, visit);
-        }
-        N::UpdateStmt(update) => {
-            walk_with(update.with_clause.as_ref(), visit);
-            walk_all(&update.target_list, visit);
-            walk_all(&update.from_clause, visit);
-            walk_opt(update.where_clause.as_deref(), visit);
-            walk_all(&update.returning_list, visit);
-        }
-        N::DeleteStmt(delete) => {
-            walk_with(delete.with_clause.as_ref(), visit);
-            walk_all(&delete.using_clause, visit);
-            walk_opt(delete.where_clause.as_deref(), visit);
-            walk_all(&delete.returning_list, visit);
-        }
-        N::MergeStmt(merge) => {
-            walk_with(merge.with_clause.as_ref(), visit);
-            walk_opt(merge.source_relation.as_deref(), visit);
-            walk_opt(merge.join_condition.as_deref(), visit);
-            walk_all(&merge.merge_when_clauses, visit);
-            walk_all(&merge.returning_list, visit);
-        }
-        N::MergeWhenClause(when) => {
-            walk_opt(when.condition.as_deref(), visit);
-            walk_all(&when.target_list, visit);
-            walk_all(&when.values, visit);
-        }
-        // `CALL p(...)`: the call as written. (`funcexpr` is only filled in
-        // by parse analysis; pg_query's generic traversal does not reach the
-        // values of named arguments.)
-        N::CallStmt(call) => {
-            if let Some(func_call) = &call.funccall {
-                visit(&N::FuncCall(func_call.clone()));
-            }
-        }
-        N::WithClause(with_clause) => walk_all(&with_clause.ctes, visit),
-        N::CommonTableExpr(cte) => walk_opt(cte.ctequery.as_deref(), visit),
-        N::OnConflictClause(on_conflict) => walk_on_conflict(on_conflict, visit),
-
-        // FROM items
-        N::JoinExpr(join) => {
-            walk_opt(join.larg.as_deref(), visit);
-            walk_opt(join.rarg.as_deref(), visit);
-            walk_opt(join.quals.as_deref(), visit);
-        }
-        N::RangeSubselect(range) => walk_opt(range.subquery.as_deref(), visit),
-        N::RangeFunction(range) => walk_all(&range.functions, visit),
-        N::RangeTableSample(sample) => {
-            walk_opt(sample.relation.as_deref(), visit);
-            walk_all(&sample.args, visit);
-            walk_opt(sample.repeatable.as_deref(), visit);
-        }
-
-        // Expressions
-        N::ResTarget(target) => {
-            walk_all(&target.indirection, visit);
-            walk_opt(target.val.as_deref(), visit);
-        }
-        N::AExpr(a_expr) => {
-            walk_opt(a_expr.lexpr.as_deref(), visit);
-            walk_opt(a_expr.rexpr.as_deref(), visit);
-        }
-        N::BoolExpr(bool_expr) => walk_all(&bool_expr.args, visit),
-        N::FuncCall(func_call) => {
-            walk_all(&func_call.args, visit);
-            walk_all(&func_call.agg_order, visit);
-            walk_opt(func_call.agg_filter.as_deref(), visit);
-            if let Some(over) = &func_call.over {
-                walk_window(over, visit);
-            }
-        }
-        N::WindowDef(window) => walk_window(window, visit),
-        N::NamedArgExpr(arg) => walk_opt(arg.arg.as_deref(), visit),
-        N::NullTest(test) => walk_opt(test.arg.as_deref(), visit),
-        N::BooleanTest(test) => walk_opt(test.arg.as_deref(), visit),
-        N::CoalesceExpr(coalesce) => walk_all(&coalesce.args, visit),
-        N::MinMaxExpr(min_max) => walk_all(&min_max.args, visit),
-        N::CaseExpr(case_expr) => {
-            walk_opt(case_expr.arg.as_deref(), visit);
-            walk_all(&case_expr.args, visit);
-            walk_opt(case_expr.defresult.as_deref(), visit);
-        }
-        N::CaseWhen(case_when) => {
-            walk_opt(case_when.expr.as_deref(), visit);
-            walk_opt(case_when.result.as_deref(), visit);
-        }
-        N::TypeCast(type_cast) => walk_opt(type_cast.arg.as_deref(), visit),
-        N::CollateClause(collate) => walk_opt(collate.arg.as_deref(), visit),
-        N::SubLink(sublink) => {
-            walk_opt(sublink.testexpr.as_deref(), visit);
-            walk_opt(sublink.subselect.as_deref(), visit);
-        }
-        N::AIndirection(indirection) => {
-            walk_opt(indirection.arg.as_deref(), visit);
-            walk_all(&indirection.indirection, visit);
-        }
-        N::AIndices(indices) => {
-            walk_opt(indices.lidx.as_deref(), visit);
-            walk_opt(indices.uidx.as_deref(), visit);
-        }
-        N::AArrayExpr(array) => walk_all(&array.elements, visit),
-        N::RowExpr(row) => walk_all(&row.args, visit),
-        N::List(list) => walk_all(&list.items, visit),
-        N::SortBy(sort_by) => walk_opt(sort_by.node.as_deref(), visit),
-        N::GroupingSet(set) => walk_all(&set.content, visit),
-        N::GroupingFunc(func) => walk_all(&func.args, visit),
-        N::MultiAssignRef(multi) => walk_opt(multi.source.as_deref(), visit),
-        N::XmlExpr(xml) => {
-            walk_all(&xml.named_args, visit);
-            walk_all(&xml.args, visit);
-        }
-        N::XmlSerialize(xml) => walk_opt(xml.expr.as_deref(), visit),
-        N::JsonObjectConstructor(json) => walk_all(&json.exprs, visit),
-        N::JsonArrayConstructor(json) => walk_all(&json.exprs, visit),
-        N::JsonKeyValue(pair) => {
-            walk_opt(pair.key.as_deref(), visit);
-            walk_json_value(pair.value.as_deref(), visit);
-        }
-        N::JsonValueExpr(value) => walk_json_value(Some(value), visit),
-
-        _ => return false,
-    }
-    true
 }
 
 #[cfg(test)]
@@ -2723,8 +2393,8 @@ mod tests {
         assert_eq!(one("SELECT public.slugs($1) AS x"), ("x".to_string(), true, SLUG));
 
         // STRICT: NULL for a NULL argument, whatever the body returns.
-        assert_eq!(one("SELECT public.strict_slug($1) AS x").1, true);
-        assert_eq!(one("SELECT public.strict_slug('a') AS x").1, false);
+        assert!(one("SELECT public.strict_slug($1) AS x").1);
+        assert!(!one("SELECT public.strict_slug('a') AS x").1);
 
         // An overloaded name does not say which function is meant.
         assert_eq!(one("SELECT public.twice($1) AS x"), ("x".to_string(), true, TEXT));

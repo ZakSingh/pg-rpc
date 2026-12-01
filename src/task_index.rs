@@ -275,15 +275,8 @@ fn generate_payload_struct(
         })
         .collect();
 
-    let deserialize_derive =
-        if config.should_disable_deserialize(task_schema, &struct_name.to_string()) {
-            quote! {}
-        } else {
-            quote! { serde::Deserialize, }
-        };
-
     let payload_struct = quote! {
-        #[derive(Debug, Clone, serde::Serialize, #deserialize_derive)]
+        #[derive(Debug, Clone, serde::Serialize, serde::Deserialize)]
         pub struct #struct_name {
             #(#fields),*
         }
@@ -428,17 +421,6 @@ mod tests {
             squash(&generate_task_variant(&task)),
             r#"#[serde(rename="shipment_created")]ShipmentCreated(ShipmentCreatedPayload)"#
         );
-    }
-
-    #[test]
-    fn disable_deserialize_drops_the_derive() {
-        let task = composite("send_email", 1, None, vec![field("to", TEXT, None)]);
-        let mut config = config();
-        assert!(squash(&generate_payload_struct(&task, &types(), &config).0)
-            .contains("#[derive(Debug,Clone,serde::Serialize,serde::Deserialize,)]"));
-        config.disable_deserialize = vec!["tasks.SendEmailPayload".to_string()];
-        assert!(squash(&generate_payload_struct(&task, &types(), &config).0)
-            .contains("#[derive(Debug,Clone,serde::Serialize,)]"));
     }
 
     #[test]

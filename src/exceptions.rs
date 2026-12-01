@@ -162,15 +162,7 @@ impl<'a> RaiseFunction<'a> {
     /// call when the configured name is itself unqualified: mistaking a
     /// same-named function for the raise helper only adds a variant.
     fn is_called_by(&self, call: &FuncCall) -> bool {
-        let parts: Vec<&str> = call
-            .funcname
-            .iter()
-            .filter_map(|n| match &n.node {
-                Some(Node::String(s)) => Some(s.sval.as_str()),
-                _ => None,
-            })
-            .collect();
-        match parts.as_slice() {
+        match crate::ast::names(&call.funcname).as_slice() {
             [name] => *name == self.name,
             [.., schema, name] => {
                 *name == self.name && self.schema.is_none_or(|expected| expected == *schema)
@@ -187,17 +179,7 @@ fn error_type_of_arg(arg: &pg_query::protobuf::Node, errors_schema: &str) -> Opt
     match arg.node.as_ref()? {
         Node::NamedArgExpr(named) => error_type_of_arg(named.arg.as_deref()?, errors_schema),
         Node::TypeCast(cast) => {
-            let type_parts: Vec<&str> = cast
-                .type_name
-                .as_ref()?
-                .names
-                .iter()
-                .filter_map(|n| match &n.node {
-                    Some(Node::String(s)) => Some(s.sval.as_str()),
-                    _ => None,
-                })
-                .collect();
-            match type_parts.as_slice() {
+            match crate::ast::names(&cast.type_name.as_ref()?.names).as_slice() {
                 [schema, name] if *schema == errors_schema => Some((*name).to_string()),
                 _ => error_type_of_arg(cast.arg.as_deref()?, errors_schema),
             }

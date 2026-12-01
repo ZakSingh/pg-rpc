@@ -50,8 +50,6 @@ cargo test --test integration_tests -- --ignored
 ```
 
 - `postgis_tests` need a PostGIS-enabled image.
-- `prepared_cache_bench` asserts on wall-clock speedups and is only meaningful
-  on an idle machine.
 
 ## Fixtures
 

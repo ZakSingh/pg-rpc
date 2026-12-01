@@ -135,15 +135,8 @@ fn error_payload_structs(
             })
             .collect();
 
-        let deserialize_derive =
-            if config.should_disable_deserialize(error_schema, &struct_name.to_string()) {
-                quote! {}
-            } else {
-                quote! { serde::Deserialize, }
-            };
-
         structs.push(quote! {
-            #[derive(Debug, Clone, #deserialize_derive serde::Serialize)]
+            #[derive(Debug, Clone, serde::Deserialize, serde::Serialize)]
             pub struct #struct_name {
                 #(#fields),*
             }
@@ -372,22 +365,6 @@ mod tests {
         let structs = squash(&structs);
         assert!(structs.contains("pubstructEmptyError{}"), "{structs}");
         assert!(structs.contains("pubblob:Option<serde_json::Value>"), "{structs}");
-    }
-
-    #[test]
-    fn disable_deserialize_drops_the_derive() {
-        let mut config = config();
-        config.disable_deserialize = vec!["errors.NotFound".to_string()];
-        let (structs, _) = error_payload_structs(&index(), &types(), &config);
-        let structs = squash(&structs);
-        assert!(
-            structs.contains("#[derive(Debug,Clone,serde::Serialize)]pubstructNotFound"),
-            "{structs}"
-        );
-        assert!(
-            structs.contains("#[derive(Debug,Clone,serde::Deserialize,serde::Serialize)]pubstructZebraError"),
-            "{structs}"
-        );
     }
 
     #[test]

@@ -526,6 +526,7 @@ impl PgType {
     /// Unlike regular composites, grouped composites do NOT derive
     /// `postgres_types::FromSql`/`ToSql` because the struct shape doesn't match
     /// the Postgres wire format. They only use `TryFrom<Row>`.
+    #[allow(clippy::too_many_arguments)]
     fn to_rust_grouped_composite(
         rs_name: &TokenStream,
         pg_name: &str,

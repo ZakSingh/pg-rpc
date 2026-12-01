@@ -37,8 +37,7 @@ trigger_functions as (
     select p.oid as function_oid,
            p.proname as function_name,
            p.prosrc as function_source,
-           n.nspname as function_schema,
-           obj_description(p.oid, 'pg_proc') as function_comment
+           n.nspname as function_schema
     from pg_proc p
     join pg_namespace n on n.oid = p.pronamespace
     where p.prorettype = (select oid from pg_type where typname = 'trigger')
@@ -49,12 +48,9 @@ select ut.schema_name,
        td.trigger_name,
        td.trigger_oid,
        td.events,
-       td.is_enabled,
-       tf.function_oid,
        tf.function_name,
        tf.function_schema,
-       tf.function_source,
-       tf.function_comment
+       tf.function_source
 from user_tables ut
 join trigger_details td on td.table_oid = ut.table_oid
 join trigger_functions tf on tf.function_oid = td.function_oid

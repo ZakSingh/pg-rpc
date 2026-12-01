@@ -259,7 +259,7 @@ fn foreign_keys_referencing<'a>(
         .values()
         .flat_map(|other| other.constraints.iter().map(move |c| (other, c)))
         .filter_map(move |(other, c)| match c {
-            Constraint::ForeignKey(fk) if fk.ref_table_oid == Some(rel_oid) && keep(fk) => {
+            Constraint::ForeignKey(fk) if fk.ref_table_oid == rel_oid && keep(fk) => {
                 Some((other, fk))
             }
             _ => None,
@@ -763,9 +763,8 @@ mod tests {
             columns: cols(columns),
             on_delete,
             on_update,
-            ref_table: None,
             ref_columns: Some(cols(ref_columns)),
-            ref_table_oid: Some(ref_oid),
+            ref_table_oid: ref_oid,
         })
     }
 
