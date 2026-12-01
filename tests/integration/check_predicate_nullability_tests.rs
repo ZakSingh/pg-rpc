@@ -703,3 +703,63 @@ FROM "order";
         );
     });
 }
+
+/// `UPDATE … RETURNING` shows the row as written: an assigned column is as
+/// nullable as the expression assigned to it, and what WHERE said of a
+/// generated column is not carried over, since an assignment to a column it
+/// reads recomputes it.
+#[test]
+fn update_returning_follows_the_row_as_written() {
+    with_isolated_database_and_container(|client, _container, conn_string| {
+        client
+            .batch_execute(
+                r#"
+                CREATE TABLE pickup (
+                    id int PRIMARY KEY,
+                    note text,
+                    picked_up_at timestamptz,
+                    shout text GENERATED ALWAYS AS (upper(note)) STORED
+                );
+                CREATE TABLE guarded (id int PRIMARY KEY, picked_up_at timestamptz);
+                CREATE FUNCTION touch() RETURNS trigger LANGUAGE plpgsql AS $$
+                BEGIN
+                    NEW.picked_up_at := NULL;
+                    RETURN NEW;
+                END $$;
+                CREATE TRIGGER touch BEFORE UPDATE ON guarded
+                    FOR EACH ROW EXECUTE FUNCTION touch();
+                "#,
+            )
+            .unwrap();
+
+        let sql = r#"
+-- name: MarkPickedUp :many
+UPDATE pickup SET picked_up_at = coalesce(picked_up_at, now())
+WHERE note IS NOT NULL AND shout IS NOT NULL
+RETURNING picked_up_at, note, shout;
+
+-- name: ClearNote :many
+UPDATE pickup SET note = NULL
+WHERE shout IS NOT NULL AND picked_up_at IS NOT NULL
+RETURNING note, shout, picked_up_at;
+
+-- name: MarkGuarded :many
+UPDATE guarded SET picked_up_at = coalesce(picked_up_at, now())
+RETURNING id, picked_up_at;
+"#;
+        let code = generate_queries_rs(conn_string, sql);
+
+        let s = extract_struct(&code, "MarkPickedUpRow");
+        assert!(s.contains("pub picked_up_at: time::OffsetDateTime"), "{s}");
+        assert!(s.contains("pub note: String"), "{s}");
+
+        let s = extract_struct(&code, "ClearNoteRow");
+        assert!(s.contains("pub note: Option<String>"), "{s}");
+        assert!(s.contains("pub shout: Option<String>"), "{s}");
+        assert!(s.contains("pub picked_up_at: time::OffsetDateTime"), "{s}");
+
+        // The BEFORE trigger has the last word on the row.
+        let s = extract_struct(&code, "MarkGuardedRow");
+        assert!(s.contains("pub picked_up_at: Option<time::OffsetDateTime>"), "{s}");
+    });
+}

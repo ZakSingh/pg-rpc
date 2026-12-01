@@ -15,10 +15,11 @@ with user_tables as (
 ),
 trigger_details as (
     -- Get trigger information with the events decoded from tgtype
-    -- (bit 4 INSERT, 8 DELETE, 16 UPDATE). Timing and level (bit 1 ROW, 2
-    -- BEFORE, 64 INSTEAD OF) are not decoded: a trigger of any timing or level
-    -- can fail the statement that fires it. TRUNCATE triggers (bit 32) are not
-    -- reported: TRUNCATE is not analyzed.
+    -- (bit 4 INSERT, 8 DELETE, 16 UPDATE). A trigger of any timing or level
+    -- (bit 1 ROW, 2 BEFORE, 64 INSTEAD OF) can fail the statement that fires
+    -- it; `before_row` singles out the ones that can also change the row being
+    -- written. TRUNCATE triggers (bit 32) are not reported: TRUNCATE is not
+    -- analyzed.
     select t.oid as trigger_oid,
            t.tgname as trigger_name,
            t.tgrelid as table_oid,
@@ -28,6 +29,33 @@ trigger_details as (
                case when (t.tgtype & 8) != 0 then 'DELETE' end,
                case when (t.tgtype & 16) != 0 then 'UPDATE' end
            ], null) as events,
+           -- `UPDATE OF a, b`: the columns whose assignment fires the trigger
+           -- for an UPDATE; null for a trigger that fires on any UPDATE. A
+           -- listed generated column also fires for the columns it is computed
+           -- from (the dependency is recorded on the column default from
+           -- Postgres 15, on the column itself before).
+           (select array_agg(distinct a.attname::text)
+            from unnest(t.tgattr::int2[]) as listed(attnum)
+            cross join lateral (
+                select listed.attnum
+                union
+                select d.refobjsubid
+                from pg_attribute g
+                join pg_attrdef ad on ad.adrelid = g.attrelid and ad.adnum = g.attnum
+                join pg_depend d
+                  on ((d.classid = 'pg_attrdef'::regclass and d.objid = ad.oid)
+                      or (d.classid = 'pg_class'::regclass and d.objid = g.attrelid
+                          and d.objsubid = g.attnum))
+                 and d.refclassid = 'pg_class'::regclass
+                 and d.refobjid = g.attrelid
+                 and d.refobjsubid > 0
+                where g.attrelid = t.tgrelid
+                  and g.attnum = listed.attnum
+                  and g.attgenerated <> ''
+            ) as firing(attnum)
+            join pg_attribute a on a.attrelid = t.tgrelid and a.attnum = firing.attnum
+           ) as update_of,
+           (t.tgtype & 1) != 0 and (t.tgtype & 2) != 0 as before_row,
            t.tgenabled as is_enabled
     from pg_trigger t
     where not t.tgisinternal  -- exclude internal constraint triggers
@@ -50,6 +78,8 @@ select ut.schema_name,
        td.trigger_name,
        td.trigger_oid,
        td.events,
+       td.update_of,
+       td.before_row,
        tf.function_name,
        tf.function_schema,
        tf.function_definition,

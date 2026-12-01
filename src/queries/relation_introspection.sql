@@ -14,6 +14,13 @@ with recursive user_relations as (
             where a.attrelid = c.oid
               and a.attnum > 0
               and not a.attisdropped) as column_types,
+           -- Columns whose value is computed from other columns of the row.
+           (select array_agg(a.attname::text order by a.attnum)
+            from pg_attribute a
+            where a.attrelid = c.oid
+              and a.attnum > 0
+              and not a.attisdropped
+              and a.attgenerated <> '') as generated_columns,
            -- Partitions (and classic inheritance children): a write to the
            -- parent is routed to / also applies to these relations.
            (select array_agg(inh.inhrelid order by inh.inhrelid)
@@ -192,6 +199,7 @@ select ur.relation_name as name,
        ur.view_definition,
        ur.column_names,
        ur.column_types,
+       ur.generated_columns,
        ur.child_oids,
        coalesce(gc.constraints, array[]::json[]) as constraints
 from user_relations ur

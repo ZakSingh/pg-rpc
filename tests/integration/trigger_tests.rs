@@ -786,3 +786,91 @@ fn triggers_on_views_and_partitioned_tables_are_indexed() {
         assert!(clear_docs.contains("P0803("), "{clear_docs}");
     });
 }
+
+/// An `UPDATE OF` trigger fires only for an UPDATE that assigns one of its
+/// columns, so only those statements carry its errors. A listed generated
+/// column also fires for the columns it is computed from, and the column list
+/// does not restrict the trigger's other events.
+#[test]
+fn update_of_triggers_apply_only_to_updates_of_their_columns() {
+    with_isolated_database_and_container(|client, _container, conn_string| {
+        execute_sql(
+            client,
+            indoc! {"
+            CREATE TABLE member (
+                id INT PRIMARY KEY,
+                handle TEXT NOT NULL,
+                bio TEXT,
+                first_name TEXT,
+                full_name TEXT GENERATED ALWAYS AS (first_name || '!') STORED
+            );
+
+            CREATE FUNCTION handle_frozen() RETURNS TRIGGER LANGUAGE plpgsql AS $$
+            BEGIN
+                RAISE EXCEPTION 'handle is frozen' USING ERRCODE = 'P0901';
+            END $$;
+            CREATE TRIGGER handle_frozen BEFORE UPDATE OF handle ON member
+                FOR EACH ROW EXECUTE FUNCTION handle_frozen();
+
+            CREATE FUNCTION full_name_guard() RETURNS TRIGGER LANGUAGE plpgsql AS $$
+            BEGIN
+                RAISE EXCEPTION 'bad name' USING ERRCODE = 'P0902';
+            END $$;
+            CREATE TRIGGER full_name_guard AFTER UPDATE OF full_name ON member
+                FOR EACH ROW EXECUTE FUNCTION full_name_guard();
+
+            CREATE FUNCTION bio_guard() RETURNS TRIGGER LANGUAGE plpgsql AS $$
+            BEGIN
+                RAISE EXCEPTION 'bad bio' USING ERRCODE = 'P0903';
+            END $$;
+            CREATE TRIGGER bio_guard BEFORE INSERT OR UPDATE OF bio ON member
+                FOR EACH ROW EXECUTE FUNCTION bio_guard();
+        "},
+        )
+        .expect("setup");
+
+        let (_queries_dir, queries) = queries_config(indoc! {"
+            -- name: set_bio :exec
+            update member set bio = :bio where id = :id;
+
+            -- name: set_handle :exec
+            update member set bio = :bio, handle = :handle where id = :id;
+
+            -- name: set_first_name :exec
+            update member set first_name = :first_name where id = :id;
+
+            -- name: add_member :exec
+            insert into member (id, handle) values (:id, :handle);
+
+            -- name: upsert_member :exec
+            insert into member (id, handle) values (:id, :handle)
+            on conflict (id) do update set handle = excluded.handle;
+        "});
+        let temp_dir = TempDir::new().unwrap();
+        let output_path = temp_dir.path().join("generated");
+        PgrpcBuilder::new()
+            .connection_string(conn_string)
+            .queries_config(queries)
+            .output_path(&output_path)
+            .build()
+            .expect("Should build successfully");
+
+        let content = read_pretty(output_path.join("queries.rs"));
+        for (name, expected) in [
+            ("SetBioError", vec!["P0903"]),
+            ("SetHandleError", vec!["P0901", "P0903"]),
+            ("SetFirstNameError", vec!["P0902"]),
+            ("AddMemberError", vec!["P0903"]),
+            ("UpsertMemberError", vec!["P0901", "P0903"]),
+        ] {
+            let block = error_enum(&content, name);
+            for code in ["P0901", "P0902", "P0903"] {
+                assert_eq!(
+                    block.contains(&format!("\"{code}\"")),
+                    expected.contains(&code),
+                    "{name} and {code}: {block}"
+                );
+            }
+        }
+    });
+}

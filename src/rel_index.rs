@@ -17,6 +17,8 @@ pub struct RelIndex {
     relations: BTreeMap<OID, PgRel>,
     /// Parent relation -> its partitions / inheritance children.
     children: BTreeMap<OID, Vec<OID>>,
+    /// Relation -> its generated columns, for the relations that have any.
+    generated: BTreeMap<OID, Vec<String>>,
     /// The connection's effective search path, in resolution order
     /// (`current_schemas(true)`, so implicit schemas such as `pg_catalog`
     /// are included). `["public"]` for an index built by hand.
@@ -37,6 +39,7 @@ impl Default for RelIndex {
         Self {
             relations: BTreeMap::new(),
             children: BTreeMap::new(),
+            generated: BTreeMap::new(),
             search_path: vec!["public".to_string()],
             unindexed: HashSet::new(),
             by_name: OnceLock::new(),
@@ -67,6 +70,7 @@ impl RelIndex {
     pub fn new(db: &mut Client) -> anyhow::Result<Self> {
         let mut relations = BTreeMap::new();
         let mut children = BTreeMap::new();
+        let mut generated = BTreeMap::new();
         for row in db
             .query(RELATION_INTROSPECTION_QUERY, &[])
             .context("Relation introspection query failed")?
@@ -74,6 +78,9 @@ impl RelIndex {
             let oid = row.try_get::<_, u32>("oid")?;
             if let Some(child_oids) = row.try_get::<_, Option<Vec<u32>>>("child_oids")? {
                 children.insert(oid, child_oids);
+            }
+            if let Some(columns) = row.try_get::<_, Option<Vec<String>>>("generated_columns")? {
+                generated.insert(oid, columns);
             }
             let rel = PgRel::try_from(row).context("Failed to index relation")?;
             relations.insert(oid, rel);
@@ -111,6 +118,7 @@ impl RelIndex {
         Ok(Self {
             relations,
             children,
+            generated,
             search_path,
             unindexed,
             by_name: OnceLock::new(),
@@ -148,6 +156,17 @@ impl RelIndex {
     /// constraint and table names that a violation reports.
     pub fn children_of(&self, oid: OID) -> &[OID] {
         self.children.get(&oid).map(Vec::as_slice).unwrap_or(&[])
+    }
+
+    /// The generated columns of a relation: ones a write to another column
+    /// of the row can change.
+    pub fn generated_columns(&self, oid: OID) -> &[String] {
+        self.generated.get(&oid).map(Vec::as_slice).unwrap_or(&[])
+    }
+
+    /// Record `column` as a generated column of `oid`.
+    pub fn add_generated_column(&mut self, oid: OID, column: &str) {
+        self.generated.entry(oid).or_default().push(column.to_string());
     }
 
     /// Record `child` as a partition / inheritance child of `parent`.

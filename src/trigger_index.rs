@@ -1,6 +1,6 @@
 use crate::codegen::OID;
 use crate::call_graph::CallTarget;
-use crate::constraint_analysis::{trigger_event_for, RelDep};
+use crate::constraint_analysis::{trigger_event_for, Cmd, RelDep};
 use crate::exceptions::PgException;
 use crate::fn_index::FunctionIndex;
 use itertools::Itertools;
@@ -9,6 +9,7 @@ use crate::rel_index::RelIndex;
 use anyhow::Context;
 use postgres::Client;
 use std::collections::HashMap;
+use ustr::Ustr;
 
 /// Represents the event that triggers the function
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -51,11 +52,36 @@ impl TriggerFunction {
 #[derive(Debug, Clone)]
 pub struct Trigger {
     pub oid: OID,
-    /// The events that fire it. Timing (BEFORE / AFTER / INSTEAD OF) and
-    /// level (ROW / STATEMENT) are not tracked: whichever they are, an error
-    /// in the trigger fails the statement.
+    /// The events that fire it. Whatever its timing (BEFORE / AFTER /
+    /// INSTEAD OF) and level (ROW / STATEMENT), an error in the trigger fails
+    /// the statement.
     pub events: Vec<TriggerEvent>,
+    /// `UPDATE OF a, b`: for an UPDATE, the trigger fires only when the
+    /// statement assigns one of these columns. `None` fires on any UPDATE.
+    /// Does not restrict the trigger's other events.
+    pub update_of: Option<Vec<Ustr>>,
+    /// A `BEFORE … FOR EACH ROW` trigger: the row it returns is the one
+    /// written, so it can change columns the statement did not.
+    pub before_row: bool,
     pub function: TriggerFunction,
+}
+
+impl Trigger {
+    /// Whether `cmd` on the trigger's table fires it.
+    ///
+    /// An `UPDATE OF` trigger fires only for an UPDATE whose `SET` list names
+    /// one of its columns. Postgres decides this from the statement alone: a
+    /// column changed by another trigger does not count, so this is exact.
+    /// A `WHEN` condition is not looked at; such a trigger is assumed to fire.
+    pub fn fires_for(&self, cmd: &Cmd) -> bool {
+        if !self.events.contains(&trigger_event_for(cmd)) {
+            return false;
+        }
+        match (cmd, &self.update_of) {
+            (Cmd::Update { cols }, Some(update_of)) => cols.iter().any(|c| update_of.contains(c)),
+            _ => true,
+        }
+    }
 }
 
 /// Index of triggers organized by table OID
@@ -105,6 +131,10 @@ impl TriggerIndex {
                 &table_name,
             );
 
+            let update_of = row
+                .try_get::<_, Option<Vec<String>>>("update_of")?
+                .map(|cols| cols.iter().map(|c| Ustr::from(c)).collect());
+
             let function_name: String = row.try_get("function_name")?;
             let function_schema: String = row.try_get("function_schema")?;
             let function_definition: String = row.try_get("function_definition")?;
@@ -141,6 +171,8 @@ impl TriggerIndex {
             let trigger = Trigger {
                 oid: trigger_oid,
                 events,
+                update_of,
+                before_row: row.try_get("before_row")?,
                 function: trigger_function,
             };
 
@@ -199,9 +231,7 @@ impl TriggerIndex {
                 .function
                 .rel_deps
                 .iter()
-                .flat_map(|dep| {
-                    self.get_triggers_for_event(dep.rel_oid, &trigger_event_for(&dep.cmd))
-                })
+                .flat_map(|dep| self.get_triggers_for(dep.rel_oid, &dep.cmd))
                 .map(|t| t.oid)
                 .collect()
         };
@@ -233,9 +263,17 @@ impl TriggerIndex {
         }
     }
 
-    /// DML performed by the triggers that fire for an event on a table.
-    pub fn get_rel_deps_for_event(&self, table_oid: OID, event: &TriggerEvent) -> Vec<RelDep> {
-        self.get_triggers_for_event(table_oid, event)
+    /// An index holding one trigger, on `table_oid`.
+    #[cfg(test)]
+    pub(crate) fn with_trigger(table_oid: OID, trigger: Trigger) -> Self {
+        Self {
+            triggers_by_table: HashMap::from([(table_oid, vec![trigger])]),
+        }
+    }
+
+    /// DML performed by the triggers that `cmd` on a table fires.
+    pub fn get_rel_deps_for(&self, table_oid: OID, cmd: &Cmd) -> Vec<RelDep> {
+        self.get_triggers_for(table_oid, cmd)
             .into_iter()
             .flat_map(|trigger| trigger.function.rel_deps.iter().cloned())
             .collect()
@@ -249,27 +287,22 @@ impl TriggerIndex {
             .unwrap_or(&[])
     }
 
-    /// Get triggers for a specific table and event type
-    pub fn get_triggers_for_event(&self, table_oid: OID, event: &TriggerEvent) -> Vec<&Trigger> {
+    /// The triggers that `cmd` on a table fires ([`Trigger::fires_for`]).
+    pub fn get_triggers_for(&self, table_oid: OID, cmd: &Cmd) -> Vec<&Trigger> {
         self.get_triggers_for_table(table_oid)
             .iter()
-            .filter(|trigger| trigger.events.contains(event))
+            .filter(|trigger| trigger.fires_for(cmd))
             .collect()
     }
 
-    /// Get all exceptions that could be raised by triggers on a table for a specific event
-    pub fn get_exceptions_for_event(
-        &self,
-        table_oid: OID,
-        event: &TriggerEvent,
-    ) -> Vec<PgException> {
-        self.get_triggers_for_event(table_oid, event)
+    /// Every exception the triggers that `cmd` on a table fires can raise.
+    pub fn get_exceptions_for(&self, table_oid: OID, cmd: &Cmd) -> Vec<PgException> {
+        self.get_triggers_for(table_oid, cmd)
             .into_iter()
             .flat_map(|trigger| &trigger.function.exceptions)
             .cloned()
             .collect()
     }
-
 }
 
 /// Decode the event names the introspection query reports for a trigger.
@@ -294,6 +327,38 @@ fn parse_events(events: &[String], trigger_name: &str, table_name: &str) -> Vec<
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn an_update_of_trigger_fires_only_for_its_columns() {
+        let update = |cols: &[&str]| Cmd::Update {
+            cols: cols.iter().map(|c| Ustr::from(c)).collect(),
+        };
+        let trigger = |events: &[TriggerEvent], update_of: Option<&[&str]>| Trigger {
+            oid: 1,
+            events: events.to_vec(),
+            update_of: update_of.map(|cols| cols.iter().map(|c| Ustr::from(c)).collect()),
+            before_row: true,
+            function: TriggerFunction {
+                name: "f".into(),
+                schema: "public".into(),
+                exceptions: Vec::new(),
+                rel_deps: Vec::new(),
+                callees: BTreeSet::new(),
+            },
+        };
+        let insert = Cmd::Insert { on_conflict: None };
+
+        let any_update = trigger(&[TriggerEvent::Update], None);
+        assert!(any_update.fires_for(&update(&["bio"])));
+        assert!(!any_update.fires_for(&insert));
+
+        let of_handle = trigger(&[TriggerEvent::Insert, TriggerEvent::Update], Some(&["handle", "slug"]));
+        assert!(of_handle.fires_for(&update(&["bio", "slug"])));
+        assert!(!of_handle.fires_for(&update(&["bio"])));
+        // The column list is about UPDATE only.
+        assert!(of_handle.fires_for(&insert));
+        assert!(!of_handle.fires_for(&Cmd::Delete));
+    }
 
     #[test]
     fn events_are_decoded_and_unknown_ones_skipped() {
