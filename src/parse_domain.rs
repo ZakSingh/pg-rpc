@@ -14,23 +14,14 @@ pub fn non_null_cols_from_checks(check_strs: &[&str]) -> anyhow::Result<HashSet<
 
 /// Extract the array of parsed constraint nodes from a vector of check constraint DDL strings
 fn get_constraints(check_strs: &[&str]) -> anyhow::Result<Vec<Node>> {
-    pg_query::parse(&format!(
+    let parsed = pg_query::parse(&format!(
         "create domain test as _test {}",
         check_strs.iter().join("")
-    ))?
-    .protobuf
-    .stmts
-    .first() // get the 'create domain' statement
-    .and_then(|stmt| stmt.stmt.as_ref())
-    .and_then(|stmt| stmt.node.as_ref())
-    .and_then(|node| {
-        if let pg_query::protobuf::node::Node::CreateDomainStmt(d) = node {
-            Some(d.constraints.clone())
-        } else {
-            None
-        }
-    })
-    .ok_or_else(|| anyhow::anyhow!("Failed to parse domain with constraints"))
+    ))?;
+    match crate::ast::first_stmt(&parsed.protobuf) {
+        Some(pg_query::protobuf::node::Node::CreateDomainStmt(d)) => Ok(d.constraints.clone()),
+        _ => anyhow::bail!("Failed to parse domain with constraints"),
+    }
 }
 
 fn collect_non_null_columns(constraints: &[Node]) -> HashSet<String> {

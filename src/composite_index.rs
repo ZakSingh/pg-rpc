@@ -33,8 +33,6 @@ const MAX_DOMAIN_DEPTH: usize = 16;
 #[derive(Debug, Clone)]
 pub struct CompositeAttr {
     pub name: String,
-    /// Position within the composite (`pg_attribute.attnum`).
-    pub attnum: i16,
     pub type_oid: OID,
     /// True when the type's own metadata proves the attribute NOT NULL
     /// (annotation, bulk annotation, or `attnotnull`). Domain CHECKs are
@@ -88,9 +86,6 @@ impl CompositeIndex {
                         (SELECT array_agg(a.attname::text ORDER BY a.attnum) \
                            FROM pg_attribute a \
                           WHERE a.attrelid = t.typrelid AND a.attnum > 0 AND NOT a.attisdropped) AS attr_names, \
-                        (SELECT array_agg(a.attnum ORDER BY a.attnum) \
-                           FROM pg_attribute a \
-                          WHERE a.attrelid = t.typrelid AND a.attnum > 0 AND NOT a.attisdropped) AS attr_nums, \
                         (SELECT array_agg(a.atttypid ORDER BY a.attnum) \
                            FROM pg_attribute a \
                           WHERE a.attrelid = t.typrelid AND a.attnum > 0 AND NOT a.attisdropped) AS attr_types, \
@@ -117,13 +112,12 @@ impl CompositeIndex {
             let oid: OID = row.get("oid");
             let comment: Option<String> = row.get("comment");
             let names: Option<Vec<String>> = row.get("attr_names");
-            let nums: Option<Vec<i16>> = row.get("attr_nums");
             let types: Option<Vec<OID>> = row.get("attr_types");
             let notnull: Option<Vec<bool>> = row.get("attr_notnull");
             let comments: Option<Vec<Option<String>>> = row.get("attr_comments");
 
-            let (Some(names), Some(nums), Some(types), Some(notnull), Some(comments)) =
-                (names, nums, types, notnull, comments)
+            let (Some(names), Some(types), Some(notnull), Some(comments)) =
+                (names, types, notnull, comments)
             else {
                 // A composite with no attributes; nothing to project.
                 index.insert_composite(oid, comment.as_deref(), Vec::new());
@@ -132,13 +126,11 @@ impl CompositeIndex {
 
             let attrs = names
                 .into_iter()
-                .zip(nums)
                 .zip(types)
                 .zip(notnull)
                 .zip(comments)
-                .map(|((((name, attnum), type_oid), attnotnull), comment)| RawAttr {
+                .map(|(((name, type_oid), attnotnull), comment)| RawAttr {
                     name,
-                    attnum,
                     type_oid,
                     attnotnull,
                     comment,
@@ -229,7 +221,6 @@ impl CompositeIndex {
                 CompositeAttr {
                     not_null: a.attnotnull || annotated,
                     name: a.name,
-                    attnum: a.attnum,
                     type_oid: a.type_oid,
                 }
             })
@@ -295,22 +286,6 @@ impl CompositeIndex {
     /// such attribute — callers should treat that as "no evidence" and stay
     /// conservative.
     pub fn attribute(&self, type_oid: OID, attr: &str) -> Option<ResolvedAttr> {
-        self.resolve(type_oid, |c| c.attrs.iter().find(|a| a.name == attr))
-    }
-
-    /// Like [`Self::attribute`], but addressed by `pg_attribute.attnum` —
-    /// the form a post-analysis `FieldSelect` node carries.
-    pub fn attribute_by_num(&self, type_oid: OID, attnum: i32) -> Option<ResolvedAttr> {
-        self.resolve(type_oid, |c| {
-            c.attrs.iter().find(|a| i32::from(a.attnum) == attnum)
-        })
-    }
-
-    fn resolve(
-        &self,
-        type_oid: OID,
-        pick: impl Fn(&CompositeType) -> Option<&CompositeAttr>,
-    ) -> Option<ResolvedAttr> {
         // Walk domain wrappers down to the composite itself, remembering each
         // domain so its CHECKs can be consulted once the attribute is known.
         let mut oid = type_oid;
@@ -319,7 +294,7 @@ impl CompositeIndex {
 
         for _ in 0..=MAX_DOMAIN_DEPTH {
             if let Some(composite) = self.composites.get(&oid) {
-                picked = pick(composite);
+                picked = composite.attrs.iter().find(|a| a.name == attr);
                 break;
             }
             let domain = self.domains.get(&oid)?;
@@ -343,7 +318,6 @@ impl CompositeIndex {
 #[derive(Debug, Clone)]
 pub struct RawAttr {
     pub name: String,
-    pub attnum: i16,
     pub type_oid: OID,
     pub attnotnull: bool,
     pub comment: Option<String>,
@@ -352,10 +326,9 @@ pub struct RawAttr {
 impl RawAttr {
     /// An attribute without `attnotnull` — the shape every attribute of a
     /// standalone composite type has, since Postgres disallows NOT NULL there.
-    pub fn new(name: &str, attnum: i16, type_oid: OID, comment: Option<&str>) -> Self {
+    pub fn new(name: &str, type_oid: OID, comment: Option<&str>) -> Self {
         Self {
             name: name.to_string(),
-            attnum,
             type_oid,
             attnotnull: false,
             comment: comment.map(str::to_string),
@@ -379,8 +352,8 @@ mod tests {
             DISTANCE_COMPOSITE,
             None,
             vec![
-                RawAttr::new("amount", 1, NUMERIC, amount_comment),
-                RawAttr::new("unit", 2, TEXT, None),
+                RawAttr::new("amount", NUMERIC, amount_comment),
+                RawAttr::new("unit", TEXT, None),
             ],
         );
     }
@@ -404,9 +377,9 @@ mod tests {
             DISTANCE_COMPOSITE,
             Some("A length. @pgrpc_not_null(amount, unit)"),
             vec![
-                RawAttr::new("amount", 1, NUMERIC, None),
-                RawAttr::new("unit", 2, TEXT, None),
-                RawAttr::new("note", 3, TEXT, None),
+                RawAttr::new("amount", NUMERIC, None),
+                RawAttr::new("unit", TEXT, None),
+                RawAttr::new("note", TEXT, None),
             ],
         );
 
@@ -423,7 +396,7 @@ mod tests {
             None,
             vec![RawAttr {
                 attnotnull: true,
-                ..RawAttr::new("amount", 1, NUMERIC, None)
+                ..RawAttr::new("amount", NUMERIC, None)
             }],
         );
         assert!(index.attribute(DISTANCE_COMPOSITE, "amount").unwrap().not_null);
@@ -474,26 +447,6 @@ mod tests {
         // A scalar domain (base type isn't a composite we know).
         index.insert_domain(OUTER_DOMAIN, TEXT, &["CHECK (VALUE <> '')"]);
         assert_eq!(index.attribute(OUTER_DOMAIN, "amount"), None);
-    }
-
-    #[test]
-    fn attribute_by_num_uses_attnum_not_position() {
-        let mut index = CompositeIndex::empty();
-        // Attribute 2 was dropped; the survivors keep their original attnums.
-        index.insert_composite(
-            DISTANCE_COMPOSITE,
-            None,
-            vec![
-                RawAttr::new("amount", 1, NUMERIC, Some("@pgrpc_not_null")),
-                RawAttr::new("unit", 3, TEXT, None),
-            ],
-        );
-
-        assert_eq!(
-            index.attribute_by_num(DISTANCE_COMPOSITE, 3),
-            Some(ResolvedAttr { type_oid: TEXT, not_null: false })
-        );
-        assert_eq!(index.attribute_by_num(DISTANCE_COMPOSITE, 2), None);
     }
 
     #[test]

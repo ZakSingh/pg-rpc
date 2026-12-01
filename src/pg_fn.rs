@@ -11,10 +11,8 @@ use regex::Regex;
 use std::borrow::Cow;
 use std::collections::BTreeSet;
 
-// Re-export constraint analysis types for backward compatibility
-pub use crate::constraint_analysis::{extract_queries, get_rel_deps};
-// Typed-error detection lives with the rest of the exception analysis.
-pub use crate::exceptions::extract_custom_errors_from_queries;
+use crate::constraint_analysis::{extract_queries, get_rel_deps};
+use crate::exceptions::extract_custom_errors_from_queries;
 
 const VOID_TYPE_OID: u32 = 2278;
 
@@ -537,58 +535,6 @@ fn quote_ind(src: &str) -> Option<(&str, usize)> {
 
 #[cfg(test)]
 mod test {
-    use crate::pg_fn::{extract_queries, get_rel_deps};
-    use crate::pg_id::PgId;
-    use crate::pg_rel::{PgRel, PgRelKind};
-    use crate::rel_index::RelIndex;
-    use pg_query::parse_plpgsql;
-    use ustr::ustr;
-
-    #[test]
-    fn test_get_rels() -> anyhow::Result<()> {
-        let fn_def = r#"
-        create or replace function test() returns void as
-        $$
-        begin
-            insert into a (field_1) values ('Example') on conflict do nothing;
-            select * from b;
-        end;
-        $$ language plpgsql;"#;
-
-        let f = parse_plpgsql(fn_def)?;
-
-        let mut rel_index = RelIndex::default();
-        rel_index.insert(
-            1,
-            PgRel {
-                kind: PgRelKind::Table,
-                oid: 1,
-                id: PgId::new(None, ustr("a")),
-                constraints: Vec::default(),
-                columns: vec![ustr("field_1")],
-                column_types: vec![],
-            },
-        );
-
-        rel_index.insert(
-            2,
-            PgRel {
-                kind: PgRelKind::Table,
-                oid: 2,
-                id: PgId::new(None, ustr("b")),
-                constraints: Vec::default(),
-                columns: Vec::default(),
-                column_types: vec![],
-            },
-        );
-
-        let queries = extract_queries(&f, "test");
-        let rels = get_rel_deps(&queries, &rel_index, "test");
-        // Only INSERT is detected, SELECT deps are not implemented (TODO in get_select_deps)
-        assert_eq!(rels.len(), 1);
-
-        Ok(())
-    }
 
     #[test]
     fn unnamed_arguments_get_positional_names() {

@@ -326,6 +326,9 @@ fn check_annotations(
     annotations::fail_on(problems)
 }
 
+/// The modules shared by all generated code, by module name.
+type SharedModules = Vec<(&'static str, Module)>;
+
 /// Generate the type modules, by schema, and the modules shared by all
 /// generated code, by module name.
 pub fn codegen_split(
@@ -333,7 +336,7 @@ pub fn codegen_split(
     ty_index: &TypeIndex,
     rel_index: &RelIndex,
     config: &Config,
-) -> anyhow::Result<(BTreeMap<SchemaName, Module>, Vec<(&'static str, Module)>)> {
+) -> anyhow::Result<(BTreeMap<SchemaName, Module>, SharedModules)> {
     // An annotation that is unknown, malformed or on the wrong kind of
     // object fails the run, naming where it is.
     check_annotations(fn_index, ty_index, rel_index, config)?;
@@ -791,14 +794,14 @@ fn generate_nullable_module() -> TokenStream {
     }
 }
 
+/// Each schema's types, as (name, code).
+type TypeUnits = BTreeMap<SchemaName, Vec<(String, TokenStream)>>;
+
 /// Generate type definitions and collect referenced schemas
 fn codegen_types_with_refs(
     type_index: &TypeIndex,
     config: &Config,
-) -> (
-    BTreeMap<SchemaName, Vec<(String, TokenStream)>>,
-    BTreeMap<SchemaName, BTreeSet<SchemaName>>,
-) {
+) -> (TypeUnits, BTreeMap<SchemaName, BTreeSet<SchemaName>>) {
     let mut schema_refs: BTreeMap<SchemaName, BTreeSet<SchemaName>> = BTreeMap::new();
 
     let type_code: BTreeMap<SchemaName, Vec<(String, TokenStream, BTreeSet<String>)>> = type_index
@@ -817,7 +820,7 @@ fn codegen_types_with_refs(
         .into_iter()
         .collect();
 
-    let result: BTreeMap<SchemaName, Vec<(String, TokenStream)>> = type_code
+    let result: TypeUnits = type_code
         .into_iter()
         .map(|(schema, items)| {
             let mut all_refs = BTreeSet::new();

@@ -31,7 +31,7 @@ use crate::call_graph::{call_target, CallTarget};
 use crate::codegen::OID;
 use crate::fn_index::FunctionIndex;
 use crate::pg_rel::PgRelKind;
-use crate::query_introspector::walk_statements;
+use crate::ast::walk_statements;
 use crate::rel_index::RelIndex;
 use pg_query::protobuf as pb;
 use pg_query::protobuf::node::Node as N;

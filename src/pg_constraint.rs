@@ -40,17 +40,13 @@ pub struct ForeignKeyConstraint {
     pub(crate) columns: SmallVec<Ustr, 2>,
     pub(crate) on_delete: FkAction,
     pub(crate) on_update: FkAction,
-    /// The referenced table name (schema-qualified if not in search_path)
-    #[serde(default)]
-    pub(crate) ref_table: Option<String>,
     /// The referenced columns in the foreign table
     #[serde(default)]
     pub(crate) ref_columns: Option<SmallVec<Ustr, 2>>,
-    /// OID of the referenced table, for finding the foreign keys that point
-    /// *at* a table (a DELETE or key UPDATE there fails on RESTRICT /
-    /// NO ACTION ones).
-    #[serde(default)]
-    pub(crate) ref_table_oid: Option<u32>,
+    /// OID of the referenced table: what a join is matched against, and how
+    /// the foreign keys that point *at* a table are found (a DELETE or key
+    /// UPDATE there fails on RESTRICT / NO ACTION ones).
+    pub(crate) ref_table_oid: u32,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Hash, PartialOrd, Ord, Deserialize)]

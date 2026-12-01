@@ -96,4 +96,13 @@ impl DomainIndex {
     pub fn get(&self, type_name: &str) -> Option<OID> {
         self.by_name.get(type_name).copied()
     }
+
+    /// Look up a domain by the parts of a type name as written in a cast
+    /// (`["email"]`, `["public", "email"]`): the qualified name, then the
+    /// bare one.
+    pub fn resolve(&self, names: &[impl AsRef<str>]) -> Option<OID> {
+        let last = names.last()?.as_ref();
+        let qualified = names.iter().map(AsRef::as_ref).collect::<Vec<_>>().join(".");
+        self.get(&qualified).or_else(|| self.get(last))
+    }
 }

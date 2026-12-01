@@ -18,6 +18,7 @@ pub use crate::config::{QueriesConfig, QueryTarget};
 use crate::config::TaskQueueConfig;
 
 pub mod annotations;
+mod ast;
 pub mod call_graph;
 pub mod cardinality_inference;
 mod check_expr;
@@ -638,13 +639,6 @@ fn generate_error_code(
     config: &Config,
 ) -> anyhow::Result<Module> {
     let error_index = error_type_index::ErrorTypeIndex::new(db_client, errors_config)?;
-
-    // Error payloads are decoded from the JSON hint, so `disable_deserialize`
-    // must not reach them: the generated `from_json` needs the derive.
-    let config = &Config {
-        disable_deserialize: Vec::new(),
-        ..config.clone()
-    };
 
     let (payload_structs, referenced_schemas) =
         error_type_index::generate_error_payload_structs(&error_index, ty_index, config);

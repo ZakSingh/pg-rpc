@@ -1,3 +1,4 @@
+use crate::ast::{self, first_stmt, name_parts};
 use crate::call_graph::CallTarget;
 use crate::fn_index::FunctionIndex;
 use crate::pg_constraint::Constraint;
@@ -297,40 +298,17 @@ fn is_plain_equality(a_expr: &pb::AExpr) -> bool {
     if a_expr.kind() != pb::AExprKind::AexprOp {
         return false;
     }
-    let names: Vec<&str> = a_expr
-        .name
-        .iter()
-        .filter_map(|n| match &n.node {
-            Some(N::String(s)) => Some(s.sval.as_str()),
-            _ => None,
-        })
-        .collect();
-    matches!(names.as_slice(), ["="] | ["pg_catalog", "="])
+    matches!(ast::names(&a_expr.name).as_slice(), ["="] | ["pg_catalog", "="])
 }
 
-/// The string parts of a name list (`funcname`, `ColumnRef.fields`, type names).
-/// `None` if any part is not a plain string (e.g. `*`).
-fn name_parts(nodes: &[pb::Node]) -> Option<Vec<&str>> {
-    nodes
-        .iter()
-        .map(|n| match &n.node {
-            Some(N::String(s)) => Some(s.sval.as_str()),
-            _ => None,
-        })
-        .collect()
-}
+/// A column as (qualifier, column), the qualifier `""` when unqualified.
+type QualifiedColumn = (String, String);
 
 /// A column reference as (qualifier, column); the qualifier is `""` when the
 /// column is unqualified. Three-part names (`schema.table.col`) are not handled.
 fn column_ref(node: &pb::Node) -> Option<(String, String)> {
-    let Some(N::ColumnRef(col_ref)) = &node.node else {
-        return None;
-    };
-    match name_parts(&col_ref.fields)?.as_slice() {
-        [column] => Some((String::new(), (*column).to_string())),
-        [qualifier, column] => Some(((*qualifier).to_string(), (*column).to_string())),
-        _ => None,
-    }
+    let (qualifier, column) = ast::column_ref(node)?;
+    Some((qualifier.unwrap_or_default().to_string(), column.to_string()))
 }
 
 /// A canonical spelling for a parameter or literal (optionally cast), used to
@@ -459,12 +437,7 @@ impl<'a> CardinalityAnalyzer<'a> {
 
     /// Infer the cardinality of an already-parsed query.
     pub fn infer_parsed(&self, parse_result: &pb::ParseResult) -> Result<CardinalityInference> {
-        let stmt = parse_result
-            .stmts
-            .first()
-            .and_then(|s| s.stmt.as_ref())
-            .and_then(|s| s.node.as_ref())
-            .ok_or_else(|| anyhow!("No statement found in SQL"))?;
+        let stmt = first_stmt(parse_result).ok_or_else(|| anyhow!("No statement found in SQL"))?;
         Ok(self.analyze_stmt(stmt, &[]))
     }
 
@@ -612,12 +585,7 @@ impl<'a> CardinalityAnalyzer<'a> {
 
         // This query's CTEs shadow the enclosing ones.
         let mut ctes = outer_ctes.to_vec();
-        ctes.extend(select.with_clause.iter().flat_map(|w| &w.ctes).filter_map(|cte| {
-            match &cte.node {
-                Some(N::CommonTableExpr(cte)) => Some(&**cte),
-                _ => None,
-            }
-        }));
+        ctes.extend(ast::ctes(select.with_clause.as_ref()));
 
         let Some(scan) = self.scan_from(select, &ctes, pinned_outputs) else {
             return low(InferenceReason::DefaultSelect);
@@ -788,11 +756,7 @@ impl<'a> CardinalityAnalyzer<'a> {
                 name: name.to_string(),
             };
             if let Some(resolved) = fn_index.resolve(&target, None) {
-                // Overloads share a name; any of them returning a set counts.
-                let returns_set = fn_index.values().any(|f| {
-                    f.schema == resolved.schema && f.name == resolved.name && f.returns_set
-                });
-                return if returns_set {
+                return if resolved.returns_set {
                     FunctionKind::SetReturning
                 } else {
                     FunctionKind::Scalar
@@ -873,13 +837,7 @@ impl<'a> CardinalityAnalyzer<'a> {
         let Ok(parsed) = pg_query::parse(definition) else {
             return false;
         };
-        let Some(N::SelectStmt(select)) = parsed
-            .protobuf
-            .stmts
-            .first()
-            .and_then(|s| s.stmt.as_ref())
-            .and_then(|s| s.node.as_ref())
-        else {
+        let Some(N::SelectStmt(select)) = first_stmt(&parsed.protobuf) else {
             return false;
         };
         matches!(
@@ -898,17 +856,19 @@ impl<'a> CardinalityAnalyzer<'a> {
             let Some(N::ResTarget(target)) = &target.node else {
                 continue;
             };
-            let Some(N::ColumnRef(col_ref)) = target.val.as_deref().and_then(|v| v.node.as_ref()) else {
+            let Some(val) = target.val.as_deref() else {
                 continue;
             };
-            let is_star = matches!(col_ref.fields.last().and_then(|f| f.node.as_ref()), Some(N::AStar(_)));
-            if is_star {
+            let Some(N::ColumnRef(col_ref)) = &val.node else {
+                continue;
+            };
+            if ast::is_star(val) {
                 // `*` or `t.*`: an output column is the table column of that name.
                 let qualifier = match col_ref.fields.as_slice() {
                     [_] => "",
-                    [qualifier, _] => match &qualifier.node {
-                        Some(N::String(s)) => s.sval.as_str(),
-                        _ => continue,
+                    [qualifier, _] => match ast::string_value(qualifier) {
+                        Some(qualifier) => qualifier,
+                        None => continue,
                     },
                     _ => continue,
                 };
@@ -1118,7 +1078,7 @@ impl<'a> CardinalityAnalyzer<'a> {
     /// (qualifier, column) with an empty qualifier when it has none.
     fn collect_column_equalities(
         node: &pb::Node,
-        equalities: &mut Vec<((String, String), (String, String))>,
+        equalities: &mut Vec<(QualifiedColumn, QualifiedColumn)>,
     ) {
         match &node.node {
             Some(N::BoolExpr(bool_expr)) if bool_expr.boolop() == pb::BoolExprType::AndExpr => {
@@ -1211,13 +1171,7 @@ impl<'a> CardinalityAnalyzer<'a> {
             let Constraint::ForeignKey(fk) = constraint else {
                 return false;
             };
-            // Prefer the referenced table's OID; the name alone is ambiguous
-            // across schemas.
-            let references_target = match fk.ref_table_oid {
-                Some(oid) => oid == target_rel.oid,
-                None => fk.ref_table.as_deref() == Some(target_rel.id.name()),
-            };
-            if !references_target {
+            if fk.ref_table_oid != target_rel.oid {
                 return false;
             }
             let fk_cols: HashSet<&str> = fk.columns.iter().map(|c| c.as_str()).collect();
@@ -1333,12 +1287,7 @@ impl<'a> CardinalityAnalyzer<'a> {
             Some(N::SelectStmt(select)) if select.values_lists.len() == 1 => InferredCardinality::One,
             Some(N::SelectStmt(select)) if select.values_lists.is_empty() => {
                 let mut ctes = outer_ctes.to_vec();
-                ctes.extend(insert.with_clause.iter().flat_map(|w| &w.ctes).filter_map(|cte| {
-                    match &cte.node {
-                        Some(N::CommonTableExpr(cte)) => Some(&**cte),
-                        _ => None,
-                    }
-                }));
+                ctes.extend(ast::ctes(insert.with_clause.as_ref()));
                 self.analyze_select(select, &ctes).cardinality
             }
             None => InferredCardinality::One,
@@ -2302,12 +2251,11 @@ mod tests {
                 }),
                 Constraint::ForeignKey(ForeignKeyConstraint {
                     comment: None,
-                    ref_table_oid: None,
+                    ref_table_oid: 30002,
                     name: ustr("orders_customer_id_fkey"),
                     columns: SmallVec::from([ustr("customer_id")]),
                     on_delete: FkAction::NoAction,
                     on_update: FkAction::NoAction,
-                    ref_table: Some("customers".to_string()),
                     ref_columns: Some(SmallVec::from([ustr("customer_id")])),
                 }),
             ],
@@ -2357,22 +2305,20 @@ mod tests {
                 }),
                 Constraint::ForeignKey(ForeignKeyConstraint {
                     comment: None,
-                    ref_table_oid: None,
+                    ref_table_oid: 30001,
                     name: ustr("order_items_order_id_fkey"),
                     columns: SmallVec::from([ustr("order_id")]),
                     on_delete: FkAction::Cascade,
                     on_update: FkAction::NoAction,
-                    ref_table: Some("orders".to_string()),
                     ref_columns: Some(SmallVec::from([ustr("order_id")])),
                 }),
                 Constraint::ForeignKey(ForeignKeyConstraint {
                     comment: None,
-                    ref_table_oid: None,
+                    ref_table_oid: 30003,
                     name: ustr("order_items_product_id_fkey"),
                     columns: SmallVec::from([ustr("product_id")]),
                     on_delete: FkAction::Restrict,
                     on_update: FkAction::NoAction,
-                    ref_table: Some("products".to_string()),
                     ref_columns: Some(SmallVec::from([ustr("product_id")])),
                 }),
             ],

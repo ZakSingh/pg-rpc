@@ -13,7 +13,8 @@
 //! This is intentionally a pattern-matcher, not a theorem prover — anything we
 //! don't recognize is silently dropped.
 
-use crate::check_expr::{is_equality_op, parse_check_expr, string_literal};
+use crate::ast::{self, is_equality_op, string_literal};
+use crate::check_expr::parse_check_expr;
 use pg_query::protobuf::{AExprKind, BoolExprType, NullTestType};
 use pg_query::{Node, NodeEnum};
 
@@ -421,22 +422,8 @@ fn or_two_args(node: &Node) -> Option<&[Node]> {
 }
 
 fn extract_column_name(node: &Node) -> Option<String> {
-    // Peel TypeCast wrappers; `(col)::text = 'x'::text` shows up in pg_get_constraintdef.
-    let inner = match &node.node {
-        Some(NodeEnum::TypeCast(tc)) => tc.arg.as_deref()?,
-        _ => node,
-    };
-    if let Some(NodeEnum::ColumnRef(col_ref)) = &inner.node {
-        col_ref.fields.last().and_then(|field| {
-            if let Some(NodeEnum::String(s)) = &field.node {
-                Some(s.sval.clone())
-            } else {
-                None
-            }
-        })
-    } else {
-        None
-    }
+    // `(col)::text = 'x'::text` shows up in pg_get_constraintdef.
+    ast::column_name(ast::strip_cast(node)).map(str::to_string)
 }
 
 #[cfg(test)]
