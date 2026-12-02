@@ -342,6 +342,67 @@ impl FunctionIndex {
 
         Ok(())
     }
+
+    /// Infer what PL/pgSQL functions can return NULL in, from their bodies
+    /// (see [`crate::plpgsql_nullability`]). After the SQL functions: a body
+    /// that calls a function takes the callee's result from what is known of
+    /// it. Functions call one another, so the analysis is repeated until a
+    /// round proves nothing new; a fact, once proven, rests only on facts
+    /// proven before it, so recursion proves nothing.
+    pub fn apply_plpgsql_function_nullability(
+        &mut self,
+        rel_index: &RelIndex,
+        view_nullability_cache: &crate::view_nullability::ViewNullabilityCache,
+        composite_index: &crate::composite_index::CompositeIndex,
+        trigger_index: &TriggerIndex,
+        diagnostics: &crate::diagnostics::Diagnostics,
+    ) {
+        use crate::plpgsql_nullability::{self, Inferred};
+        use rayon::prelude::*;
+
+        let trees: Vec<(OID, serde_json::Value)> = self
+            .fns
+            .par_iter()
+            .filter(|(_, f)| plpgsql_nullability::applies_to(f))
+            .filter_map(|(oid, f)| Some((*oid, pg_query::parse_plpgsql(&f.definition).ok()?)))
+            .collect();
+
+        let mut proven: BTreeMap<OID, Inferred> = BTreeMap::new();
+        loop {
+            let cx = plpgsql_nullability::Context {
+                rel_index,
+                view_nullability_cache,
+                composite_index,
+                fn_index: self,
+                trigger_index: Some(trigger_index),
+            };
+            let round: Vec<(OID, Inferred)> = trees
+                .par_iter()
+                .filter_map(|(oid, tree)| {
+                    let inferred = plpgsql_nullability::infer(self.fns.get(oid)?, tree, cx)?;
+                    Some((*oid, inferred))
+                })
+                .collect();
+
+            let mut changed = false;
+            for (oid, inferred) in round {
+                if let Some(f) = self.fns.get_mut(&oid) {
+                    changed |= f.apply_inferred(&inferred);
+                }
+                proven.insert(oid, inferred);
+            }
+            if !changed {
+                break;
+            }
+        }
+
+        for (oid, inferred) in &proven {
+            if let Some(f) = self.fns.get(oid) {
+                f.report_redundant_annotations(inferred, diagnostics);
+            }
+        }
+        log::info!("PL/pgSQL function nullability analysis: {} bodies analyzed", proven.len());
+    }
 }
 
 fn name_map(fns: &BTreeMap<OID, PgFn>) -> HashMap<(String, String), OID> {

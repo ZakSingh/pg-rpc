@@ -111,8 +111,8 @@ fn test_function_out_params_query_syntax() {
             "Should generate function for single OUT parameter"
         );
         assert!(
-            content.contains("-> Result<Option<time::PrimitiveDateTime>,"),
-            "Single OUT parameter should be nullable by default"
+            content.contains("-> Result<time::PrimitiveDateTime,"),
+            "`current_ts := NOW()` proves the single OUT parameter:\n{content}"
         );
 
         // Test multiple OUT parameters function
@@ -133,8 +133,8 @@ fn test_function_out_params_query_syntax() {
             "server_version should not be wrapped in Option due to @pgrpc_not_null"
         );
         assert!(
-            content.contains("pub server_time: Option<time::PrimitiveDateTime>"),
-            "server_time should be wrapped in Option (nullable by default)"
+            content.contains("pub server_time: time::PrimitiveDateTime"),
+            "`server_time := NOW()` is never NULL:\n{content}"
         );
         assert!(
             content.contains("pub database_name: String") &&
@@ -312,8 +312,8 @@ fn test_out_param_prefix_stripping() {
             "o_email should become 'email' field (o_ prefix stripped)"
         );
         assert!(
-            content.contains("pub created_at: Option<time::PrimitiveDateTime>"),
-            "o_created_at should become 'created_at' field (o_ prefix stripped)"
+            content.contains("pub created_at: time::PrimitiveDateTime"),
+            "o_created_at should become 'created_at' field (o_ prefix stripped), NOT NULL from `:= NOW()`"
         );
 
         // Verify o_ prefixed names are NOT present

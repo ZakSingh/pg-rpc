@@ -267,7 +267,7 @@ fn test_returns_table_nullability() {
             "in_stock should not be wrapped in Option due to @pgrpc_not_null"
         );
 
-        // Test RETURNS TABLE without annotations (all nullable)
+        // Test RETURNS TABLE without annotations: what the RETURN QUERY proves
         assert!(
             content.contains("pub struct GetProductStatsRow"),
             "Should generate struct for RETURNS TABLE function without annotations"
@@ -279,8 +279,8 @@ fn test_returns_table_nullability() {
         );
         
         assert!(
-            content.contains("pub total_products: Option<i32>"),
-            "total_products should be wrapped in Option (nullable by default)"
+            content.contains("pub total_products: i32"),
+            "total_products is `COUNT(*)::INTEGER`, never NULL:\n{content}"
         );
         
         assert!(

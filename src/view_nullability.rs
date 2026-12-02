@@ -597,6 +597,9 @@ pub struct ViewNullabilityAnalyzer<'a> {
     fn_index: Option<&'a FunctionIndex>,
     /// The triggers, when attached ([`Self::with_trigger_index`]).
     trigger_index: Option<&'a crate::trigger_index::TriggerIndex>,
+    /// The PL/pgSQL variables around the statement, when it is one of a
+    /// function body ([`Self::with_variables`]).
+    variables: Option<&'a crate::plpgsql_nullability::Variables>,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq)]
@@ -764,7 +767,23 @@ impl<'a> ViewNullabilityAnalyzer<'a> {
             composite_index: None,
             fn_index: None,
             trigger_index: None,
+            variables: None,
         }
+    }
+
+    /// Whether an expression outside any query (nothing in FROM) is never
+    /// NULL.
+    pub(crate) fn value_not_null(&self, expr: &protobuf::Node) -> bool {
+        self.is_expression_nullable(expr).is_ok_and(|nullable| !nullable)
+    }
+
+    /// Attach the PL/pgSQL variables in scope around the statement. A name
+    /// that is no column of the query is then one of these: PL/pgSQL rejects
+    /// a name that could be both, so in a statement that runs a name is one
+    /// or the other.
+    pub(crate) fn with_variables(mut self, variables: &'a crate::plpgsql_nullability::Variables) -> Self {
+        self.variables = Some(variables);
+        self
     }
 
     /// Attach the user functions, so that a call of one contributes what its
@@ -1416,6 +1435,14 @@ impl<'a> ViewNullabilityAnalyzer<'a> {
             }
         }
 
+        // `unnest` of an array of composites returns one column per
+        // attribute, which only the array's type would tell. More column
+        // aliases than the columns counted here is proof of it.
+        let counted = |outputs: &Vec<(String, Col)>| outputs.len() + usize::from(range_fn.ordinality);
+        if outputs.as_ref().is_some_and(|outputs| colnames.len() > counted(outputs)) {
+            outputs = None;
+        }
+
         let columns = match outputs {
             Some(mut outputs) => {
                 if range_fn.ordinality {
@@ -1491,6 +1518,7 @@ impl<'a> ViewNullabilityAnalyzer<'a> {
             composite_index: self.composite_index,
             fn_index: self.fn_index,
             trigger_index: self.trigger_index,
+            variables: self.variables,
         }
     }
 
@@ -2301,11 +2329,87 @@ impl<'a> ViewNullabilityAnalyzer<'a> {
                     }
                     return Some(col);
                 }
+                // Its columns are not all known, but a variable has the name.
+                Lookup::Unknown if self.variable_of(col_ref).is_some() => break,
                 Lookup::Unknown => return None,
                 Lookup::NotHere => {}
             }
         }
-        None
+        self.variable_ref(col_ref)
+    }
+
+    /// The PL/pgSQL variable a reference starts with (`v`, `v.field`), if
+    /// variables are attached and one has that name.
+    fn variable_of(&self, col_ref: &protobuf::ColumnRef) -> Option<&'a crate::plpgsql_nullability::Variable> {
+        let name = string_value(col_ref.fields.first()?)?;
+        self.variables?.get(name)
+    }
+
+    /// A reference read as a PL/pgSQL variable, or as a field of a record
+    /// variable: NOT NULL when the flow analysis says so at this statement.
+    fn variable_ref(&self, col_ref: &protobuf::ColumnRef) -> Option<Col> {
+        let variable = self.variable_of(col_ref)?;
+        let not_null = match col_ref.fields.as_slice() {
+            [_] => variable.not_null,
+            [_, field] => {
+                variable.not_null
+                    && string_value(field).is_some_and(|field| self.variable_field(variable, field).is_some_and(|a| a.1))
+            }
+            _ => false,
+        };
+        Some(Col::from(if not_null { NOT_NULL } else { NULLABLE }))
+    }
+
+    /// Field `field` of a record variable that is itself not NULL: its type
+    /// when known, and whether it is NOT NULL (assigned so, or declared so
+    /// by the variable's composite type).
+    fn variable_field(
+        &self,
+        variable: &crate::plpgsql_nullability::Variable,
+        field: &str,
+    ) -> Option<(Option<OID>, bool)> {
+        let declared = variable
+            .type_oid
+            .and_then(|oid| self.composite_index?.attribute(oid, field));
+        let assigned = variable.fields.contains(field);
+        if declared.is_none() && !assigned {
+            return None;
+        }
+        Some((
+            declared.map(|a| a.type_oid),
+            assigned || declared.is_some_and(|a| a.not_null),
+        ))
+    }
+
+    /// `(v).a.b` where `v` is a PL/pgSQL variable: whether the chain is NOT
+    /// NULL given that `v` is. `None` when `arg` is not a variable.
+    fn variable_attribute_chain(&self, arg: &protobuf::Node, hops: &[protobuf::Node]) -> Option<bool> {
+        let Some(N::ColumnRef(col_ref)) = arg.node.as_ref() else {
+            return None;
+        };
+        if col_ref.fields.len() != 1 {
+            return None;
+        }
+        // A column of the query by that name is the column.
+        for scope in std::iter::once(&self.scope).chain(self.outer.iter().rev()) {
+            if let Lookup::Found(_) = self.lookup_in(scope, col_ref) {
+                return None;
+            }
+        }
+        let variable = self.variable_of(col_ref)?;
+        let (first, rest) = hops.split_first()?;
+        let Some((type_oid, not_null)) = string_value(first).and_then(|f| self.variable_field(variable, f)) else {
+            return Some(false);
+        };
+        if rest.is_empty() {
+            return Some(not_null);
+        }
+        Some(
+            not_null
+                && type_oid
+                    .and_then(|oid| self.walk_attribute_chain(oid, rest))
+                    .is_some_and(|a| a.not_null),
+        )
     }
 
     fn lookup_in(&self, scope: &Scope, col_ref: &protobuf::ColumnRef) -> Lookup {
@@ -2921,6 +3025,9 @@ impl<'a> ViewNullabilityAnalyzer<'a> {
     /// provably NOT NULL *given that `arg` itself is*. `false` without
     /// evidence.
     fn attribute_chain_not_null(&self, arg: &protobuf::Node, hops: &[protobuf::Node]) -> bool {
+        if let Some(known) = self.variable_attribute_chain(arg, hops) {
+            return known;
+        }
         self.resolve_expression_type(arg)
             .and_then(|base| self.walk_attribute_chain(base, hops))
             .is_some_and(|a| a.not_null)
@@ -4082,6 +4189,14 @@ mod tests {
             "SELECT name AS name, age AS age, ord::int4 AS ord \
              FROM unnest($1::text[], $2::int4[]) WITH ORDINALITY AS t(name, age, ord)",
             &[("name", false), ("age", false), ("ord", true)],
+        );
+        // An array of composites: one column per attribute. More aliases
+        // than arrays shows it, and then no alias is known to be the
+        // ordinality.
+        check(
+            "SELECT s.id AS id, s.score AS score, s.ord AS ord \
+             FROM unnest($1) WITH ORDINALITY AS s(id, score, rank, ord)",
+            &[("id", false), ("score", false), ("ord", false)],
         );
         // Unknown function: we can't tell which alias is the ordinality.
         check(

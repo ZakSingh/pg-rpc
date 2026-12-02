@@ -29,6 +29,7 @@ pub mod field_select_nullability_tests;
 pub mod function_out_params_tests;
 pub mod miniswap_view_nullability_tests;
 pub mod out_param_nullability_tests;
+pub mod plpgsql_nullability_tests;
 pub mod function_query_tests;
 pub mod output_layout_tests;
 pub mod postgis_tests;

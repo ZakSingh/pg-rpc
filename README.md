@@ -193,7 +193,8 @@ Such a query takes from the function:
   `TABLE` column of one called in `FROM`, has the type the function declares, a domain
   included. (Statement metadata alone reports a domain's base type.)
 - **Nullability.** The value a function returns is NOT NULL when its comment says so
-  (`@pgrpc_not_null`) or its SQL body proves it, and its `OUT` / `TABLE` columns are
+  (`@pgrpc_not_null`) or its body proves it ([SQL](#sql-function-results),
+  [PL/pgSQL](#plpgsql-function-results)), and its `OUT` / `TABLE` columns are
   as annotated or inferred. The rows of a set-returning function that returns a
   composite are rows. A `STRICT` function returns NULL for a NULL argument, so it is only
   NOT NULL when every argument provably is, which a query parameter is not. A `call`
@@ -271,7 +272,7 @@ error at runtime. pgrpc warns at generation time in the one case it can prove wr
 column that comes from the nullable side of an outer join.
 
 It also warns when an annotation is redundant, that is, when the analysis already
-proves the view column, SQL-function `OUT` column or query column NOT NULL, or
+proves the view column, function result or `OUT` column, or query column NOT NULL, or
 already makes the query parameter an `Option`. A
 redundant annotation changes nothing today and would hide a later schema change
 that makes it wrong, so delete it. The run prints the number of redundant
@@ -1250,6 +1251,59 @@ NULL when that statement returns no row, so its result is only inferred NOT NULL
 the statement provably returns exactly one row (an ungrouped aggregate, a `SELECT`
 without `FROM`). `select name from t where id = p_id` stays `Option` however `name` is
 declared. Nothing is inferred for a `STRICT` function that has a defaulted argument,
-since a NULL default makes it return NULL without running. PL/pgSQL bodies are not
-analyzed: annotate those with `@pgrpc_not_null`.
+since a NULL default makes it return NULL without running.
+
+### PL/pgSQL function results
+
+A PL/pgSQL body is followed statement by statement, keeping track of which variables
+cannot be NULL at each point. The result is NOT NULL when that holds at every way out
+of the function: every `RETURN <expr>`, the `OUT` parameters at every `RETURN` and at
+the end of the body, the columns of every `RETURN QUERY` and `RETURN NEXT`.
+
+```sql
+create function api.rename_author(p_id int, p_slug text) returns slug
+language plpgsql as $$
+declare
+  v_slug text := lower(nullif(btrim(p_slug), ''));
+begin
+  if v_slug is null then
+    raise exception 'A slug is required' using errcode = 'M0422';
+  end if;
+  update author set slug = v_slug::slug where author_id = p_id;
+  return v_slug::slug;          -- Result<Slug, _>, not Option<Slug>
+end;
+$$;
+```
+
+What proves a value:
+
+| In the body | Proves |
+|---|---|
+| `v := <expr>`, `DECLARE v t := <expr>` | `v`, when the expression is NOT NULL by the rules queries follow (`coalesce(x, 0)`, `count(*)`, `exists (...)`, a row constructor, a call of a function whose own result is NOT NULL) |
+| `SELECT ... INTO v` that always returns a row (an ungrouped aggregate, no `FROM`) | `v`, when the column is NOT NULL |
+| `INSERT ... RETURNING ... INTO v` (one `VALUES` row, no `ON CONFLICT DO NOTHING`) | `v`, when the column is NOT NULL |
+| `SELECT ... INTO STRICT v`, or any `... INTO v` followed by `IF NOT FOUND THEN RAISE ...` | the same: a missing row raises instead of storing NULL |
+| `IF v IS NULL THEN RAISE ...; END IF;` | `v` from there on; likewise inside `IF v IS NOT NULL THEN` |
+| `SELECT * INTO r` / `FOR r IN SELECT ...` | each field of `r` whose column is NOT NULL, once `r` holds a row |
+| `v := f(...)` where `f` returns a row | the fields `f`'s own body proves, besides those its composite type declares |
+| a `STRICT` function | its arguments |
+
+A fact survives an `IF` or `CASE` only if every branch that continues agrees on it; a
+loop body is assumed to run any number of times, including none; an `EXCEPTION`
+handler starts from what holds at every point of its block. Functions are analyzed
+until nothing new is proven, so a function's result is known to the functions that
+call it (recursion proves nothing).
+
+Still `Option`, because nothing in the body rules NULL out:
+
+- `SELECT ... INTO v` or `UPDATE ... RETURNING ... INTO v` that may match no row,
+  with no `STRICT` and no check of `FOUND`. Write `INTO STRICT`.
+- `RETURN (SELECT ... WHERE id = p_id)`: a scalar subquery is NULL when there is no row.
+- Returning an argument of a function that is not `STRICT`.
+- `EXECUTE`, and values fetched from cursors.
+
+Add `@pgrpc_not_null` where you know better; an annotation the body already proves is
+reported as redundant. A body is skipped altogether (nothing inferred) when it uses
+`#variable_conflict`, a labelled `EXIT`/`CONTINUE`, or a nested block that declares a
+name again. Procedures are not analyzed.
 
