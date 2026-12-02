@@ -2423,6 +2423,7 @@ mod tests {
             returns_set: false,
             is_strict: false,
             return_not_null: false,
+            return_fields_not_null: Default::default(),
             is_procedure: false,
             overloaded: false,
             definition: String::new(),

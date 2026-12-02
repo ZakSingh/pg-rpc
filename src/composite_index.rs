@@ -67,6 +67,9 @@ pub struct ResolvedAttr {
 pub struct CompositeIndex {
     composites: HashMap<OID, CompositeType>,
     domains: HashMap<OID, DomainType>,
+    /// `(schema, name)` of every composite and domain, for a type written
+    /// by name (a PL/pgSQL variable's declaration).
+    by_name: HashMap<(String, String), OID>,
 }
 
 impl CompositeIndex {
@@ -79,7 +82,7 @@ impl CompositeIndex {
         // types too, but nothing projects attributes out of those.
         let composite_rows = client
             .query(
-                "SELECT t.oid AS oid, \
+                "SELECT t.oid AS oid, n.nspname::text AS schema, t.typname::text AS name, \
                         (SELECT d.description FROM pg_description d \
                           WHERE d.objoid IN (t.oid, t.typrelid) AND d.objsubid = 0 \
                           LIMIT 1) AS comment, \
@@ -110,6 +113,7 @@ impl CompositeIndex {
 
         for row in &composite_rows {
             let oid: OID = row.get("oid");
+            index.by_name.insert((row.get("schema"), row.get("name")), oid);
             let comment: Option<String> = row.get("comment");
             let names: Option<Vec<String>> = row.get("attr_names");
             let types: Option<Vec<OID>> = row.get("attr_types");
@@ -146,7 +150,7 @@ impl CompositeIndex {
         // below once every domain is known.
         let domain_rows = client
             .query(
-                "SELECT t.oid AS oid, \
+                "SELECT t.oid AS oid, n.nspname::text AS schema, t.typname::text AS name, \
                         t.typbasetype AS base_type_oid, \
                         (SELECT array_agg(pg_get_constraintdef(c.oid)) \
                            FROM pg_constraint c \
@@ -161,6 +165,9 @@ impl CompositeIndex {
             )
             .context("Domain introspection query failed")?;
 
+        for row in &domain_rows {
+            index.by_name.insert((row.get("schema"), row.get("name")), row.get("oid"));
+        }
         let raw_domains: Vec<(OID, OID, Vec<String>)> = domain_rows
             .iter()
             .map(|row| {
@@ -272,6 +279,34 @@ impl CompositeIndex {
             oid = self.domains.get(&oid)?.base_type_oid;
         }
         None
+    }
+
+    /// Whether `type_oid` is a composite type or a domain over one.
+    pub fn is_row_type(&self, type_oid: OID) -> bool {
+        self.composite_root(type_oid).is_some()
+    }
+
+    /// The composite type, or domain over one, called `name`: in `schema`,
+    /// or in the first schema of `search_path` that has a type of that name.
+    pub fn row_type_named(&self, schema: Option<&str>, name: &str, search_path: &[String]) -> Option<OID> {
+        let lookup = |schema: &str| self.by_name.get(&(schema.to_string(), name.to_string())).copied();
+        let oid = match schema {
+            Some(schema) => lookup(schema),
+            None => search_path.iter().find_map(|schema| lookup(schema)),
+        }?;
+        self.is_row_type(oid).then_some(oid)
+    }
+
+    /// Register the name of a composite or domain (see [`Self::row_type_named`]).
+    pub fn insert_name(&mut self, schema: &str, name: &str, oid: OID) {
+        self.by_name.insert((schema.to_string(), name.to_string()), oid);
+    }
+
+    /// The attribute names of composite `type_oid` (or of the composite a
+    /// domain wraps), in order.
+    pub fn attribute_names(&self, type_oid: OID) -> Option<Vec<&str>> {
+        let root = self.composite_root(type_oid)?;
+        Some(self.composites.get(&root)?.attrs.iter().map(|a| a.name.as_str()).collect())
     }
 
     /// Whether `type_oid` is a composite type (not a domain over one).

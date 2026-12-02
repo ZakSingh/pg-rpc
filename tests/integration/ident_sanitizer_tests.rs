@@ -130,7 +130,7 @@ fn awkward_sql_names_generate_and_run() {
     assert_eq!((other.my_id, other.self_), (Some(1), Some(5)));
 
     let outs = queries::Outs.exec(&client).await.expect("out params");
-    assert_eq!((outs.o_id, outs.id, outs.r#type.as_deref()), (Some(1), Some(2), Some("t")));
+    assert_eq!((outs.o_id, outs.id, outs.r#type.as_str()), (1, 2, "t"));
 
     // A constraint whose name starts with a digit.
     match (queries::AddThing { id: 3, qty: 0 }).exec(&client).await {

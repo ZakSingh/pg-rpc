@@ -121,8 +121,7 @@ fn test_array_of_composites_codegen_and_runtime() {
                 // 1. Function returning composite[]
                 let contacts = GetContacts.exec(&client)
                     .await
-                    .expect("get_contacts call should succeed")
-                    .expect("get_contacts should return non-null array");
+                    .expect("get_contacts call should succeed");
 
                 println!("got {} contacts", contacts.len());
                 assert_eq!(contacts.len(), 2, "expected 2 contacts, got {}", contacts.len());
@@ -137,8 +136,7 @@ fn test_array_of_composites_codegen_and_runtime() {
                 ];
                 let n = CountContacts { cs: &payload }.exec(&client)
                     .await
-                    .expect("count_contacts call should succeed")
-                    .expect("count_contacts should return a value");
+                    .expect("count_contacts call should succeed");
                 assert_eq!(n, 3, "expected count 3, got {}", n);
 
                 // 3. SETOF row containing composite[]
@@ -148,7 +146,7 @@ fn test_array_of_composites_codegen_and_runtime() {
                 assert_eq!(rows.len(), 1);
                 let row = &rows[0];
                 println!("label = {:?}", row.label);
-                let inner: &Vec<Contact> = row.contacts.as_ref().expect("contacts column populated");
+                let inner: &Vec<Contact> = &row.contacts;
                 assert_eq!(inner.len(), 1);
                 assert_eq!(inner[0].email.as_deref(), Some("c@example.com"));
 

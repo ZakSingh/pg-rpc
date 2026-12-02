@@ -44,6 +44,7 @@ mod pg_fn;
 mod pg_id;
 mod pg_rel;
 mod pg_type;
+mod plpgsql_nullability;
 mod query_index;
 pub mod query_introspector;
 mod read_only;
@@ -326,6 +327,15 @@ impl PgrpcBuilder {
             &composite_index,
             &diagnostics,
         )?;
+        // And PL/pgSQL ones, whose bodies may call the SQL functions above
+        // and one another.
+        fn_index.apply_plpgsql_function_nullability(
+            &rel_index,
+            &view_nullability_cache,
+            &composite_index,
+            &trigger_index,
+            &diagnostics,
+        );
 
         // One index over the main query files and every target's: a type
         // that only a target's query uses still has to be generated, and

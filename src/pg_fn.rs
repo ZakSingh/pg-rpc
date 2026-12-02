@@ -34,6 +34,9 @@ pub struct PgFn {
     /// The single returned value of a `LANGUAGE sql` function was inferred
     /// NOT NULL from its body (see [`PgFn::infer_result_nullability`]).
     pub return_not_null: bool,
+    /// When a PL/pgSQL function returns a row: the fields its body proves
+    /// are never NULL in it, for the functions that call it.
+    pub return_fields_not_null: BTreeSet<String>,
     pub is_procedure: bool,
     /// Other functions share this one's schema and name. Only this one is
     /// indexed, so a call by that name may mean a function with another
@@ -234,6 +237,45 @@ impl PgFn {
         Ok(())
     }
 
+    /// Take what the body of a PL/pgSQL function proves about its result.
+    /// Returns whether anything became known that was not before.
+    pub(crate) fn apply_inferred(&mut self, inferred: &crate::plpgsql_nullability::Inferred) -> bool {
+        let mut changed = false;
+        if inferred.return_not_null && !self.return_not_null {
+            self.return_not_null = true;
+            changed = true;
+        }
+        for (out_arg, not_null) in self.out_args.iter_mut().zip(&inferred.out_not_null) {
+            if *not_null && out_arg.nullable {
+                out_arg.nullable = false;
+                changed = true;
+            }
+        }
+        for field in &inferred.return_fields {
+            changed |= self.return_fields_not_null.insert(field.clone());
+        }
+        changed
+    }
+
+    /// Warn about each `@pgrpc_not_null` that the body already proves.
+    pub(crate) fn report_redundant_annotations(
+        &self,
+        inferred: &crate::plpgsql_nullability::Inferred,
+        diagnostics: &crate::diagnostics::Diagnostics,
+    ) {
+        let annotations = Annotations::of(self.comment.as_deref());
+        let owner = format!("function {}.{}", self.schema, self.name);
+        let single_out = matches!(inferred.out_not_null.as_slice(), [true]);
+        if annotations.not_null_this && (inferred.return_not_null || single_out) {
+            diagnostics.redundant_not_null(&owner, RETURN_VALUE);
+        }
+        for (out_arg, not_null) in self.out_args.iter().zip(&inferred.out_not_null) {
+            if *not_null && annotations.not_null.contains(&out_arg.name) {
+                diagnostics.redundant_not_null(&owner, &out_arg.name);
+            }
+        }
+    }
+
     /// Whether a call always produces a row from the body's last statement:
     /// the statement returns exactly one row whatever the data, and the
     /// function is not one that skips its body. A STRICT function returns
@@ -318,6 +360,7 @@ impl PgFn {
             returns_set: row.try_get("returns_set")?,
             is_strict: row.try_get("is_strict")?,
             return_not_null: false,
+            return_fields_not_null: BTreeSet::new(),
             is_procedure: prokind == b'p' as i8, // 'p' for procedure, 'f' for function
             overloaded: row.try_get::<_, i64>("overload_count")? > 1,
             language,

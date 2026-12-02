@@ -122,8 +122,7 @@ fn test_composite_type_fromsql_generation() {
                 // Test calling function that returns composite type.
                 let contact = GetTestContact.exec(&client)
                     .await
-                    .expect("Should get contact")
-                    .expect("Contact should not be null");
+                    .expect("Should get contact");
 
                 println!("Contact phone: {:?}", contact.phone);
                 println!("Contact email: {:?}", contact.email);
@@ -131,8 +130,7 @@ fn test_composite_type_fromsql_generation() {
                 // Test calling function that returns nested composite type
                 let person = GetTestPerson.exec(&client)
                     .await
-                    .expect("Should get person")
-                    .expect("Person should not be null");
+                    .expect("Should get person");
 
                 println!("Person name: {:?}", person.name);
                 println!("Person age: {:?}", person.age);
@@ -257,8 +255,7 @@ fn test_nested_composite_extraction() {
                 // Test calling function that returns deeply nested composite type
                 let employee = GetTestEmployee.exec(&client)
                     .await
-                    .expect("Should get employee")
-                    .expect("Employee should not be null");
+                    .expect("Should get employee");
                 
                 println!("Employee ID: {:?}", employee.id);
                 println!("Employee Name: {:?}", employee.name);
