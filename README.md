@@ -977,7 +977,8 @@ Two things to know:
 - JSON has one number type. A `numeric` is read through the number `serde_json` parsed:
   exact up to about 15 significant digits, and without the scale (`12.50` reads as
   `12.5`). For exact reads enable `rust_decimal`'s `serde-with-arbitrary-precision`
-  feature, which turns on `serde_json`'s `arbitrary_precision`. A `numeric` that is
+  feature, which turns on `serde_json`'s `arbitrary_precision`. Serialized again, the
+  field is a number as it was, not the string `Decimal` writes on its own. A `numeric` that is
   `NaN` or infinite, and a date or timestamp that is `infinity`, are written as strings
   no Rust value of the type holds, and fail to decode.
 - An array column (`tags text[]`) is a `Vec<T>` here as it is everywhere else, so a NULL

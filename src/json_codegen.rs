@@ -63,6 +63,7 @@ fn opaque() -> Value {
 /// The `json_as` codec for a scalar of `pg_type`, if it needs one.
 fn leaf_via(pg_type: &PgType) -> Option<TokenStream> {
     match pg_type {
+        PgType::Numeric => Some(quote! { json_as::Numeric }),
         PgType::Float32 | PgType::Float64 => Some(quote! { json_as::Float }),
         PgType::Timestamptz => Some(quote! { json_as::Timestamptz }),
         PgType::Timestamp => Some(quote! { json_as::Timestamp }),

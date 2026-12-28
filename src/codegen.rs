@@ -106,6 +106,26 @@ pub mod json_as {
         }
     }
 
+    /// `numeric`: a number. `Decimal`'s own serde impl reads one but writes
+    /// a string, so a value that was read and is written again (into a page,
+    /// a task payload, another query) would change type on the way. Written
+    /// through `serde_json::Number`, which is exact with `serde_json`'s
+    /// `arbitrary_precision` and goes through `f64` without it.
+    pub struct Numeric;
+
+    impl<T: Serialize + for<'de> Deserialize<'de> + std::fmt::Display> JsonAs<T> for Numeric {
+        fn serialize<S: Serializer>(value: &T, serializer: S) -> Result<S::Ok, S::Error> {
+            match value.to_string().parse::<serde_json::Number>() {
+                Ok(number) => number.serialize(serializer),
+                Err(_) => value.serialize(serializer),
+            }
+        }
+
+        fn deserialize<'de, D: Deserializer<'de>>(deserializer: D) -> Result<T, D::Error> {
+            T::deserialize(deserializer)
+        }
+    }
+
     /// `float4` / `float8`: a number, or one of the strings `"NaN"`,
     /// `"Infinity"` and `"-Infinity"`.
     pub struct Float;
