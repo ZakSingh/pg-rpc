@@ -252,7 +252,7 @@ query file):
 | `@pgrpc_not_null(a, b)` | view, composite type, function (`OUT` / `TABLE` params), query | The named columns are never NULL |
 | `@pgrpc_not_null(*)` | standalone composite type | Every attribute is never NULL |
 | `@pgrpc_nullable` | composite attribute | Exception to the type's `@pgrpc_not_null(*)` |
-| `@pgrpc_nullable(a, b)` | query; composite type | Query: make the named parameters `Option<T>`. Type: exceptions to its `@pgrpc_not_null(*)` |
+| `@pgrpc_nullable(a, b)` | query; composite type | Query: make the named parameters `Option<T>`; for a field of a [row group](#parameter-groups), the field in each row. Type: exceptions to its `@pgrpc_not_null(*)` |
 | `@pgrpc_message`, `@pgrpc_field(...)` | constraint, error payload type | User-facing message (see [User-facing constraint messages](#user-facing-constraint-messages)) |
 
 The rule for the two forms: bare means "this object", a list names its children.
@@ -636,7 +636,8 @@ error listing every definition.
   that is not a `:parameter` of the query is an error. Not needed, and warned about as
   redundant, for a parameter that is already inferred nullable: one written to a
   nullable column, tested with `IS NULL`, given a fallback with `coalesce`, or passed
-  straight to a function argument whose default is NULL.
+  straight to a function argument whose default is NULL. For a field of a
+  [row group](#parameter-groups) it makes the field optional in each row.
 
 ### Parameter Syntax
 
@@ -682,6 +683,87 @@ Parameters are found by tokenizing the query, so a `:word` inside a string liter
 (`to_char(ts, 'HH24:MI:SS')`), a comment, or an array slice (`arr[1:n]`) is left alone. To
 use a parameter as a slice bound, parenthesize it: `arr[1:(:n)]`. Mixing named and
 positional parameters so that they land on the same `$N` is an error.
+
+### Parameter groups
+
+Parameters named `{group}__{field}` (double underscore) go into a struct of their own,
+as [result columns](#column-groups) do. The name is split at its first `__`.
+
+```sql
+-- name: add_place :exec
+insert into place (id, city, zip) values (:id, :address__city, :address__zip);
+```
+
+```rust
+pub struct AddPlace<'a> {
+    pub id: i32,
+    pub address: AddPlaceAddress<'a>,
+}
+
+pub struct AddPlaceAddress<'a> {
+    pub city: &'a str,
+    pub zip: Option<&'a str>,   // `zip` is a nullable column
+}
+```
+
+Each field is the parameter it would be on its own, with the same types and the same
+nullability rules. The struct is named after the query and the group.
+
+**Row groups.** When every parameter of a group is an argument of one `unnest(...)`
+call, the group is rows: the caller passes a slice of structs, one per row, where the
+statement has one array per field.
+
+```sql
+-- name: record_touches :execrows
+insert into touch (visitor_id, landing_url, referrer_url, source)
+select t.visitor_id, t.landing_url, t.referrer_url, :source
+from unnest(:touches__visitor_id::uuid[], :touches__landing_url::text[],
+            :touches__referrer_url::text[])
+       as t(visitor_id, landing_url, referrer_url);
+```
+
+```rust
+pub struct RecordTouches<'a> {
+    pub touches: &'a [RecordTouchesTouches<'a>],
+    pub source: &'a str,
+}
+
+pub struct RecordTouchesTouches<'a> {
+    pub visitor_id: &'a Uuid,
+    pub landing_url: &'a str,
+    pub referrer_url: Option<&'a str>,   // written to a nullable column
+}
+
+RecordTouches { touches: &touches, source: "beacon" }.exec(&client).await?;
+```
+
+The statement is sent as written. `exec` builds each array from the rows, so the arrays
+are always as long as each other, which `unnest` does not check (it pads the shorter
+ones with NULLs). A field has the type a parameter of the array's element type would
+have. A statement can have several row groups, each read by its own `unnest`, next to
+ordinary parameters, and a parameter of a row group may be used elsewhere in the
+statement as well (`= any(:touches__visitor_id)`).
+
+A field is `Option` in each row, and its array is sent with NULL elements, when
+
+- the statement writes it only to columns that accept NULL: `INSERT ... SELECT` and
+  `UPDATE ... SET` of the unnested column, through any CTEs, subqueries, renames and
+  casts, or `INSERT ... SELECT * FROM unnest(...)` on its own;
+- the statement expects it to be NULL: the unnested column is tested with `IS NULL` /
+  `IS NOT NULL`, or given a fallback with `coalesce` or `nullif`; or
+- `@pgrpc_nullable(touches__referrer_url)` says so, for what those rules do not see (a
+  field passed through an expression, or to a function).
+
+The array itself is never optional: no rows is an empty slice.
+
+A group is rows only by that rule. One whose parameters are spread over two `unnest`
+calls, or used some other way (`= any(:ids__a)` alone), is an ordinary nested struct,
+whose fields may well be arrays. An array column you read (`tags text[]`) is still a
+`Vec<T>`.
+
+Two parameters, or a parameter and a group, that would have the same name in Rust
+(`:a_b` and `:a__b`; `:a` and `:a__b`) are a generation error, as is a group whose
+struct would be named like the query's row struct or error enum (`:row__id`).
 
 ### Nullability Analysis
 

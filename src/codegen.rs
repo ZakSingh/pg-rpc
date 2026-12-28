@@ -1665,35 +1665,21 @@ fn generate_query_code(
         }
     };
 
-    // The query is a struct with one field per parameter, a unit struct
-    // when it has none. `exec` borrows it, so a query can be run again, and
-    // unpacks the fields into the locals the body uses: references to them.
-    let names: Vec<TokenStream> = query
-        .params
-        .iter()
-        .map(|param| sql_to_rs_ident(&param.name, CaseType::Snake))
-        .collect();
-    let mut borrows = false;
-    let types: Vec<TokenStream> = query
-        .params
-        .iter()
-        .map(|param| {
-            let ty = get_param_type(param.type_oid, type_index, param.nullable);
-            with_lifetime(ty, &mut borrows)
-        })
-        .collect();
+    // The query is a struct with one field per parameter or group of
+    // parameters, a unit struct when it has none. `exec` borrows it, so a
+    // query can be run again, and unpacks it into the locals the body uses:
+    // one per parameter, a reference to what is sent.
+    let ParamLayout { fields, structs: param_structs, unpack, borrows } =
+        param_layout(query, type_index)?;
     let (decl_lifetime, use_lifetime) = if borrows {
         (quote! { <'a> }, quote! { <'_> })
     } else {
         (quote! {}, quote! {})
     };
-    let (fields, unpack) = if names.is_empty() {
-        (quote! { ; }, quote! {})
+    let fields = if fields.is_empty() {
+        quote! { ; }
     } else {
-        (
-            quote! { { #(pub #names: #types),* } },
-            quote! { let Self { #(#names),* } = self; },
-        )
+        quote! { { #(#fields),* } }
     };
 
     let doc_comment = format!(
@@ -1706,6 +1692,8 @@ fn generate_query_code(
         #row_struct
 
         #error_enum
+
+        #param_structs
 
         #[doc = #doc_comment]
         pub struct #struct_name #decl_lifetime #fields
@@ -1737,6 +1725,238 @@ fn generate_query_code(
             }
         }
     })
+}
+
+/// How a query's parameters are laid out in its struct.
+struct ParamLayout {
+    /// The struct's fields: `pub name: Type`.
+    fields: Vec<TokenStream>,
+    /// The structs of its parameter groups.
+    structs: TokenStream,
+    /// Statements at the top of `exec` that bind one local per parameter,
+    /// named as the parameter is (`sql_to_rs_ident` of its full name).
+    unpack: TokenStream,
+    /// Whether the struct needs the lifetime `'a`.
+    borrows: bool,
+}
+
+/// Lays out a query's parameters. One named `{group}__{field}` goes into a
+/// struct of its group, as result columns do:
+///
+/// - Most groups are a nested struct, `group: QueryGroup`, with a field per
+///   parameter.
+/// - A row group (see [`QueryParam::row_field`]) is `group: &[QueryGroup]`,
+///   one struct per row. Postgres is still sent one array per field; `exec`
+///   builds them from the rows, so they are as long as each other.
+///
+/// [`QueryParam::row_field`]: crate::query_introspector::QueryParam::row_field
+fn param_layout(
+    query: &crate::query_introspector::IntrospectedQuery,
+    type_index: &TypeIndex,
+) -> anyhow::Result<ParamLayout> {
+    use crate::column_grouping::{group_by_double_underscore, GroupedField};
+    use crate::ident::{sql_to_rs_ident, sql_to_rs_string, CaseType};
+    use crate::query_introspector::{param_group, QueryParam};
+
+    let at = || format!("query `{}` ({}:{})", query.name, query.file_path, query.line_number);
+
+    // The locals are named after the whole parameter, and a Rust name keeps
+    // less than a SQL one does (`a__b` and `a_b` are both `a_b`).
+    let locals: Vec<String> = query
+        .params
+        .iter()
+        .map(|param| sql_to_rs_string(&param.name, CaseType::Snake))
+        .collect();
+    for (i, local) in locals.iter().enumerate() {
+        if let Some(earlier) = locals[..i].iter().position(|other| other == local) {
+            anyhow::bail!(
+                "{}: parameters `{}` and `{}` have the same name in Rust (`{}`); rename one",
+                at(),
+                query.params[earlier].name,
+                query.params[i].name,
+                local.trim_start_matches("r#"),
+            );
+        }
+    }
+
+    let query_struct = sql_to_rs_string(&query.name, CaseType::Pascal);
+    let query_struct = query_struct.trim_start_matches("r#");
+
+    // The grouping wants each item to carry its own name, with the group's
+    // prefix taken off: (parameter, field name).
+    let items: Vec<(&QueryParam, String)> = query
+        .params
+        .iter()
+        .map(|param| {
+            // Only a name with both halves is a group's (`param_group`).
+            let name = match param_group(&param.name) {
+                Some(_) => param.name.clone(),
+                None => param.name.replace("__", "_"),
+            };
+            (param, name)
+        })
+        .collect();
+    let grouped = group_by_double_underscore(
+        items,
+        |(_, name)| name.as_str(),
+        |_| false,
+        |(_, name), field| *name = field,
+    );
+
+    let mut layout = ParamLayout {
+        fields: Vec::new(),
+        structs: TokenStream::new(),
+        unpack: TokenStream::new(),
+        borrows: false,
+    };
+    // The top-level fields `Self` is unpacked into.
+    let mut top: Vec<TokenStream> = Vec::new();
+    // What the groups are then unpacked into.
+    let mut unpack_groups: Vec<TokenStream> = Vec::new();
+    let mut struct_names: Vec<String> = Vec::new();
+
+    for member in grouped {
+        match member {
+            GroupedField::Plain((param, _)) => {
+                let name = sql_to_rs_ident(&param.name, CaseType::Snake);
+                let ty = with_lifetime(
+                    get_param_type(param.type_oid, type_index, param.nullable),
+                    &mut layout.borrows,
+                );
+                layout.fields.push(quote! { pub #name: #ty });
+                top.push(name);
+            }
+            GroupedField::Group { group_name, fields, .. } => {
+                let rows = fields.iter().all(|(param, _)| param.row_field.is_some());
+                let group = sql_to_rs_ident(&group_name, CaseType::Snake);
+                let struct_name = format!(
+                    "{}{}",
+                    query_struct,
+                    sql_to_rs_string(&group_name, CaseType::Pascal).trim_start_matches("r#")
+                );
+                struct_names.push(struct_name.clone());
+                let struct_ident = quote::format_ident!("{}", struct_name);
+
+                // Field names are made distinct as a set, as a row struct's
+                // are (`a_b` and `a__b` within one group).
+                let field_idents = crate::ident::unique_rs_idents(
+                    fields.iter().map(|(_, name)| name.as_str()),
+                    CaseType::Snake,
+                );
+                let mut group_borrows = false;
+                let mut field_defs: Vec<TokenStream> = Vec::new();
+                for ((param, _), field) in fields.iter().zip(&field_idents) {
+                    let ty = match param.row_field {
+                        Some(row_field) => row_field_type(param, row_field.nullable, type_index)
+                            .ok_or_else(|| {
+                                anyhow::anyhow!(
+                                    "{}: `{}` is a field of the row group `{}`, but its type is not an array",
+                                    at(),
+                                    param.name,
+                                    group_name
+                                )
+                            })?,
+                        None => get_param_type(param.type_oid, type_index, param.nullable),
+                    };
+                    let ty = with_lifetime(ty, &mut group_borrows);
+                    field_defs.push(quote! { pub #field: #ty });
+                }
+                let lifetime = if group_borrows { quote! { <'a> } } else { quote! {} };
+                layout.borrows |= group_borrows;
+
+                let doc = if rows {
+                    format!(
+                        "One row of `{}`, a parameter of the query `{}`.",
+                        group_name, query.name
+                    )
+                } else {
+                    format!("The `{}` parameters of the query `{}`.", group_name, query.name)
+                };
+                layout.structs.extend(quote! {
+                    #[doc = #doc]
+                    #[derive(Debug, Clone)]
+                    pub struct #struct_ident #lifetime { #(#field_defs),* }
+                });
+
+                let locals: Vec<TokenStream> = fields
+                    .iter()
+                    .map(|(param, _)| sql_to_rs_ident(&param.name, CaseType::Snake))
+                    .collect();
+                if rows {
+                    layout.borrows = true;
+                    layout.fields.push(quote! { pub #group: &'a [#struct_ident #lifetime] });
+                    // One array per field, of references into the rows.
+                    for (local, field) in locals.iter().zip(&field_idents) {
+                        unpack_groups.push(quote! {
+                            let #local: Vec<_> = #group.iter().map(|row| &row.#field).collect();
+                        });
+                    }
+                } else {
+                    layout.fields.push(quote! { pub #group: #struct_ident #lifetime });
+                    unpack_groups.push(quote! {
+                        let #struct_ident { #(#field_idents: #locals),* } = #group;
+                    });
+                }
+                top.push(group);
+            }
+        }
+    }
+
+    // A group's struct sits next to the query's other types.
+    let taken = [format!("{query_struct}Row"), format!("{query_struct}Error"), query_struct.to_string()];
+    for (i, name) in struct_names.iter().enumerate() {
+        if taken.contains(name) || struct_names[..i].contains(name) {
+            anyhow::bail!(
+                "{}: a parameter group would be the struct `{}`, a name that is already in use; \
+                 rename the group",
+                at(),
+                name
+            );
+        }
+    }
+
+    // `exec` has the struct's fields and the parameters as locals at once.
+    let top_names: Vec<String> = top.iter().map(|name| name.to_string()).collect();
+    for (i, name) in top_names.iter().enumerate() {
+        let grouped_local = query
+            .params
+            .iter()
+            .zip(&locals)
+            .any(|(param, local)| local == name && param_group(&param.name).is_some());
+        if top_names[..i].contains(name) || grouped_local {
+            anyhow::bail!(
+                "{}: `{}` would be both a parameter and a group of parameters, or two of either; \
+                 rename one",
+                at(),
+                name.trim_start_matches("r#"),
+            );
+        }
+    }
+
+    if !top.is_empty() {
+        layout.unpack = quote! {
+            let Self { #(#top),* } = self;
+            #(#unpack_groups)*
+        };
+    }
+    Ok(layout)
+}
+
+/// The type of a row group's field in one row: the element of the array
+/// that is sent, as a parameter of that type would be written, in `Option`
+/// if a row may have none. `None` if the parameter is not an array.
+fn row_field_type(
+    param: &crate::query_introspector::QueryParam,
+    nullable: bool,
+    type_index: &TypeIndex,
+) -> Option<TokenStream> {
+    let element = [param.type_oid, param.postgres_type_oid]
+        .into_iter()
+        .find_map(|oid| match type_index.get(&oid) {
+            Some(PgType::Array { element_type_oid, .. }) => Some(*element_type_oid),
+            _ => None,
+        })?;
+    Some(get_param_type(element, type_index, nullable))
 }
 
 /// `{QueryName}Error`, the query's error enum.
@@ -2273,6 +2493,7 @@ mod tests {
                     position: i,
                     nullable: true,
                     has_default: true,
+                    row_field: None,
                 })
                 .collect(),
             return_columns: None,

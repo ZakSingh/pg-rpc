@@ -64,13 +64,28 @@ pub type ColumnMap = IndexMap<String, ColumnNullability>;
 /// reference, so its declared type (a domain, say) is the value's type.
 ///
 /// A value returned by a user function has a declared type in the same way.
-/// With `of_function`, `rel_oid` is the function's OID and `column` is its
-/// OUT / TABLE column, or empty for the value it returns.
+/// For [`SourceKind::Function`], `rel_oid` is the function's OID and `column`
+/// is its OUT / TABLE column, or empty for the value it returns.
+///
+/// So does an element of an array the statement is given as a parameter and
+/// reads with `unnest` in FROM. For [`SourceKind::ArrayParam`], `rel_oid` is
+/// the parameter's number and `column` is empty; nothing here knows its type.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub struct ColumnSource {
     pub rel_oid: OID,
     pub column: Ustr,
-    pub of_function: bool,
+    pub kind: SourceKind,
+}
+
+/// What a [`ColumnSource`] names.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub enum SourceKind {
+    /// A column of a table or view.
+    Column,
+    /// A result of a user function.
+    Function,
+    /// An element of an array parameter.
+    ArrayParam,
 }
 
 impl ColumnSource {
@@ -84,8 +99,22 @@ impl ColumnSource {
         ColumnSource {
             rel_oid: oid,
             column: Ustr::from(column),
-            of_function: true,
+            kind: SourceKind::Function,
         }
+    }
+
+    /// An element of the array that is parameter `$number`.
+    fn array_param(number: i32) -> Self {
+        ColumnSource {
+            rel_oid: number as OID,
+            column: Ustr::from(""),
+            kind: SourceKind::ArrayParam,
+        }
+    }
+
+    /// The parameter this is an element of, if it is one.
+    pub fn array_param_number(&self) -> Option<usize> {
+        (self.kind == SourceKind::ArrayParam).then_some(self.rel_oid as usize)
     }
 }
 
@@ -863,6 +892,15 @@ fn range_function_call(node: &protobuf::Node) -> (Option<&protobuf::FuncCall>, b
     (func, has_coldefs)
 }
 
+/// The number of the parameter `node` is, with or without casts (`$1::int[]`).
+fn param_number(node: &protobuf::Node) -> Option<i32> {
+    match node.node.as_ref()? {
+        N::ParamRef(param) => Some(param.number),
+        N::TypeCast(cast) => param_number(cast.arg.as_deref()?),
+        _ => None,
+    }
+}
+
 /// Output columns of a builtin set-returning function called in FROM, as
 /// `(name, nullability)`. A `None` name is a scalar result column, which
 /// Postgres names after the table alias or the function. `None` overall when
@@ -1330,10 +1368,10 @@ impl<'a> ViewNullabilityAnalyzer<'a> {
 
     /// Declared type of a catalog column or function result.
     fn source_type(&self, source: ColumnSource) -> Option<OID> {
-        if source.of_function {
-            self.fn_index?.result_type(source.rel_oid, &source.column)
-        } else {
-            self.rel_index.column_type(source.rel_oid, &source.column)
+        match source.kind {
+            SourceKind::Function => self.fn_index?.result_type(source.rel_oid, &source.column),
+            SourceKind::Column => self.rel_index.column_type(source.rel_oid, &source.column),
+            SourceKind::ArrayParam => None,
         }
     }
 
@@ -1604,8 +1642,20 @@ impl<'a> ViewNullabilityAnalyzer<'a> {
                 let known = match func {
                     Some(func) if !has_coldefs => builtin_srf_columns(func)
                         .map(|cols| {
+                            // `unnest` gives a column per array: when the
+                            // array is a parameter, the column is its
+                            // elements.
+                            let elements = builtin_name(&func.funcname) == Some("unnest")
+                                && cols.len() == func.args.len();
                             cols.into_iter()
-                                .map(|(name, cn)| (name.map(str::to_string), Col::from(cn)))
+                                .enumerate()
+                                .map(|(i, (name, cn))| {
+                                    let source = elements
+                                        .then(|| param_number(&func.args[i]))
+                                        .flatten()
+                                        .map(ColumnSource::array_param);
+                                    (name.map(str::to_string), Col::new(cn, source))
+                                })
                                 .collect()
                         })
                         .or_else(|| self.user_function_columns(func))
@@ -2350,7 +2400,7 @@ impl<'a> ViewNullabilityAnalyzer<'a> {
                     Some(ColumnSource {
                         rel_oid: *oid,
                         column: name,
-                        of_function: false,
+                        kind: SourceKind::Column,
                     }),
                 ))
             }
@@ -2370,7 +2420,7 @@ impl<'a> ViewNullabilityAnalyzer<'a> {
                     source: Some(ColumnSource {
                         rel_oid: *oid,
                         column: Ustr::from(column),
-                        of_function: false,
+                        kind: SourceKind::Column,
                     }),
                     ty: None,
                     json: self.view_nullability_cache.json_shape(*oid, column),
