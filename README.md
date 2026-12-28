@@ -1073,6 +1073,19 @@ does not compile: the error names the tuple at the line that runs it. By the tim
 statement has failed the others are already sent, so a write among them would be
 applied while the call reported a failure.
 
+`exec_unchecked`, of the `runtime::Queries` trait that tuples also implement, is the
+same without that check. It is for reads the analysis cannot vouch for (one that calls a
+`VOLATILE` function which only sets a session value) and for writes inside a
+transaction, where a failure undoes them all:
+
+```rust
+use generated::runtime::Queries;
+
+let (items, facets) = (queries::ListItems { .. }, queries::ListFacets { .. })
+    .exec_unchecked(&client)
+    .await?;
+```
+
 `READ_ONLY` says the statement runs in a read-only transaction, which is what a read
 replica offers. With it, one function decides where every query goes:
 

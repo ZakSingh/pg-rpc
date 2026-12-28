@@ -306,38 +306,44 @@ pub mod json_as {
 
 /// `Query` for tuples of queries, appended to the `runtime` module.
 const QUERY_TUPLES: &str = r#"
-/// Several read-only queries run as one: `(a, b, c).exec(&client)` sends
-/// them all before waiting for the first answer, so the connection makes
-/// one round trip where running them in turn makes one each. The outputs
-/// come back as a tuple in the same order; the first error ends the wait,
-/// as the shared `PgRpcError`.
+/// Several queries run as one, without the check that they only read:
+/// what `(a, b, c).exec(&client)` does once it has made that check.
 ///
-/// Every query of the tuple has to be `READ_ONLY`, which is checked when
-/// the tuple is compiled. The statements are all on their way before any
-/// has failed, so one that writes would be applied though the call as a
-/// whole reports another's error.
+/// The statements are all sent before the first answer is waited for, so
+/// the connection makes one round trip where running the queries in turn
+/// makes one each. The outputs come back as a tuple in the same order; the
+/// first error ends the wait, as the shared `PgRpcError`.
+pub trait Queries {
+    /// The queries' outputs, in order.
+    type Output;
+
+    /// Run the queries together, whether or not they are `READ_ONLY`.
+    ///
+    /// For reads that are not known to be (one that calls a `VOLATILE`
+    /// function which only sets a session value, say), and for writes
+    /// inside a transaction. By the time one statement has failed the
+    /// others are already sent: outside a transaction a write among them
+    /// is applied though the call reports another's error, where running
+    /// them in turn would have stopped. Nor can one use what another
+    /// returns.
+    fn exec_unchecked<Client: GenericClient>(
+        &self,
+        client: &Client,
+    ) -> impl std::future::Future<Output = Result<Self::Output, super::errors::PgRpcError>> + Send;
+}
+
 macro_rules! query_tuple {
     ($(($query:ident, $index:tt, $future:ident, $output:ident)),+) => {
-        impl<$($query),+> Query for ($($query,)+)
+        impl<$($query),+> Queries for ($($query,)+)
         where
             $($query: Query + Sync, $query::Output: Send,)+
         {
             type Output = ($($query::Output,)+);
-            type Error = super::errors::PgRpcError;
-            /// A tuple has no name of its own.
-            const NAME: &'static str = "tuple";
-            const READ_ONLY: bool = $($query::READ_ONLY)&&+;
 
-            fn exec<Client: GenericClient>(
+            fn exec_unchecked<Client: GenericClient>(
                 &self,
                 client: &Client,
-            ) -> impl std::future::Future<Output = Result<Self::Output, Self::Error>> + Send {
-                const {
-                    assert!(
-                        $($query::READ_ONLY)&&+,
-                        "queries run together as a tuple must all be READ_ONLY"
-                    )
-                };
+            ) -> impl std::future::Future<Output = Result<Self::Output, super::errors::PgRpcError>> + Send {
                 async move {
                     use std::future::Future;
                     use std::task::Poll;
@@ -346,7 +352,7 @@ macro_rules! query_tuple {
                         let mut $output = None;
                     )+
                     // Polled in order, so the statements are sent in order.
-                    std::future::poll_fn(|cx| -> Poll<Result<(), Self::Error>> {
+                    std::future::poll_fn(|cx| -> Poll<Result<(), super::errors::PgRpcError>> {
                         $(
                             if $output.is_none() {
                                 if let Poll::Ready(result) = $future.as_mut().poll(cx) {
@@ -367,6 +373,36 @@ macro_rules! query_tuple {
                     .await?;
                     Ok(($($output.expect("every query has finished"),)+))
                 }
+            }
+        }
+
+        /// A tuple of read-only queries is a query: `(a, b, c).exec(&client)`
+        /// runs them together (see [`Queries`]).
+        ///
+        /// Every query of the tuple has to be `READ_ONLY`, which is checked
+        /// when the tuple is compiled, so that a failure can leave nothing
+        /// half done. [`Queries::exec_unchecked`] runs any queries.
+        impl<$($query),+> Query for ($($query,)+)
+        where
+            $($query: Query + Sync, $query::Output: Send,)+
+        {
+            type Output = ($($query::Output,)+);
+            type Error = super::errors::PgRpcError;
+            /// A tuple has no name of its own.
+            const NAME: &'static str = "tuple";
+            const READ_ONLY: bool = $($query::READ_ONLY)&&+;
+
+            fn exec<Client: GenericClient>(
+                &self,
+                client: &Client,
+            ) -> impl std::future::Future<Output = Result<Self::Output, Self::Error>> + Send {
+                const {
+                    assert!(
+                        $($query::READ_ONLY)&&+,
+                        "queries run together as a tuple must all be READ_ONLY (or use exec_unchecked)"
+                    )
+                };
+                Queries::exec_unchecked(self, client)
             }
         }
     };
