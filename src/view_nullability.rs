@@ -3,6 +3,7 @@ use crate::builtins::{self, builtin_function_rule, builtin_name, FnRule};
 use crate::codegen::OID;
 use crate::composite_index::{CompositeIndex, ResolvedAttr};
 use crate::fn_index::FunctionIndex;
+use crate::json_shape::{JsonField, JsonNode, JsonShape, JSONB_OID, JSON_OID};
 use crate::pg_fn::PgFn;
 use crate::pg_constraint::Constraint;
 use crate::pg_rel::PgRel;
@@ -12,6 +13,7 @@ use indexmap::IndexMap;
 use pg_query::protobuf;
 use pg_query::protobuf::node::Node as N;
 use std::collections::{HashMap, HashSet};
+use std::sync::{Arc, Mutex};
 use ustr::Ustr;
 
 /// Two-level nullability for a single column.
@@ -88,18 +90,44 @@ impl ColumnSource {
 }
 
 /// What is known about one column in scope or in a result.
-#[derive(Debug, Clone, Copy)]
+#[derive(Debug, Clone)]
 struct Col {
     cn: ColumnNullability,
     /// `None` for anything computed, or a reference that did not resolve.
     source: Option<ColumnSource>,
+    /// The type of a computed value, when the expression says it (see
+    /// [`ViewNullabilityAnalyzer::expression_type`]). A value with a
+    /// `source` has the type its source declares.
+    ty: Option<OID>,
+    /// For a json / jsonb value built by the query: its shape.
+    json: Option<Arc<JsonNode>>,
+}
+
+impl Col {
+    fn new(cn: ColumnNullability, source: Option<ColumnSource>) -> Self {
+        Col { cn, source, ty: None, json: None }
+    }
 }
 
 impl From<ColumnNullability> for Col {
     fn from(cn: ColumnNullability) -> Self {
-        Col { cn, source: None }
+        Col::new(cn, None)
     }
 }
+
+const BOOL_OID: OID = 16;
+const INT8_OID: OID = 20;
+const INT2_OID: OID = 21;
+const INT4_OID: OID = 23;
+const TEXT_OID: OID = 25;
+const FLOAT4_OID: OID = 700;
+const FLOAT8_OID: OID = 701;
+const VARCHAR_OID: OID = 1043;
+const DATE_OID: OID = 1082;
+const TIMESTAMP_OID: OID = 1114;
+const TIMESTAMPTZ_OID: OID = 1184;
+const NUMERIC_OID: OID = 1700;
+const UUID_OID: OID = 2950;
 
 /// Output columns of one statement, in order. `None` when the shape could not
 /// be determined (a `*` over a relation whose columns we don't know), in which
@@ -112,6 +140,8 @@ type SelectShape = Option<Vec<(String, Col)>>;
 #[derive(Debug, Clone, Default)]
 pub struct ViewNullabilityCache {
     by_oid: HashMap<OID, ColumnMap>,
+    /// Per view, the shape of each column that is JSON the view builds.
+    json: HashMap<OID, HashMap<String, Arc<JsonNode>>>,
     /// `(schema, name)` of each cached view, for callers that hold a view's
     /// name but not its OID.
     names: HashMap<(String, String), OID>,
@@ -130,6 +160,23 @@ impl ViewNullabilityCache {
 
     pub fn get_by_oid(&self, oid: OID) -> Option<&ColumnMap> {
         self.by_oid.get(&oid)
+    }
+
+    /// Record the shapes of the JSON columns of view `oid`.
+    pub fn insert_json(&mut self, oid: OID, columns: impl IntoIterator<Item = (String, JsonNode)>) {
+        let columns: HashMap<String, Arc<JsonNode>> = columns
+            .into_iter()
+            .map(|(name, node)| (name, Arc::new(node.closed())))
+            .collect();
+        if !columns.is_empty() {
+            self.json.insert(oid, columns);
+        }
+    }
+
+    /// The shape of column `column` of view `oid`, when it is JSON the view
+    /// builds.
+    fn json_shape(&self, oid: OID, column: &str) -> Option<Arc<JsonNode>> {
+        self.json.get(&oid)?.get(column).cloned()
     }
 
     /// Look a view up by its fully qualified name.
@@ -268,12 +315,30 @@ impl ViewNullabilityCache {
                             );
 
                             // Store in cache for dependent views
+                            let mut json = analyzer.take_output_json();
+                            drop(analyzer);
+                            // A view's definition is a statement of its
+                            // own: the scalars whose type the analysis
+                            // left open are asked of Postgres, as a
+                            // query's are.
+                            let mut sites: Vec<(i32, usize)> = Vec::new();
+                            for site in json.iter().flat_map(|(_, node)| node.unresolved()) {
+                                if !sites.contains(&site) {
+                                    sites.push(site);
+                                }
+                            }
+                            let resolved =
+                                crate::query_introspector::probe_json_types(db, view_def, 0, sites);
+                            for (_, node) in &mut json {
+                                node.resolve(&|call, arg| resolved.get(&(call, arg)).copied());
+                            }
                             nullability_cache.insert(
                                 view_oids[view_key],
                                 &view_key.0,
                                 &view_key.1,
                                 nullability_map,
                             );
+                            nullability_cache.insert_json(view_oids[view_key], json);
                         }
                         Err(e) => {
                             log::warn!(
@@ -307,6 +372,11 @@ struct DerivedColumns {
     /// name, so `*` cannot be expanded from it. The default — no columns,
     /// incomplete — is a relation we know nothing about.
     complete: bool,
+    /// A whole-row reference to the relation is a row with exactly these
+    /// columns under exactly these names. Not so when a name here stands in
+    /// for one Postgres makes up (an expression without an alias), nor for
+    /// a function in FROM, whose "row" may be its scalar result.
+    row: bool,
 }
 
 impl DerivedColumns {
@@ -317,8 +387,10 @@ impl DerivedColumns {
     fn from_positional(cols: Vec<(String, Col)>) -> Self {
         let mut columns = IndexMap::new();
         let mut complete = true;
+        let mut named = true;
         for (i, (name, cn)) in cols.into_iter().enumerate() {
             let key = if name.is_empty() {
+                named = false;
                 format!("column_{}", i)
             } else {
                 name
@@ -333,7 +405,7 @@ impl DerivedColumns {
                 }
             }
         }
-        Self { columns, complete }
+        Self { columns, complete, row: complete && named }
     }
 
     /// Columns of a SELECT with a positional column alias list applied
@@ -408,6 +480,14 @@ impl TableInfo {
             | TableInfo::Derived { is_nullable, .. } => *is_nullable = true,
         }
     }
+
+    fn clear_join_nullable(&mut self) {
+        match self {
+            TableInfo::Table { is_nullable, .. }
+            | TableInfo::View { is_nullable, .. }
+            | TableInfo::Derived { is_nullable, .. } => *is_nullable = false,
+        }
+    }
 }
 
 /// The single output column a `JOIN … USING (col)` merges its two inputs
@@ -419,6 +499,8 @@ struct MergedColumn {
     /// The catalog column the merged value has the type of: set when both
     /// sides come from catalog columns of one declared type.
     source: Option<ColumnSource>,
+    /// The merged value's type, when it has no `source` (see [`Col::ty`]).
+    ty: Option<OID>,
     /// Every alias under the join that produced the column. When an enclosing
     /// outer join makes all of them nullable, the merged column is too.
     aliases: Vec<String>,
@@ -498,6 +580,9 @@ pub struct StatementAnalysis {
     /// Where each resolved `ColumnRef` in the statement reads from, keyed by
     /// the reference's `location`.
     column_refs: HashMap<i32, ColumnSource>,
+    /// What is wrong with the JSON the statement builds, such as a key
+    /// written twice.
+    pub json_problems: Vec<String>,
 }
 
 impl StatementAnalysis {
@@ -518,6 +603,8 @@ pub struct OutputColumn {
     pub nullability: ColumnNullability,
     /// Set when the column is a plain reference to a catalog column.
     pub source: Option<ColumnSource>,
+    /// Set when the column is JSON the statement builds: its shape.
+    pub json: Option<JsonNode>,
 }
 
 /// A data-modifying statement.
@@ -600,6 +687,13 @@ pub struct ViewNullabilityAnalyzer<'a> {
     /// The PL/pgSQL variables around the statement, when it is one of a
     /// function body ([`Self::with_variables`]).
     variables: Option<&'a crate::plpgsql_nullability::Variables>,
+    /// Problems met in JSON constructors, shared with the copies made for
+    /// subqueries.
+    json_problems: Arc<Mutex<Vec<String>>>,
+    /// The JSON columns of the statement [`Self::analyze_statement`] last
+    /// analyzed, by output position.
+    output_json: Vec<Option<JsonNode>>,
+    output_names: Vec<String>,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq)]
@@ -608,6 +702,51 @@ enum JoinType {
     Left,
     Right,
     Full,
+}
+
+/// A JSON array longer than this, with elements of different shapes, is not
+/// given a tuple type.
+const MAX_JSON_TUPLE: usize = 12;
+
+/// The shape of a string literal read as JSON (`'[]'`, `'{}'::jsonb`), for
+/// the literals that have one (see [`JsonNode::literal`]). `None` for
+/// anything but a string literal, with or without a cast.
+pub(crate) fn json_literal(node: &protobuf::Node) -> Option<JsonNode> {
+    match &node.node {
+        Some(N::AConst(protobuf::AConst { val: Some(protobuf::a_const::Val::Sval(s)), .. })) => {
+            Some(JsonNode::literal(&s.sval))
+        }
+        Some(N::TypeCast(cast)) => {
+            let is_json = cast.type_name.as_ref().is_some_and(|type_name| {
+                matches!(
+                    ast::names(&type_name.names).as_slice(),
+                    ["json" | "jsonb"] | ["pg_catalog", "json" | "jsonb"]
+                )
+            });
+            if is_json { json_literal(cast.arg.as_deref()?) } else { None }
+        }
+        _ => None,
+    }
+}
+
+/// A string literal without a cast: of no type until its context gives it
+/// one.
+fn is_string_literal(node: &protobuf::Node) -> bool {
+    matches!(
+        &node.node,
+        Some(N::AConst(protobuf::AConst { val: Some(protobuf::a_const::Val::Sval(_)), .. }))
+    )
+}
+
+/// `'{}'` or `ARRAY[]`, with or without a cast: an array with no elements.
+fn is_empty_array_literal(node: &protobuf::Node) -> bool {
+    match &ast::strip_cast(node).node {
+        Some(N::AConst(protobuf::AConst { val: Some(protobuf::a_const::Val::Sval(s)), .. })) => {
+            s.sval.trim() == "{}"
+        }
+        Some(N::AArrayExpr(array)) => array.elements.is_empty(),
+        _ => false,
+    }
 }
 
 /// True iff the active WHERE-derived predicate `active` is strong enough to
@@ -768,7 +907,26 @@ impl<'a> ViewNullabilityAnalyzer<'a> {
             fn_index: None,
             trigger_index: None,
             variables: None,
+            json_problems: Arc::default(),
+            output_json: Vec::new(),
+            output_names: Vec::new(),
         }
+    }
+
+    /// The JSON columns of the statement last analyzed by
+    /// [`Self::analyze_view`] or [`Self::analyze_function_body`], by name.
+    pub fn take_output_json(&mut self) -> Vec<(String, JsonNode)> {
+        std::mem::take(&mut self.output_json)
+            .into_iter()
+            .zip(std::mem::take(&mut self.output_names))
+            .filter_map(|(json, name)| Some((name, json?)))
+            .collect()
+    }
+
+    /// Like [`Self::take_output_json`], by output position.
+    pub fn take_output_json_positional(&mut self) -> Vec<Option<JsonNode>> {
+        self.output_names.clear();
+        std::mem::take(&mut self.output_json)
     }
 
     /// Whether an expression outside any query (nothing in FROM) is never
@@ -849,12 +1007,17 @@ impl<'a> ViewNullabilityAnalyzer<'a> {
                     name,
                     nullability: col.cn,
                     source: col.source,
+                    json: col.json.map(|json| (*json).clone()),
                 })
                 .collect()
         });
+        let mut json_problems = std::mem::take(&mut *self.json_problems.lock().unwrap());
+        json_problems.sort();
+        json_problems.dedup();
         Ok(StatementAnalysis {
             columns,
             column_refs,
+            json_problems,
         })
     }
 
@@ -866,6 +1029,9 @@ impl<'a> ViewNullabilityAnalyzer<'a> {
         self.outer.clear();
         self.cte_columns.clear();
         self.refs = None;
+        self.output_json.clear();
+        self.output_names.clear();
+        self.json_problems.lock().unwrap().clear();
     }
 
     /// `dml`: whether a data-modifying statement is analyzed (for its
@@ -912,6 +1078,15 @@ impl<'a> ViewNullabilityAnalyzer<'a> {
         let inferred = shape
             .filter(|cols| cols.len() == output_columns.len())
             .unwrap_or_default();
+        self.output_names = output_columns.to_vec();
+        self.output_json = output_columns
+            .iter()
+            .enumerate()
+            .map(|(i, _)| inferred.get(i).and_then(|(_, col)| col.json.as_deref().cloned()))
+            .collect();
+        for problem in std::mem::take(&mut *self.json_problems.lock().unwrap()) {
+            log::warn!("{problem}");
+        }
 
         Ok(output_columns
             .iter()
@@ -1097,7 +1272,12 @@ impl<'a> ViewNullabilityAnalyzer<'a> {
                         .map(|f| ColumnSource::function_result(f.oid)),
                     _ => None,
                 };
-                columns.push((name, Col { cn, source }));
+                let ty = match source {
+                    Some(_) => None,
+                    None => self.expression_type(val),
+                };
+                let json = self.json_node(val)?.map(Arc::new);
+                columns.push((name, Col { cn, source, ty, json }));
             }
         }
         Ok(Some(columns))
@@ -1129,6 +1309,19 @@ impl<'a> ViewNullabilityAnalyzer<'a> {
                             nullable_on_base: l.cn.nullable_on_base || r.cn.nullable_on_base,
                         },
                         source: self.common_source(l.source, r.source),
+                        // The arms' common type is theirs only when they
+                        // agree on it.
+                        ty: match (self.col_type(l), self.col_type(r)) {
+                            (Some(l), Some(r)) if l == r => Some(l),
+                            _ => None,
+                        },
+                        // A row comes from either arm.
+                        json: match (&l.json, &r.json) {
+                            (Some(l), Some(r)) => {
+                                Some(Arc::new((**l).clone().join((**r).clone())))
+                            }
+                            _ => None,
+                        },
                     },
                 )
             })
@@ -1295,6 +1488,8 @@ impl<'a> ViewNullabilityAnalyzer<'a> {
                 Col {
                     cn,
                     source: Some(ColumnSource::function_result(f.oid)),
+                    ty: None,
+                    json: f.return_json.clone().map(Arc::new),
                 },
             )]);
         }
@@ -1312,7 +1507,8 @@ impl<'a> ViewNullabilityAnalyzer<'a> {
                         }
                     };
                     let source = Some(ColumnSource::function_column(f.oid, &arg.name));
-                    (Some(arg.name.clone()), Col { cn, source })
+                    let json = arg.json.clone().map(Arc::new);
+                    (Some(arg.name.clone()), Col { cn, source, ty: None, json })
                 })
                 .collect(),
         )
@@ -1473,10 +1669,11 @@ impl<'a> ViewNullabilityAnalyzer<'a> {
                 DerivedColumns {
                     columns,
                     complete: false,
+                    row: false,
                 }
             }
         };
-        (columns, item_name)
+        (DerivedColumns { row: false, ..columns }, item_name)
     }
 
     /// Analyze a nested `SelectStmt` that cannot refer to the current query
@@ -1519,6 +1716,9 @@ impl<'a> ViewNullabilityAnalyzer<'a> {
             fn_index: self.fn_index,
             trigger_index: self.trigger_index,
             variables: self.variables,
+            json_problems: self.json_problems.clone(),
+            output_json: Vec::new(),
+            output_names: Vec::new(),
         }
     }
 
@@ -2142,17 +2342,17 @@ impl<'a> ViewNullabilityAnalyzer<'a> {
             TableInfo::Table { oid, is_nullable } => {
                 let rel = self.rel_index.get(oid)?;
                 let name = *rel.columns.iter().find(|c| c.as_str() == column)?;
-                Some(Col {
-                    cn: ColumnNullability {
+                Some(Col::new(
+                    ColumnNullability {
                         nullable_due_to_join: *is_nullable,
                         nullable_on_base: !self.is_column_not_null(scope, alias, rel, column),
                     },
-                    source: Some(ColumnSource {
+                    Some(ColumnSource {
                         rel_oid: *oid,
                         column: name,
                         of_function: false,
                     }),
-                })
+                ))
             }
             TableInfo::View {
                 oid,
@@ -2172,6 +2372,8 @@ impl<'a> ViewNullabilityAnalyzer<'a> {
                         column: Ustr::from(column),
                         of_function: false,
                     }),
+                    ty: None,
+                    json: self.view_nullability_cache.json_shape(*oid, column),
                 })
             }
             TableInfo::Derived {
@@ -2185,6 +2387,8 @@ impl<'a> ViewNullabilityAnalyzer<'a> {
                         nullable_on_base: inner.cn.nullable_on_base,
                     },
                     source: inner.source,
+                    ty: inner.ty,
+                    json: inner.json.clone(),
                 })
             }
         }
@@ -2217,6 +2421,8 @@ impl<'a> ViewNullabilityAnalyzer<'a> {
             None => Col {
                 cn: first.nullability,
                 source: first.source,
+                ty: first.ty,
+                json: None,
             },
             Some(_) => NULLABLE.into(),
         })
@@ -2246,6 +2452,8 @@ impl<'a> ViewNullabilityAnalyzer<'a> {
                             Col {
                                 cn: merged.nullability,
                                 source: merged.source,
+                                ty: merged.ty,
+                                json: None,
                             },
                         ))
                     }
@@ -2349,15 +2557,24 @@ impl<'a> ViewNullabilityAnalyzer<'a> {
     /// variable: NOT NULL when the flow analysis says so at this statement.
     fn variable_ref(&self, col_ref: &protobuf::ColumnRef) -> Option<Col> {
         let variable = self.variable_of(col_ref)?;
-        let not_null = match col_ref.fields.as_slice() {
-            [_] => variable.not_null,
+        let (not_null, ty, json) = match col_ref.fields.as_slice() {
+            [_] => (variable.not_null, variable.declared_type, variable.json.clone()),
             [_, field] => {
-                variable.not_null
-                    && string_value(field).is_some_and(|field| self.variable_field(variable, field).is_some_and(|a| a.1))
+                let field = string_value(field).and_then(|field| self.variable_field(variable, field));
+                (
+                    variable.not_null && field.is_some_and(|a| a.1),
+                    field.and_then(|a| a.0),
+                    None,
+                )
             }
-            _ => false,
+            _ => (false, None, None),
         };
-        Some(Col::from(if not_null { NOT_NULL } else { NULLABLE }))
+        Some(Col {
+            cn: if not_null { NOT_NULL } else { NULLABLE },
+            source: None,
+            ty,
+            json,
+        })
     }
 
     /// Field `field` of a record variable that is itself not NULL: its type
@@ -2759,6 +2976,14 @@ impl<'a> ViewNullabilityAnalyzer<'a> {
             side_column(right).and_then(|col| col.source),
         );
 
+        let ty = match (side_column(left), side_column(right)) {
+            (Some(l), Some(r)) if source.is_none() => match (self.col_type(&l), self.col_type(&r)) {
+                (Some(l), Some(r)) if l == r => Some(l),
+                _ => None,
+            },
+            _ => None,
+        };
+
         // This join's column replaces the same-named merged column of any
         // join nested inside it.
         let aliases: Vec<String> = left.iter().chain(right).cloned().collect();
@@ -2771,6 +2996,7 @@ impl<'a> ViewNullabilityAnalyzer<'a> {
             name: column.to_string(),
             nullability: best.unwrap_or(NULLABLE),
             source,
+            ty,
             aliases,
             hidden: false,
         });
@@ -2842,6 +3068,10 @@ impl<'a> ViewNullabilityAnalyzer<'a> {
                             Some(rexpr) => self.is_operand_nullable(rexpr),
                             None => Ok(true),
                         }
+                    }
+                    // Reading a key of an object the query builds.
+                    Some(op @ ("->" | "->>")) => {
+                        Ok(self.json_access_nullable(aexpr, op == "->>")?.unwrap_or(true))
                     }
                     _ => {
                         log::trace!("Unknown operator in AExpr: {:?}", aexpr.name);
@@ -3051,6 +3281,866 @@ impl<'a> ViewNullabilityAnalyzer<'a> {
             };
         }
         Some(current)
+    }
+
+    // -----------------------------------------------------------------
+    // Types of expressions
+    // -----------------------------------------------------------------
+
+    /// The type of a column in scope: the one its expression has, or the
+    /// declared type of the catalog column or function result it is.
+    fn col_type(&self, col: &Col) -> Option<OID> {
+        col.ty.or_else(|| self.source_type(col.source?))
+    }
+
+    /// The type of an expression, where its syntax and the catalog settle
+    /// it without redoing Postgres's type resolution: a column, a cast, a
+    /// literal, a call of a user function, the builtins whose result type
+    /// does not depend on their arguments, and `coalesce` / `CASE` over
+    /// values of one type. `None` for everything else — operators above
+    /// all, whose result depends on implicit casts.
+    ///
+    /// Used for the scalars inside JSON a query builds, so a wrong answer
+    /// would be a wrong field type: every rule here is one Postgres follows
+    /// without exception. Where the query is at hand, what this leaves out
+    /// is asked of Postgres instead.
+    fn expression_type(&self, expr: &protobuf::Node) -> Option<OID> {
+        use protobuf::{AExprKind, SqlValueFunctionOp, SubLinkType};
+        let catalog = self.composite_index?;
+        match expr.node.as_ref()? {
+            N::ColumnRef(col_ref) => self.col_type(&self.resolve_column_ref(col_ref)?),
+            N::AIndirection(ind) => {
+                let base = self.expression_type(ind.arg.as_deref()?)?;
+                self.walk_attribute_chain(base, &ind.indirection).map(|a| a.type_oid)
+            }
+            N::TypeCast(cast) => {
+                catalog.resolve_type_name(cast.type_name.as_ref()?, self.rel_index.search_path())
+            }
+            N::CollateClause(collate) => self.expression_type(collate.arg.as_deref()?),
+            N::AConst(constant) => match constant.val.as_ref()? {
+                _ if constant.isnull => None,
+                protobuf::a_const::Val::Sval(_) => Some(TEXT_OID),
+                protobuf::a_const::Val::Boolval(_) => Some(BOOL_OID),
+                protobuf::a_const::Val::Ival(_) => Some(INT4_OID),
+                // Too large for int4: int8 if it fits, numeric otherwise,
+                // as for anything with a decimal point or an exponent.
+                protobuf::a_const::Val::Fval(f) => Some(match f.fval.parse::<i64>() {
+                    Ok(_) => INT8_OID,
+                    Err(_) => NUMERIC_OID,
+                }),
+                _ => None,
+            },
+            N::NullTest(_) | N::BooleanTest(_) | N::BoolExpr(_) => Some(BOOL_OID),
+            N::AExpr(aexpr) => match aexpr.kind() {
+                AExprKind::AexprOp => match aexpr.name.as_slice() {
+                    [name] => match string_value(name)? {
+                        "=" | "<>" | "!=" | "<" | ">" | "<=" | ">=" => Some(BOOL_OID),
+                        // Arithmetic on two numbers of one type, or on
+                        // two integers, has an operator for exactly those
+                        // types, which Postgres takes before looking at
+                        // any cast: the result is the (wider) type.
+                        op @ ("+" | "-" | "*" | "/" | "%") => {
+                            let left = self.operand_type(aexpr.lexpr.as_deref()?)?;
+                            let right = self.operand_type(aexpr.rexpr.as_deref()?)?;
+                            let rank = |ty: OID| [INT2_OID, INT4_OID, INT8_OID].iter().position(|t| *t == ty);
+                            match (rank(left), rank(right)) {
+                                (Some(l), Some(r)) => Some(if l >= r { left } else { right }),
+                                (None, None) if left == right => match left {
+                                    NUMERIC_OID => Some(NUMERIC_OID),
+                                    FLOAT4_OID | FLOAT8_OID if op != "%" => Some(left),
+                                    _ => None,
+                                },
+                                _ => None,
+                            }
+                        }
+                        // Text joined to text, either side possibly an
+                        // untyped literal: every operator that could apply
+                        // returns text.
+                        "||" => {
+                            let (left, right) = (aexpr.lexpr.as_deref()?, aexpr.rexpr.as_deref()?);
+                            let is_text = |node: &protobuf::Node| {
+                                matches!(self.operand_type(node), Some(TEXT_OID | VARCHAR_OID))
+                            };
+                            let fits = |node: &protobuf::Node| is_text(node) || is_string_literal(node);
+                            ((is_text(left) || is_text(right)) && fits(left) && fits(right)).then_some(TEXT_OID)
+                        }
+                        // Text out of JSON. Other types may define the
+                        // operator, so the left side must be JSON.
+                        "->>" => {
+                            let left = aexpr.lexpr.as_deref()?;
+                            let is_json = self.json_node(left).ok().flatten().is_some()
+                                || matches!(self.expression_type(left), Some(JSON_OID | JSONB_OID));
+                            is_json.then_some(TEXT_OID)
+                        }
+                        _ => None,
+                    },
+                    _ => None,
+                },
+                AExprKind::AexprDistinct
+                | AExprKind::AexprNotDistinct
+                | AExprKind::AexprIn
+                | AExprKind::AexprLike
+                | AExprKind::AexprIlike
+                | AExprKind::AexprBetween
+                | AExprKind::AexprNotBetween
+                | AExprKind::AexprBetweenSym
+                | AExprKind::AexprNotBetweenSym => Some(BOOL_OID),
+                _ => None,
+            },
+            N::CoalesceExpr(coalesce) => self.common_type(coalesce.args.iter()),
+            N::MinMaxExpr(min_max) => self.common_type(min_max.args.iter()),
+            N::CaseExpr(case) => {
+                let results = case.args.iter().filter_map(|when| match &when.node {
+                    Some(N::CaseWhen(when)) => when.result.as_deref(),
+                    _ => None,
+                });
+                // Every WHEN must have been read as one.
+                if results.clone().count() != case.args.len() {
+                    return None;
+                }
+                self.common_type(results.chain(case.defresult.as_deref()))
+            }
+            N::SqlvalueFunction(svf) => match svf.op() {
+                SqlValueFunctionOp::SvfopCurrentTimestamp
+                | SqlValueFunctionOp::SvfopCurrentTimestampN => Some(TIMESTAMPTZ_OID),
+                SqlValueFunctionOp::SvfopLocaltimestamp
+                | SqlValueFunctionOp::SvfopLocaltimestampN => Some(TIMESTAMP_OID),
+                SqlValueFunctionOp::SvfopCurrentDate => Some(DATE_OID),
+                _ => None,
+            },
+            N::SubLink(sub_link) => match sub_link.sub_link_type() {
+                SubLinkType::ExistsSublink | SubLinkType::AnySublink | SubLinkType::AllSublink => {
+                    Some(BOOL_OID)
+                }
+                SubLinkType::ExprSublink => self.sublink_column(sub_link).and_then(|col| self.col_type(&col)),
+                SubLinkType::ArraySublink => {
+                    let element = self.sublink_column(sub_link).and_then(|col| self.col_type(&col))?;
+                    catalog.array_of(element)
+                }
+                _ => None,
+            },
+            N::AArrayExpr(array) => {
+                if array.elements.is_empty() {
+                    return None;
+                }
+                catalog.array_of(self.common_type(array.elements.iter())?)
+            }
+            N::FuncCall(func) => self.call_type(func),
+            _ => None,
+        }
+    }
+
+    /// The type an operator sees its operand as: the expression's, under
+    /// any domain. `None` for an untyped literal (`'1'`, `NULL`), whose type
+    /// the operator chosen decides.
+    fn operand_type(&self, expr: &protobuf::Node) -> Option<OID> {
+        if is_string_literal(expr) {
+            return None;
+        }
+        Some(self.composite_index?.base_type(self.expression_type(expr)?))
+    }
+
+    /// The one output column of a subquery written in an expression.
+    fn sublink_column(&self, sub_link: &protobuf::SubLink) -> Option<Col> {
+        let Some(N::SelectStmt(select)) = sub_link.subselect.as_ref().and_then(|n| n.node.as_ref()) else {
+            return None;
+        };
+        let mut subquery = self.fork_for_sublink();
+        match subquery.analyze_select_stmt(select).ok()??.as_slice() {
+            [(_, col)] => Some(col.clone()),
+            _ => None,
+        }
+    }
+
+    /// The type `coalesce`, `CASE`, `greatest` / `least` or an array
+    /// constructor gives values of these types: theirs, when the ones that
+    /// have a type all have the same. An untyped literal takes that type
+    /// (the result is then the type under any domain); a `NULL` takes any.
+    /// Different types have a common one by Postgres's cast rules, which are
+    /// not followed here.
+    fn common_type<'n>(&self, args: impl Iterator<Item = &'n protobuf::Node>) -> Option<OID> {
+        let catalog = self.composite_index?;
+        let mut found: Option<OID> = None;
+        let mut string_literal = false;
+        let mut int_literal = false;
+        let mut null_literal = false;
+        for arg in args {
+            match arg.node.as_ref()? {
+                N::AConst(constant) if constant.isnull => {
+                    null_literal = true;
+                    continue;
+                }
+                N::AConst(protobuf::AConst { val: Some(protobuf::a_const::Val::Sval(_)), .. }) => {
+                    string_literal = true;
+                    continue;
+                }
+                N::AConst(protobuf::AConst { val: Some(protobuf::a_const::Val::Ival(_)), .. }) => {
+                    int_literal = true;
+                    continue;
+                }
+                _ => {}
+            }
+            let ty = self.expression_type(arg)?;
+            match found {
+                None => found = Some(ty),
+                Some(prev) if prev == ty => {}
+                Some(_) => return None,
+            }
+        }
+        match found {
+            Some(ty) if string_literal || int_literal => {
+                let base = catalog.base_type(ty);
+                // An integer literal is an int4, which only these absorb.
+                if int_literal
+                    && !matches!(base, INT4_OID | INT8_OID | NUMERIC_OID | FLOAT4_OID | FLOAT8_OID)
+                {
+                    return None;
+                }
+                Some(base)
+            }
+            // An untyped NULL, like any untyped literal, has the inputs
+            // resolved under their domains.
+            Some(ty) if null_literal => Some(catalog.base_type(ty)),
+            Some(ty) => Some(ty),
+            None if string_literal && !int_literal => Some(TEXT_OID),
+            None if int_literal && !string_literal => Some(INT4_OID),
+            None => None,
+        }
+    }
+
+    /// The type a function call returns: what a user function is declared
+    /// to return, or for a builtin whose every overload agrees, that.
+    fn call_type(&self, func: &protobuf::FuncCall) -> Option<OID> {
+        let catalog = self.composite_index?;
+        if let Some(f) = self.user_function(func) {
+            if f.is_procedure || f.returns_set || !f.out_args.is_empty() {
+                return None;
+            }
+            return (!catalog.is_pseudo_type(f.return_type_oid)).then_some(f.return_type_oid);
+        }
+        let name = builtin_name(&func.funcname)?;
+        // The type of the first argument with its domains removed, as a
+        // polymorphic or overloaded builtin sees it.
+        let first = || {
+            let ty = catalog.base_type(self.expression_type(func.args.first()?)?);
+            Some(if ty == VARCHAR_OID { TEXT_OID } else { ty })
+        };
+        match name {
+            "count" | "row_number" | "rank" | "dense_rank" => Some(INT8_OID),
+            "now" | "clock_timestamp" | "statement_timestamp" | "transaction_timestamp" => {
+                Some(TIMESTAMPTZ_OID)
+            }
+            "gen_random_uuid" => Some(UUID_OID),
+            // With bounds it returns their type.
+            "random" => func.args.is_empty().then_some(FLOAT8_OID),
+            "concat" | "concat_ws" | "format" | "to_char" | "initcap" | "md5" | "split_part"
+            | "regexp_replace" | "replace" | "translate" | "lpad" | "rpad" | "left" | "right"
+            | "quote_literal" | "quote_ident" | "quote_nullable" | "jsonb_typeof"
+            | "json_typeof" | "jsonb_pretty" => Some(TEXT_OID),
+            "char_length" | "character_length" | "strpos" | "array_length" | "cardinality"
+            | "jsonb_array_length" | "json_array_length" => Some(INT4_OID),
+            // Of a geometric type it is a float8.
+            "length" => (first()? == TEXT_OID).then_some(INT4_OID),
+            "bool_and" | "bool_or" | "every" | "starts_with" => Some(BOOL_OID),
+            // Text functions that have other overloads (bytea, ranges).
+            "upper" | "lower" | "btrim" | "ltrim" | "rtrim" | "substr" | "substring" | "reverse"
+            | "repeat" | "string_agg" => (first()? == TEXT_OID).then_some(TEXT_OID),
+            "min" | "max" => first(),
+            "sum" => match first()? {
+                INT2_OID | INT4_OID => Some(INT8_OID),
+                INT8_OID | NUMERIC_OID => Some(NUMERIC_OID),
+                FLOAT4_OID => Some(FLOAT4_OID),
+                FLOAT8_OID => Some(FLOAT8_OID),
+                _ => None,
+            },
+            "avg" => match first()? {
+                INT2_OID | INT4_OID | INT8_OID | NUMERIC_OID => Some(NUMERIC_OID),
+                FLOAT4_OID | FLOAT8_OID => Some(FLOAT8_OID),
+                _ => None,
+            },
+            "array_agg" => catalog.array_of(first()?),
+            "to_jsonb" | "jsonb_build_object" | "jsonb_build_array" | "jsonb_agg"
+            | "jsonb_agg_strict" | "jsonb_object_agg" | "jsonb_strip_nulls" | "jsonb_set"
+            | "jsonb_insert" | "jsonb_object" => Some(JSONB_OID),
+            "to_json" | "json_build_object" | "json_build_array" | "json_agg" | "json_agg_strict"
+            | "json_object_agg" | "json_strip_nulls" | "row_to_json" | "array_to_json"
+            | "json_object" => Some(JSON_OID),
+            _ => None,
+        }
+    }
+
+    // -----------------------------------------------------------------
+    // JSON shapes
+    // -----------------------------------------------------------------
+
+    /// Whether `oid` is json / jsonb or a domain over one: a value of it is
+    /// written into JSON as the JSON it holds, whatever that is.
+    fn is_json_type(&self, oid: OID) -> bool {
+        let base = self.composite_index.map_or(oid, |catalog| catalog.base_type(oid));
+        matches!(base, JSON_OID | JSONB_OID)
+    }
+
+    fn json_problem(&self, problem: String) {
+        self.json_problems.lock().unwrap().push(problem);
+    }
+
+    /// The shape of `expr`, when it is JSON the query builds and the way it
+    /// is built is one of those described here: the constructors and
+    /// aggregates, `to_jsonb`, `jsonb_strip_nulls`, `->`, `||`, `-`, and
+    /// `coalesce`, `CASE`, casts between `json` and `jsonb`, scalar
+    /// subqueries and column references over those. The shape is that of
+    /// the value when it is not SQL NULL; whether it can be is the business
+    /// of [`Self::is_expression_nullable`].
+    ///
+    /// `None`: not JSON, or JSON from somewhere else (a stored column, a
+    /// parameter, a function this does not know), about which nothing is
+    /// claimed.
+    fn json_node(&self, expr: &protobuf::Node) -> anyhow::Result<Option<JsonNode>> {
+        let Some(node) = &expr.node else {
+            return Ok(None);
+        };
+        Ok(match node {
+            N::FuncCall(func) => self.json_call(func)?,
+            N::CoalesceExpr(coalesce) => self.json_join(coalesce.args.iter())?,
+            N::CaseExpr(case) => {
+                let mut results = Vec::with_capacity(case.args.len() + 1);
+                for when in &case.args {
+                    match &when.node {
+                        Some(N::CaseWhen(when)) => results.extend(when.result.as_deref()),
+                        _ => return Ok(None),
+                    }
+                }
+                results.extend(case.defresult.as_deref());
+                self.json_join(results.into_iter())?
+            }
+            N::TypeCast(cast) => {
+                let to_json = cast.type_name.as_ref().is_some_and(|type_name| {
+                    type_name.array_bounds.is_empty()
+                        && matches!(
+                            ast::names(&type_name.names).as_slice(),
+                            ["json" | "jsonb"] | ["pg_catalog", "json" | "jsonb"]
+                        )
+                });
+                match cast.arg.as_deref() {
+                    // A literal on its own is a placeholder, not a shape:
+                    // it counts where it is an alternative to one (see
+                    // `json_join`).
+                    Some(arg) if to_json && json_literal(arg).is_none() => self.json_node(arg)?,
+                    _ => None,
+                }
+            }
+            N::SubLink(sub_link)
+                if sub_link.sub_link_type() == protobuf::SubLinkType::ExprSublink =>
+            {
+                self.sublink_column(sub_link)
+                    .and_then(|col| col.json)
+                    .map(|json| (*json).clone())
+            }
+            N::ColumnRef(col_ref) => self
+                .resolve_column_ref(col_ref)
+                .and_then(|col| col.json)
+                .map(|json| (*json).clone()),
+            N::AExpr(aexpr) if aexpr.kind() == protobuf::AExprKind::AexprOp => {
+                self.json_operator(aexpr)?
+            }
+            _ => None,
+        })
+    }
+
+    /// The shape of a value that is one of `arms` (see [`JsonNode::join`]).
+    /// A `NULL` arm adds nothing; a string literal among JSON values is a
+    /// JSON literal. `None` unless every other arm has a shape.
+    fn json_join<'n>(
+        &self,
+        arms: impl Iterator<Item = &'n protobuf::Node>,
+    ) -> anyhow::Result<Option<JsonNode>> {
+        let mut joined: Option<JsonNode> = None;
+        let mut described = false;
+        for arm in arms {
+            if matches!(&arm.node, Some(N::AConst(constant)) if constant.isnull) {
+                continue;
+            }
+            let node = match json_literal(arm) {
+                Some(literal) => literal,
+                None => {
+                    let Some(node) = self.json_node(arm)? else {
+                        return Ok(None);
+                    };
+                    described = true;
+                    node
+                }
+            };
+            joined = Some(match joined {
+                Some(prev) => prev.join(node),
+                None => node,
+            });
+        }
+        // Literals alone are not known to be JSON at all.
+        Ok(joined.filter(|_| described))
+    }
+
+    /// This analyzer for the rows that pass `filter`, an aggregate's
+    /// `FILTER (WHERE …)`: what the filter proves of a row holds for the
+    /// values aggregated. A test only a column that is not NULL passes
+    /// (`p.id IS NOT NULL`, `p.kind = 'x'`) also proves the row of `p` is
+    /// there, so for these rows an outer join has not left `p` out — unlike
+    /// in WHERE, where the same test says nothing of the rows grouped.
+    fn filtered(&self, filter: &protobuf::Node) -> Self {
+        let mut rows = Self {
+            rel_index: self.rel_index,
+            scope: self.scope.clone(),
+            outer: self.outer.clone(),
+            refs: None,
+            view_nullability_cache: self.view_nullability_cache,
+            cte_columns: self.cte_columns.clone(),
+            relation_facts_cache: HashMap::new(),
+            composite_index: self.composite_index,
+            fn_index: self.fn_index,
+            trigger_index: self.trigger_index,
+            variables: self.variables,
+            json_problems: self.json_problems.clone(),
+            output_json: Vec::new(),
+            output_names: Vec::new(),
+        };
+        let is_builtin = |func: &protobuf::FuncCall| self.user_function(func).is_none();
+        for scoped in crate::where_predicates::extract_predicates(filter, &is_builtin) {
+            use crate::parse_check_facts::Predicate;
+            let (Predicate::Eq { column, .. } | Predicate::IsNotNull { column }) = &scoped.predicate;
+            let alias = match &scoped.qualifier {
+                Some(qualifier) => qualifier.clone(),
+                None if self.merged_column(&self.scope, column).is_some() => continue,
+                None => match self.column_owners(&self.scope, column) {
+                    (1, Some((alias, _))) => alias.to_string(),
+                    _ => continue,
+                },
+            };
+            // The column must be one of that relation, or the test is not
+            // about its row.
+            let known = self
+                .scope
+                .aliases
+                .get(&alias)
+                .and_then(|info| self.table_columns(&self.scope, &alias, info))
+                .is_some_and(|columns| columns.iter().any(|(name, _)| name == column));
+            if known {
+                if let Some(info) = rows.scope.aliases.get_mut(&alias) {
+                    info.clear_join_nullable();
+                }
+            }
+        }
+        rows.refine_from_where(filter, &|_, _| false);
+        rows
+    }
+
+    /// The shape of what a JSON-building function call returns.
+    fn json_call(&self, func: &protobuf::FuncCall) -> anyhow::Result<Option<JsonNode>> {
+        if let Some(f) = self.user_function(func) {
+            if f.is_procedure {
+                return Ok(None);
+            }
+            // Of a set-returning function, the shape of each value.
+            return Ok(f.return_json.clone());
+        }
+        let Some(name) = builtin_name(&func.funcname) else {
+            return Ok(None);
+        };
+        let site = |arg: usize| Some((func.location, arg));
+        let any = Ok(Some(JsonNode::any()));
+        // An aggregate's arguments are only read for the rows its FILTER
+        // lets through.
+        let filtered = func.agg_filter.as_deref().map(|filter| self.filtered(filter));
+        let rows = filtered.as_ref().unwrap_or(self);
+        match name {
+            "jsonb_build_object" | "json_build_object" => {
+                if func.func_variadic || !func.args.len().is_multiple_of(2) {
+                    return any;
+                }
+                let mut fields: Vec<JsonField> = Vec::with_capacity(func.args.len() / 2);
+                for (i, pair) in func.args.chunks(2).enumerate() {
+                    // A key that is computed could be anything.
+                    let Some(key) = ast::string_literal(&pair[0]) else {
+                        return any;
+                    };
+                    if fields.iter().any(|f| f.key == key) {
+                        self.json_problem(format!(
+                            "{name}: the key '{key}' is written twice; only one of the values \
+                             can be read, so the object is not given a type"
+                        ));
+                        return any;
+                    }
+                    let value = self.json_element(&pair[1], site(2 * i + 1))?;
+                    fields.push(JsonField { key, value, optional: false });
+                }
+                Ok(Some(JsonNode::of(JsonShape::Object(fields))))
+            }
+            "jsonb_build_array" | "json_build_array" => {
+                if func.func_variadic {
+                    return any;
+                }
+                let items = func
+                    .args
+                    .iter()
+                    .enumerate()
+                    .map(|(i, arg)| self.json_element(arg, site(i)))
+                    .collect::<anyhow::Result<Vec<_>>>()?;
+                let shape = match items.as_slice() {
+                    [] => JsonShape::Array(Box::new(JsonNode::of(JsonShape::Never))),
+                    [first, rest @ ..] if rest.iter().all(|item| item == first) => {
+                        JsonShape::Array(Box::new(first.clone()))
+                    }
+                    _ if items.len() <= MAX_JSON_TUPLE => JsonShape::Tuple(items),
+                    _ => JsonShape::Any,
+                };
+                Ok(Some(JsonNode::of(shape)))
+            }
+            "jsonb_agg" | "json_agg" | "jsonb_agg_strict" | "json_agg_strict" => {
+                let [arg] = func.args.as_slice() else {
+                    return any;
+                };
+                // The strict forms skip an input that is SQL NULL. One that
+                // is the JSON `null` is an element like any other.
+                let element = if name.ends_with("_strict") {
+                    rows.json_value(arg, site(0))?
+                } else {
+                    rows.json_element(arg, site(0))?
+                };
+                Ok(Some(JsonNode::of(JsonShape::Array(Box::new(element)))))
+            }
+            "jsonb_object_agg" | "json_object_agg" | "jsonb_object_agg_strict"
+            | "json_object_agg_strict" | "jsonb_object_agg_unique" | "json_object_agg_unique"
+            | "jsonb_object_agg_unique_strict" | "json_object_agg_unique_strict" => {
+                let [_, value] = func.args.as_slice() else {
+                    return any;
+                };
+                let mut value = rows.json_element(value, site(1))?;
+                if name.ends_with("_strict") {
+                    value.nullable = false;
+                }
+                Ok(Some(JsonNode::of(JsonShape::Map(Box::new(value)))))
+            }
+            "to_jsonb" | "to_json" | "row_to_json" | "array_to_json" => match func.args.first() {
+                Some(arg) if !func.func_variadic => Ok(Some(self.json_value(arg, site(0))?)),
+                _ => any,
+            },
+            "jsonb_strip_nulls" | "json_strip_nulls" => match func.args.as_slice() {
+                [arg] => Ok(self.json_node(arg)?.map(JsonNode::strip_nulls)),
+                // With `strip_in_arrays`.
+                _ => Ok(None),
+            },
+            _ => Ok(None),
+        }
+    }
+
+    /// The JSON `to_jsonb(expr)` writes when `expr` is not NULL: `expr`
+    /// itself when it is JSON, an object for a row, and for anything else a
+    /// scalar of its type. `site` is where `expr` stands as a call argument,
+    /// for a scalar whose type is not known here.
+    fn json_value(&self, expr: &protobuf::Node, site: Option<(i32, usize)>) -> anyhow::Result<JsonNode> {
+        if let Some(node) = self.json_node(expr)? {
+            return Ok(node);
+        }
+        if let Some(row) = self.json_row(expr)? {
+            return Ok(row);
+        }
+        if let Some(array) = self.json_of_built_array(expr)? {
+            return Ok(array);
+        }
+        Ok(JsonNode::of(match (self.expression_type(expr), site) {
+            (Some(oid), _) if self.is_json_type(oid) => JsonShape::Any,
+            (Some(oid), _) => JsonShape::Scalar(oid),
+            (None, Some((call, arg))) if call >= 0 => JsonShape::Unresolved { call, arg },
+            (None, _) => JsonShape::Any,
+        }))
+    }
+
+    /// The JSON array written for a SQL array the query builds out of values
+    /// that can be NULL: `array_agg(x)`, `ARRAY[x, NULL]`, `ARRAY(SELECT x …)`
+    /// and `coalesce` over those. Its `null` elements are part of its shape,
+    /// which the array's type alone (read as a `Vec` of the element type)
+    /// does not say. `None` for any other expression, and for an array
+    /// built of values that are never NULL, which its type describes.
+    fn json_of_built_array(&self, expr: &protobuf::Node) -> anyhow::Result<Option<JsonNode>> {
+        let array = |element: JsonNode| Some(JsonNode::of(JsonShape::Array(Box::new(element))));
+        Ok(match &expr.node {
+            Some(N::FuncCall(func))
+                if builtin_name(&func.funcname) == Some("array_agg")
+                    && self.user_function(func).is_none()
+                    && func.args.len() == 1
+                    && !func.func_variadic =>
+            {
+                let filtered = func.agg_filter.as_deref().map(|filter| self.filtered(filter));
+                let rows = filtered.as_ref().unwrap_or(self);
+                let arg = &func.args[0];
+                if !rows.is_expression_nullable(arg)? {
+                    return Ok(None);
+                }
+                array(rows.json_element(arg, Some((func.location, 0)))?)
+            }
+            Some(N::AArrayExpr(literal)) => {
+                let mut element = JsonNode::of(JsonShape::Never);
+                for item in &literal.elements {
+                    if matches!(&item.node, Some(N::AConst(constant)) if constant.isnull) {
+                        element.nullable = true;
+                        continue;
+                    }
+                    element = element.join(self.json_element(item, None)?);
+                }
+                if !element.nullable {
+                    return Ok(None);
+                }
+                array(element)
+            }
+            Some(N::SubLink(sub_link))
+                if sub_link.sub_link_type() == protobuf::SubLinkType::ArraySublink =>
+            {
+                match self.sublink_column(sub_link) {
+                    Some(col) if col.cn.is_nullable() => {
+                        array(JsonNode { shape: self.json_of_col(&col), nullable: true })
+                    }
+                    _ => None,
+                }
+            }
+            Some(N::CoalesceExpr(coalesce)) => {
+                let mut joined: Option<JsonNode> = None;
+                let mut other = false;
+                for arg in &coalesce.args {
+                    match self.json_of_built_array(arg)? {
+                        Some(built) => {
+                            joined = Some(match joined {
+                                Some(prev) => prev.join(built),
+                                None => built,
+                            })
+                        }
+                        None if is_empty_array_literal(arg) => {}
+                        None => other = true,
+                    }
+                }
+                // Next to an array described only by its type, the
+                // elements are of that type or `null`: not followed.
+                match joined {
+                    Some(_) if other => Some(JsonNode::any()),
+                    joined => joined,
+                }
+            }
+            // A cast gives the elements another type.
+            Some(N::TypeCast(cast)) => match cast.arg.as_deref() {
+                Some(arg) if self.json_of_built_array(arg)?.is_some() => Some(JsonNode::any()),
+                _ => None,
+            },
+            _ => None,
+        })
+    }
+
+    /// The shape of the JSON written for a column's value when it is not
+    /// NULL: what the query built it as, or a scalar of its type.
+    fn json_of_col(&self, col: &Col) -> JsonShape {
+        match (&col.json, self.col_type(col)) {
+            (Some(json), _) => json.shape.clone(),
+            (None, None) => JsonShape::Any,
+            (None, Some(oid)) if self.is_json_type(oid) => JsonShape::Any,
+            (None, Some(oid)) => JsonShape::Scalar(oid),
+        }
+    }
+
+    /// [`Self::json_value`] for a value put into a container, where a SQL
+    /// NULL is written as `null`.
+    fn json_element(&self, expr: &protobuf::Node, site: Option<(i32, usize)>) -> anyhow::Result<JsonNode> {
+        let mut node = self.json_value(expr, site)?;
+        node.nullable = node.nullable || self.is_expression_nullable(expr)?;
+        Ok(node)
+    }
+
+    /// The object `to_jsonb` writes for a row: a whole-row reference (`t`,
+    /// `t.*`) whose columns are all known, or `ROW(a, b)`, whose keys are
+    /// `f1`, `f2`, ….
+    fn json_row(&self, expr: &protobuf::Node) -> anyhow::Result<Option<JsonNode>> {
+        match &expr.node {
+            Some(N::ColumnRef(col_ref)) => {
+                let Some(columns) = self.whole_row_columns(col_ref) else {
+                    return Ok(None);
+                };
+                let fields = columns
+                    .into_iter()
+                    .map(|(key, col)| JsonField {
+                        key,
+                        value: JsonNode {
+                            shape: self.json_of_col(&col),
+                            nullable: col.cn.is_nullable()
+                                || col.json.as_ref().is_some_and(|json| json.nullable),
+                        },
+                        optional: false,
+                    })
+                    .collect();
+                Ok(Some(JsonNode::of(JsonShape::Object(fields))))
+            }
+            Some(N::RowExpr(row)) => {
+                // `ROW(t.*)` is the columns of `t`, a field each, not one
+                // field holding the row.
+                let expands = row.args.iter().any(|arg| {
+                    matches!(&arg.node, Some(N::ColumnRef(col_ref))
+                        if matches!(col_ref.fields.last().and_then(|f| f.node.as_ref()), Some(N::AStar(_))))
+                });
+                if expands {
+                    return Ok(None);
+                }
+                let fields = row
+                    .args
+                    .iter()
+                    .enumerate()
+                    .map(|(i, arg)| {
+                        Ok(JsonField {
+                            key: format!("f{}", i + 1),
+                            value: self.json_element(arg, None)?,
+                            optional: false,
+                        })
+                    })
+                    .collect::<anyhow::Result<Vec<_>>>()?;
+                Ok(Some(JsonNode::of(JsonShape::Object(fields))))
+            }
+            _ => Ok(None),
+        }
+    }
+
+    /// The columns of the relation a whole-row reference (`t`, `t.*`) means,
+    /// as they are in a row that is there: an outer join that can leave the
+    /// row out makes the reference NULL, not its columns. `None` when the
+    /// reference is not provably a whole row of a relation whose columns
+    /// are all known.
+    fn whole_row_columns(&self, col_ref: &protobuf::ColumnRef) -> Option<Vec<(String, Col)>> {
+        let (alias, unqualified) = match col_ref.fields.as_slice() {
+            [name] => (string_value(name)?, true),
+            [table, star] if matches!(star.node, Some(N::AStar(_))) => (string_value(table)?, false),
+            _ => return None,
+        };
+        for scope in std::iter::once(&self.scope).chain(self.outer.iter().rev()) {
+            if scope.opaque {
+                return None;
+            }
+            if unqualified {
+                // A column of that name is the column.
+                if self.merged_column(scope, alias).is_some()
+                    || self.column_owners(scope, alias).0 > 0
+                    || !scope.aliases.values().all(|info| self.columns_known(info))
+                {
+                    return None;
+                }
+            }
+            if let Some(info) = scope.aliases.get(alias) {
+                if matches!(info, TableInfo::Derived { columns, .. } if !columns.row) {
+                    return None;
+                }
+                let mut present = info.clone();
+                present.clear_join_nullable();
+                return self.table_columns(scope, alias, &present);
+            }
+            if scope.join_aliases.contains(alias) {
+                return None;
+            }
+        }
+        None
+    }
+
+    /// The object field `->` or `->>` reads with a literal key: the shape of
+    /// its left side when that is an object with known keys, and the field
+    /// (`None`: the object has no such key).
+    fn json_field_access(
+        &self,
+        aexpr: &protobuf::AExpr,
+    ) -> anyhow::Result<Option<(JsonNode, Option<JsonField>)>> {
+        let (Some(left), Some(right)) = (aexpr.lexpr.as_deref(), aexpr.rexpr.as_deref()) else {
+            return Ok(None);
+        };
+        // `-> 0` is an array index; only a string is a key.
+        let Some(N::AConst(protobuf::AConst { val: Some(protobuf::a_const::Val::Sval(key)), .. })) =
+            &right.node
+        else {
+            return Ok(None);
+        };
+        let Some(object) = self.json_node(left)? else {
+            return Ok(None);
+        };
+        let field = match object.field(&key.sval) {
+            Some(field) => field.cloned(),
+            None => return Ok(None),
+        };
+        Ok(Some((object, field)))
+    }
+
+    /// Whether `left -> 'key'` (`text`: `left ->> 'key'`) can be NULL, when
+    /// `left` is an object the query builds: it is when the object can be
+    /// NULL or `null`, when the key can be missing, and for `->>` when the
+    /// value can be `null`. `None` when the shape of `left` is not known.
+    fn json_access_nullable(&self, aexpr: &protobuf::AExpr, text: bool) -> anyhow::Result<Option<bool>> {
+        let Some((object, field)) = self.json_field_access(aexpr)? else {
+            return Ok(None);
+        };
+        let Some(field) = field else {
+            return Ok(Some(true));
+        };
+        let left_nullable = match aexpr.lexpr.as_deref() {
+            Some(left) => self.is_expression_nullable(left)?,
+            None => true,
+        };
+        Ok(Some(
+            left_nullable
+                || object.nullable
+                || field.optional
+                || (text && (field.value.nullable || field.value.may_be_json_null())),
+        ))
+    }
+
+    /// The shape of a JSON operator's result: `->` into an object or array
+    /// the query builds, `||` of two, `-` of a key.
+    fn json_operator(&self, aexpr: &protobuf::AExpr) -> anyhow::Result<Option<JsonNode>> {
+        let op = match aexpr.name.as_slice() {
+            [name] => string_value(name),
+            _ => None,
+        };
+        let (Some(left), Some(right)) = (aexpr.lexpr.as_deref(), aexpr.rexpr.as_deref()) else {
+            return Ok(None);
+        };
+        match op {
+            Some("->") => {
+                if let Some((_, field)) = self.json_field_access(aexpr)? {
+                    // Without the key the result is always NULL.
+                    return Ok(field.map(|f| f.value));
+                }
+                let Some(N::AConst(protobuf::AConst { val: Some(protobuf::a_const::Val::Ival(index)), .. })) =
+                    &right.node
+                else {
+                    return Ok(None);
+                };
+                let Ok(index) = usize::try_from(index.ival) else {
+                    return Ok(None);
+                };
+                Ok(self.json_node(left)?.and_then(|array| array.element(index).cloned()))
+            }
+            Some("||") => {
+                // A literal next to JSON the query builds is a JSON literal
+                // (`'[]'::jsonb || …`); two literals are not known to be
+                // JSON at all.
+                let (built_left, built_right) = (self.json_node(left)?, self.json_node(right)?);
+                if built_left.is_none() && built_right.is_none() {
+                    return Ok(None);
+                }
+                let (Some(left), Some(right)) = (
+                    built_left.or_else(|| json_literal(left)),
+                    built_right.or_else(|| json_literal(right)),
+                ) else {
+                    return Ok(None);
+                };
+                Ok(Some(left.concat(right)))
+            }
+            Some("-") => {
+                let Some(N::AConst(protobuf::AConst { val: Some(protobuf::a_const::Val::Sval(key)), .. })) =
+                    &right.node
+                else {
+                    return Ok(None);
+                };
+                Ok(self.json_node(left)?.map(|object| object.without_key(&key.sval)))
+            }
+            _ => Ok(None),
+        }
     }
 
     /// Best-effort static type of an expression, for the shapes that can sit
@@ -4974,6 +6064,435 @@ mod tests {
         check(
             "SELECT id AS a FROM users UNION ALL SELECT * FROM mystery",
             &[("a", false)],
+        );
+    }
+
+    // ---- JSON shapes ---------------------------------------------------
+
+    /// `users` and `posts` with typed columns, and `docs` with a stored
+    /// jsonb column.
+    fn json_rel_index() -> RelIndex {
+        let mut rel_index = RelIndex::default();
+        let table = |oid: OID, name: &str, columns: &[(&str, OID, bool)]| PgRel {
+            oid,
+            id: PgId::new(Some("public".into()), name.into()),
+            kind: PgRelKind::Table,
+            constraints: columns
+                .iter()
+                .filter(|(_, _, not_null)| *not_null)
+                .map(|(column, _, _)| not_null(&format!("{name}_{column}_not_null"), column))
+                .collect(),
+            columns: columns.iter().map(|(column, _, _)| (*column).into()).collect(),
+            column_types: columns.iter().map(|(_, ty, _)| *ty).collect(),
+        };
+        rel_index.insert(
+            1001,
+            table(1001, "users", &[("id", INT4_OID, true), ("name", TEXT_OID, false), ("email", TEXT_OID, true)]),
+        );
+        rel_index.insert(
+            1002,
+            table(
+                1002,
+                "posts",
+                &[("id", INT4_OID, true), ("user_id", INT4_OID, false), ("title", TEXT_OID, true)],
+            ),
+        );
+        rel_index.insert(1003, table(1003, "docs", &[("id", INT4_OID, true), ("body", JSONB_OID, true)]));
+        rel_index.with_search_path(&["public"])
+    }
+
+    /// The analysis of `sql`: its first column's JSON shape (rendered, see
+    /// `JsonNode`'s `Display`), whether that column is NOT NULL, and the
+    /// problems reported.
+    fn json_analysis(sql: &str) -> (Option<String>, bool, Vec<String>) {
+        let rel_index = json_rel_index();
+        let cache = ViewNullabilityCache::new();
+        let composites = CompositeIndex::empty();
+        let parsed = pg_query::parse(sql).unwrap();
+        let analysis = ViewNullabilityAnalyzer::new(&rel_index, &cache)
+            .with_composite_index(&composites)
+            .analyze_parsed(&parsed.protobuf)
+            .unwrap();
+        let column = &analysis.columns.as_ref().expect("the columns are known")[0];
+        (
+            column.json.as_ref().map(|json| json.to_string()),
+            column.nullability.is_not_null(),
+            analysis.json_problems,
+        )
+    }
+
+    fn json_shape(sql: &str) -> String {
+        json_analysis(sql).0.unwrap_or_else(|| "none".to_string())
+    }
+
+    #[test]
+    fn json_object_fields_take_the_type_and_nullability_of_their_values() {
+        assert_eq!(
+            json_shape("select jsonb_build_object('id', u.id, 'name', u.name, 'n', count(*)) from users u group by u.id"),
+            "{id: #23, name: #25|null, n: #20}"
+        );
+        // Literals, casts and booleans have a type of their own.
+        assert_eq!(
+            json_shape("select json_build_object('a', 'x', 'b', 1, 'c', u.name is null, 'd', u.id::text, 'e', 1.5) from users u"),
+            "{a: #25, b: #23, c: #16, d: #25, e: #1700}"
+        );
+        // coalesce over one type keeps it, and is not null.
+        assert_eq!(
+            json_shape("select jsonb_build_object('name', coalesce(u.name, ''), 'who', coalesce(u.name, u.email)) from users u"),
+            "{name: #25, who: #25}"
+        );
+    }
+
+    #[test]
+    fn json_scalars_of_unknown_type_name_their_call_argument() {
+        let sql = "select jsonb_build_object('next', abs(u.id), 'id', u.id) from users u";
+        let call = sql.find("jsonb_build_object").unwrap();
+        assert_eq!(json_shape(sql), format!("{{next: ?{call}.1, id: #23}}"));
+        // An operator's result is nullable or not as before.
+        assert_eq!(
+            json_shape("select jsonb_build_array(p.user_id # 2) from posts p").replace(|c: char| c.is_ascii_digit(), ""),
+            "[?.|null]"
+        );
+    }
+
+    #[test]
+    fn json_aggregates_are_arrays_and_maps() {
+        assert_eq!(
+            json_shape("select jsonb_agg(jsonb_build_object('id', p.id, 'user', p.user_id)) from posts p"),
+            "[{id: #23, user: #23|null}]"
+        );
+        assert_eq!(json_shape("select jsonb_agg(p.user_id) from posts p"), "[#23|null]");
+        assert_eq!(json_shape("select jsonb_agg_strict(p.user_id) from posts p"), "[#23]");
+        assert_eq!(
+            json_shape("select jsonb_object_agg(p.title, p.user_id) from posts p"),
+            "{*: #23|null}"
+        );
+        // An aggregate over no rows is NULL; with a fallback it is not.
+        let (shape, not_null, _) =
+            json_analysis("select coalesce(jsonb_agg(p.id order by p.id), '[]'::jsonb) from posts p");
+        assert_eq!(shape.as_deref(), Some("[#23]"));
+        assert!(not_null);
+        let (_, not_null, _) = json_analysis("select jsonb_agg(p.id) from posts p");
+        assert!(!not_null);
+    }
+
+    #[test]
+    fn json_shapes_flow_through_ctes_subqueries_and_set_operations() {
+        assert_eq!(
+            json_shape(
+                "with lines as (select jsonb_agg(jsonb_build_object('id', p.id)) as items from posts p) \
+                 select jsonb_build_object('email', u.email, 'items', lines.items) from users u cross join lines"
+            ),
+            "{email: #25, items: [{id: #23}]|null}"
+        );
+        assert_eq!(
+            json_shape(
+                "select jsonb_build_object('posts', coalesce((select jsonb_agg(p.title) from posts p \
+                 where p.user_id = u.id), '[]')) from users u"
+            ),
+            "{posts: [#25]}"
+        );
+        assert_eq!(
+            json_shape(
+                "select jsonb_build_object('id', u.id) from users u \
+                 union all select jsonb_build_object('id', p.user_id, 'title', p.title) from posts p"
+            ),
+            "{id: #23|null, title?: #25}"
+        );
+        // A subquery in FROM, by `*` and by name.
+        assert_eq!(
+            json_shape("select s.* from (select jsonb_build_array(u.id, u.email) as pair from users u) s"),
+            "(#23, #25)"
+        );
+    }
+
+    #[test]
+    fn json_case_and_coalesce_join_their_branches() {
+        assert_eq!(
+            json_shape(
+                "select case when u.name is null then jsonb_build_object('id', u.id) \
+                 else jsonb_build_object('id', u.id, 'name', u.name) end from users u"
+            ),
+            "{id: #23, name?: #25|null}"
+        );
+        // A branch of unknown shape makes the whole unknown.
+        assert_eq!(
+            json_shape("select coalesce(d.body, jsonb_build_object('id', d.id)) from docs d"),
+            "none"
+        );
+        assert_eq!(
+            json_shape("select coalesce(jsonb_build_object('id', d.id), '{}') from docs d"),
+            "{id?: #23}"
+        );
+    }
+
+    #[test]
+    fn json_strip_nulls_makes_null_fields_optional() {
+        assert_eq!(
+            json_shape(
+                "select jsonb_strip_nulls(jsonb_build_object('id', u.id, 'name', u.name, \
+                 'inner', jsonb_build_object('name', u.name))) from users u"
+            ),
+            "{id: #23, name?: #25, inner: {name?: #25}}"
+        );
+    }
+
+    #[test]
+    fn json_of_a_row_is_an_object_of_its_columns() {
+        assert_eq!(
+            json_shape("select to_jsonb(u) from users u"),
+            "{id: #23, name: #25|null, email: #25}"
+        );
+        // The row of an outer join's nullable side is NULL as a whole; its
+        // columns are what they are in a row.
+        let (shape, not_null, _) = json_analysis(
+            "select jsonb_build_object('post', to_jsonb(p)) from users u left join posts p on p.user_id = u.id",
+        );
+        assert_eq!(shape.as_deref(), Some("{post: {id: #23, user_id: #23|null, title: #25}|null}"));
+        assert!(not_null);
+        assert_eq!(
+            json_shape("select row_to_json(s) from (select u.id, u.id + 1 as next from users u) s"),
+            "{id: #23, next: #23}"
+        );
+        // A column of that name is the column, not the row.
+        assert_eq!(
+            json_shape("select to_jsonb(id) from users").as_str(),
+            "#23"
+        );
+    }
+
+    #[test]
+    fn json_that_is_not_built_by_the_query_has_no_shape() {
+        assert_eq!(json_shape("select d.body from docs d"), "none");
+        assert_eq!(json_shape("select jsonb_build_object('doc', d.body) from docs d"), "{doc: any}");
+        assert_eq!(json_shape("select jsonb_set(jsonb_build_object('a', 1), '{a}', '2') from docs d"), "none");
+        // A computed key, and the VARIADIC form: an object, of unknown keys.
+        assert_eq!(json_shape("select jsonb_build_object(u.email, u.id) from users u"), "any");
+        assert_eq!(json_shape("select jsonb_build_object(variadic array['a', 'b']) from users u"), "any");
+        assert_eq!(json_shape("select '[]'::jsonb"), "none");
+    }
+
+    #[test]
+    fn a_json_key_written_twice_is_reported_and_not_typed() {
+        let (shape, _, problems) =
+            json_analysis("select jsonb_build_object('id', u.id, 'id', u.email) from users u");
+        assert_eq!(shape.as_deref(), Some("any"));
+        assert_eq!(problems.len(), 1, "{problems:?}");
+        assert!(problems[0].contains("'id'"), "{problems:?}");
+    }
+
+    #[test]
+    fn json_arrays_of_mixed_values_are_tuples() {
+        assert_eq!(json_shape("select jsonb_build_array(u.id, u.name) from users u"), "(#23, #25|null)");
+        assert_eq!(json_shape("select jsonb_build_array(u.id, u.id) from users u"), "[#23]");
+        assert_eq!(json_shape("select jsonb_build_array() from users u"), "[never]");
+    }
+
+    #[test]
+    fn json_operators_on_built_values() {
+        assert_eq!(
+            json_shape(
+                "select jsonb_build_object('id', u.id, 'name', u.name) || jsonb_build_object('name', u.email, 'x', 1) \
+                 from users u"
+            ),
+            "{id: #23, name: #25, x: #23}"
+        );
+        assert_eq!(
+            json_shape("select jsonb_build_object('id', u.id, 'name', u.name) - 'name' from users u"),
+            "{id: #23}"
+        );
+        assert_eq!(
+            json_shape("select jsonb_build_object('o', jsonb_build_object('id', u.id)) -> 'o' from users u"),
+            "{id: #23}"
+        );
+        // Merging with a stored value: unknown.
+        assert_eq!(json_shape("select d.body || jsonb_build_object('id', d.id) from docs d"), "none");
+    }
+
+    #[test]
+    fn reading_a_key_of_a_built_object_is_null_only_when_the_field_can_be() {
+        let not_null = |expr: &str| json_analysis(&format!("select {expr} from users u, docs d")).1;
+        assert!(not_null("jsonb_build_object('id', u.id, 'name', u.name) ->> 'id'"));
+        assert!(!not_null("jsonb_build_object('id', u.id, 'name', u.name) ->> 'name'"));
+        // `->` of a `null` is the JSON `null`, not NULL.
+        assert!(not_null("jsonb_build_object('id', u.id, 'name', u.name) -> 'name'"));
+        assert!(!not_null("jsonb_build_object('id', u.id) ->> 'missing'"));
+        assert!(!not_null("jsonb_strip_nulls(jsonb_build_object('name', u.name)) -> 'name'"));
+        assert!(!not_null("u.email::jsonb ->> 'id'"));
+        // A stored value can be the JSON `null` though its column is NOT
+        // NULL, and so can a value whose type is not known yet.
+        assert!(!not_null("jsonb_build_object('doc', d.body) ->> 'doc'"));
+        assert!(not_null("jsonb_build_object('doc', d.body) -> 'doc'"));
+        assert!(!not_null("jsonb_build_object('n', abs(u.id)) ->> 'n'"));
+    }
+
+    #[test]
+    fn json_of_a_row_needs_the_real_column_names() {
+        // An expression without an alias has a name Postgres makes up.
+        assert_eq!(
+            json_shape("select to_jsonb(s) from (select u.id, u.id + 1 from users u) s"),
+            "?7.0".to_string().replace("7", &"select ".len().to_string())
+        );
+        // A function in FROM: its "row" may be its scalar result.
+        assert_eq!(
+            json_shape("select jsonb_agg(g) from generate_series(1, 3) as g(n)")
+                .replace(|c: char| c.is_ascii_digit(), ""),
+            "[?.]"
+        );
+        // Column aliases on a table are the keys.
+        assert_eq!(
+            json_shape("select to_jsonb(d) from docs as d(doc_id, doc)"),
+            "{doc_id: #23, doc: any}"
+        );
+    }
+
+    #[test]
+    fn types_of_builtin_calls_that_depend_on_their_arguments() {
+        assert_eq!(
+            json_shape(
+                "select jsonb_build_object('len', length(u.email), 'max', max(u.id), 'sum', sum(u.id), \
+                 'names', array_agg(u.name), 'up', upper(u.email)) from users u"
+            ),
+            "{len: #23, max: #23|null, sum: #20|null, names: [#25|null]|null, up: #25}"
+        );
+        // `coalesce` with a literal of another kind, or values of two types.
+        assert_eq!(
+            json_shape("select jsonb_build_array(coalesce(u.id, 0), coalesce(u.name, u.id::text)) from users u"),
+            "(#23, #25)"
+        );
+        assert_eq!(
+            json_shape("select jsonb_build_array(coalesce(u.name, 0)) from users u")
+                .replace(|c: char| c.is_ascii_digit(), ""),
+            "[?.]"
+        );
+    }
+
+    #[test]
+    fn a_row_constructor_over_a_star_is_not_one_field() {
+        // `ROW(u.*)` has a field per column of `u`.
+        let shape = json_shape("select to_jsonb(row(u.*)) from users u");
+        assert!(!shape.starts_with('{'), "{shape}");
+        assert_eq!(json_shape("select to_jsonb(row(u.id, u.name)) from users u"), "{f1: #23, f2: #25|null}");
+    }
+
+    #[test]
+    fn strict_aggregates_keep_the_json_nulls() {
+        // Only an input that is SQL NULL is skipped.
+        assert_eq!(
+            json_shape("select jsonb_agg_strict(jsonb_build_object('a', u.name) -> 'a') from users u"),
+            "[#25|null]"
+        );
+        assert_eq!(json_shape("select jsonb_agg_strict(u.name) from users u"), "[#25]");
+    }
+
+    #[test]
+    fn strip_nulls_may_drop_a_value_of_unknown_shape() {
+        assert_eq!(
+            json_shape("select jsonb_strip_nulls(jsonb_build_object('id', d.id, 'doc', d.body)) from docs d"),
+            "{id: #23, doc?: any}"
+        );
+    }
+
+    #[test]
+    fn an_aggregates_filter_holds_for_what_it_aggregates() {
+        let from = "from users u left join posts p on p.user_id = u.id";
+        // Without it the columns of `p` are NULL in the rows without a post.
+        assert_eq!(
+            json_shape(&format!("select jsonb_agg(jsonb_build_object('id', p.id, 'title', p.title)) {from}")),
+            "[{id: #23|null, title: #25|null}]"
+        );
+        assert_eq!(
+            json_shape(&format!(
+                "select jsonb_agg(jsonb_build_object('id', p.id, 'title', p.title, 'by', p.user_id)) \
+                 filter (where p.id is not null) {from}"
+            )),
+            "[{id: #23, title: #25, by: #23|null}]"
+        );
+        // The whole row, and a column the filter itself proves.
+        assert_eq!(
+            json_shape(&format!("select jsonb_agg(p) filter (where p.user_id is not null) {from}")),
+            "[{id: #23, user_id: #23, title: #25}]"
+        );
+        // A test that a NULL passes proves nothing; nor does one on another
+        // relation.
+        assert_eq!(
+            json_shape(&format!("select jsonb_agg(p.title) filter (where p.id is null or u.id > 1) {from}")),
+            "[#25|null]"
+        );
+        assert_eq!(
+            json_shape(&format!("select jsonb_agg(p.title) filter (where u.name is not null) {from}")),
+            "[#25|null]"
+        );
+        // Other aggregates of the query are not affected.
+        assert_eq!(
+            json_shape(&format!(
+                "select jsonb_build_object('a', jsonb_agg(p.title) filter (where p.id is not null), \
+                 'b', jsonb_agg(p.title)) {from}"
+            )),
+            "{a: [#25]|null, b: [#25|null]|null}"
+        );
+    }
+
+    #[test]
+    fn sql_arrays_built_of_nullable_values_have_null_elements() {
+        assert_eq!(
+            json_shape(
+                "select jsonb_build_object('names', array_agg(u.name), 'emails', array_agg(u.email), \
+                 'pair', array[u.name, u.email], 'ids', array[u.id, null]) from users u group by u.id"
+            ),
+            "{names: [#25|null]|null, emails: #1009|null, pair: [#25|null], ids: [#23|null]}"
+        );
+        assert_eq!(
+            json_shape(
+                "select jsonb_build_object('a', coalesce(array_agg(p.title) filter (where p.id is not null), '{}'), \
+                 'b', coalesce(array_agg(p.title), '{}'), \
+                 'c', array(select x.name from users x)) \
+                 from users u left join posts p on p.user_id = u.id"
+            ),
+            "{a: #1009, b: [#25|null], c: [#25|null]}"
+        );
+    }
+
+    #[test]
+    fn json_literals_and_appended_objects_in_concatenation() {
+        assert_eq!(
+            json_shape("select '{}'::jsonb || jsonb_build_object('a', u.id) from users u"),
+            "{a: #23}"
+        );
+        assert_eq!(
+            json_shape("select '[]'::jsonb || jsonb_build_object('a', u.id) from users u"),
+            "[{a: #23}]"
+        );
+        assert_eq!(
+            json_shape("select jsonb_agg(u.id) || jsonb_build_object('a', u.id) from users u group by u.id"),
+            "[any]"
+        );
+        assert_eq!(
+            json_shape("select jsonb_build_array(jsonb_build_object('a', 1)) || jsonb_build_object('a', u.id) from users u"),
+            "[{a: #23}]"
+        );
+        // A literal of some other JSON, and two literals.
+        assert_eq!(json_shape("select jsonb_build_object('a', u.id) || '{\"b\": 1}' from users u"), "any");
+        assert_eq!(json_shape("select '[]'::jsonb || '{}'::jsonb"), "none");
+    }
+
+    #[test]
+    fn operators_with_one_possible_result_type() {
+        // Arithmetic on integers and on two numbers of one type; text
+        // joined to text or to a literal.
+        assert_eq!(
+            json_shape(
+                "select jsonb_build_array(u.id + 1, u.id * 2::bigint, 1.5 * 2.5, u.email || '!', 'x' || u.name) \
+                 from users u"
+            ),
+            "(#23, #20, #1700, #25, #25|null)"
+        );
+        // Mixed with another type, an untyped literal, or not text at all:
+        // Postgres picks the operator by its cast rules, which are asked.
+        assert_eq!(
+            json_shape("select jsonb_build_array(u.id + 1.5, u.id + '1', u.id || u.email, 'a' || 'b') from users u")
+                .replace(|c: char| c.is_ascii_digit(), ""),
+            "(?., ?., ?., ?.)"
         );
     }
 }

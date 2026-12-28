@@ -123,6 +123,10 @@ impl QueryIndex {
             if let Some(columns) = &query.return_columns {
                 for col in columns {
                     oids.push(col.type_oid);
+                    // The scalars inside JSON the query builds.
+                    if let Some(json) = &col.json {
+                        oids.extend(json.type_oids());
+                    }
                 }
             }
         }

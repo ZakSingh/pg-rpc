@@ -19,6 +19,7 @@ struct Inner {
     redundant_annotations: usize,
     redundant_casts: Vec<(String, String, String)>,
     stable_hints: BTreeSet<String>,
+    json_problems: usize,
 }
 
 impl Diagnostics {
@@ -61,6 +62,18 @@ impl Diagnostics {
         }
     }
 
+    /// Something wrong with the JSON a query builds, which keeps it from
+    /// getting a type: a key written twice.
+    pub(crate) fn json_problem(&self, owner: &str, problem: &str) {
+        self.inner.lock().unwrap().json_problems += 1;
+        log::warn!("{owner}: {problem}");
+    }
+
+    /// How many problems were found in the JSON queries build.
+    pub fn json_problems(&self) -> usize {
+        self.inner.lock().unwrap().json_problems
+    }
+
     /// How many redundant annotations were found.
     pub fn redundant_annotations(&self) -> usize {
         self.inner.lock().unwrap().redundant_annotations
@@ -87,6 +100,13 @@ impl Diagnostics {
                  (already inferred); run with RUST_LOG=pgrpc=warn to list them",
                 inner.redundant_annotations,
                 inner.redundant_casts.len()
+            ));
+        }
+        if inner.json_problems > 0 {
+            notes.push(format!(
+                "pgrpc: {} JSON object(s) built by queries write a key twice and are left \
+                 untyped; run with RUST_LOG=pgrpc=warn to list them",
+                inner.json_problems
             ));
         }
         if !inner.stable_hints.is_empty() {

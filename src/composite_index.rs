@@ -63,13 +63,68 @@ pub struct ResolvedAttr {
     pub not_null: bool,
 }
 
-#[derive(Debug, Default)]
+#[derive(Debug)]
 pub struct CompositeIndex {
     composites: HashMap<OID, CompositeType>,
     domains: HashMap<OID, DomainType>,
     /// `(schema, name)` of every composite and domain, for a type written
     /// by name (a PL/pgSQL variable's declaration).
     by_name: HashMap<(String, String), OID>,
+    /// Every type of the database, system ones included: what a cast or a
+    /// declaration names, and how types relate (see [`Self::type_named`]).
+    types: HashMap<OID, TypeEntry>,
+    type_names: HashMap<(String, String), OID>,
+}
+
+/// What the type catalog knows of one type.
+#[derive(Debug, Clone, Copy)]
+struct TypeEntry {
+    /// `typarray`: the type of an array of these, 0 if there is none.
+    array: OID,
+    /// `typbasetype`: what a domain is over, 0 for any other type.
+    base: OID,
+    /// A pseudo-type (`record`, `anyelement`, …), which says nothing about
+    /// the value.
+    pseudo: bool,
+}
+
+/// The built-in types a query most often names, as (name, oid, array oid):
+/// what the catalog holds before (in tests, instead of) reading the
+/// database's.
+const BUILTIN_TYPES: &[(&str, OID, OID)] = &[
+    ("bool", 16, 1000),
+    ("bytea", 17, 1001),
+    ("int8", 20, 1016),
+    ("int2", 21, 1005),
+    ("int4", 23, 1007),
+    ("text", 25, 1009),
+    ("json", 114, 199),
+    ("float4", 700, 1021),
+    ("float8", 701, 1022),
+    ("varchar", 1043, 1015),
+    ("date", 1082, 1182),
+    ("timestamp", 1114, 1115),
+    ("timestamptz", 1184, 1185),
+    ("numeric", 1700, 1231),
+    ("uuid", 2950, 2951),
+    ("jsonb", 3802, 3807),
+];
+
+impl Default for CompositeIndex {
+    fn default() -> Self {
+        let mut index = Self {
+            composites: HashMap::new(),
+            domains: HashMap::new(),
+            by_name: HashMap::new(),
+            types: HashMap::new(),
+            type_names: HashMap::new(),
+        };
+        for (name, oid, array) in BUILTIN_TYPES {
+            index.insert_type("pg_catalog", name, *oid, *array, 0, false);
+            index.insert_type("pg_catalog", &format!("_{name}"), *array, 0, 0, false);
+        }
+        index
+    }
 }
 
 impl CompositeIndex {
@@ -199,6 +254,29 @@ impl CompositeIndex {
             index.insert_domain(*oid, *base, &check_strs);
         }
 
+        let type_rows = client
+            .query(
+                "SELECT t.oid AS oid, n.nspname::text AS schema, t.typname::text AS name, \
+                        t.typarray AS array_oid, t.typbasetype AS base_oid, \
+                        t.typtype = 'p' AS pseudo \
+                   FROM pg_type t \
+                   JOIN pg_namespace n ON n.oid = t.typnamespace",
+                &[],
+            )
+            .context("Type catalog query failed")?;
+        for row in &type_rows {
+            let schema: String = row.get("schema");
+            let name: String = row.get("name");
+            index.insert_type(
+                &schema,
+                &name,
+                row.get("oid"),
+                row.get("array_oid"),
+                row.get("base_oid"),
+                row.get("pseudo"),
+            );
+        }
+
         log::info!(
             "Built composite index with {} composite types and {} domains",
             index.composites.len(),
@@ -279,6 +357,78 @@ impl CompositeIndex {
             oid = self.domains.get(&oid)?.base_type_oid;
         }
         None
+    }
+
+    /// Register a type of the catalog (see [`Self::type_named`]).
+    pub fn insert_type(&mut self, schema: &str, name: &str, oid: OID, array: OID, base: OID, pseudo: bool) {
+        self.type_names.insert((schema.to_string(), name.to_string()), oid);
+        self.types.insert(oid, TypeEntry { array, base, pseudo });
+    }
+
+    /// The type called `name`: in `schema`, or as Postgres finds an
+    /// unqualified type name, in `pg_catalog` and then along `search_path`.
+    pub fn type_named(&self, schema: Option<&str>, name: &str, search_path: &[String]) -> Option<OID> {
+        let lookup = |schema: &str| self.type_names.get(&(schema.to_string(), name.to_string())).copied();
+        match schema {
+            Some(schema) => lookup(schema),
+            None => lookup("pg_catalog").or_else(|| search_path.iter().find_map(|schema| lookup(schema))),
+        }
+    }
+
+    /// The type a type name of the parse tree (a cast's, a declaration's)
+    /// means. `None` for one that is not a plain name: `SETOF`, `%TYPE`.
+    pub fn resolve_type_name(
+        &self,
+        type_name: &pg_query::protobuf::TypeName,
+        search_path: &[String],
+    ) -> Option<OID> {
+        if type_name.setof || type_name.pct_type {
+            return None;
+        }
+        let names = crate::ast::name_parts(&type_name.names)?;
+        let oid = match names.as_slice() {
+            [name] => self.type_named(None, name, search_path),
+            [schema, name] => self.type_named(Some(schema), name, search_path),
+            _ => None,
+        }?;
+        if type_name.array_bounds.is_empty() {
+            Some(oid)
+        } else {
+            self.array_of(oid)
+        }
+    }
+
+    /// The type of an array of `oid`. An array type is its own: Postgres
+    /// has no arrays of arrays, only more dimensions.
+    pub fn array_of(&self, oid: OID) -> Option<OID> {
+        let entry = self.types.get(&oid)?;
+        if entry.array != 0 {
+            return Some(entry.array);
+        }
+        self.types.values().any(|t| t.array == oid).then_some(oid)
+    }
+
+    /// `oid` with every domain layer removed.
+    pub fn base_type(&self, oid: OID) -> OID {
+        let mut current = oid;
+        for _ in 0..=MAX_DOMAIN_DEPTH {
+            let base = self
+                .types
+                .get(&current)
+                .map(|entry| entry.base)
+                .filter(|base| *base != 0)
+                .or_else(|| self.domains.get(&current).map(|d| d.base_type_oid));
+            match base {
+                Some(base) => current = base,
+                None => break,
+            }
+        }
+        current
+    }
+
+    /// Whether `oid` is a pseudo-type, or a type the catalog does not have.
+    pub fn is_pseudo_type(&self, oid: OID) -> bool {
+        self.types.get(&oid).is_none_or(|t| t.pseudo)
     }
 
     /// Whether `type_oid` is a composite type or a domain over one.

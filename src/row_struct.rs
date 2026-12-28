@@ -84,6 +84,70 @@ pub struct FieldParts {
     pub ty: TokenStream,
     /// Doc and serde attributes.
     pub attrs: TokenStream,
+    /// Set for a json column that is decoded into a type of its own.
+    pub json: Option<JsonRead>,
+}
+
+/// How a json / jsonb column with a known shape is read.
+#[derive(Debug, Clone)]
+pub struct JsonRead {
+    /// The type the JSON deserializes into, without `Option`.
+    pub ty: TokenStream,
+    /// The column can be NULL, or the JSON `null`: either is `None`.
+    pub nullable: bool,
+    /// The `json_as` codec that reads `ty`, when serde alone does not (see
+    /// [`crate::json_codegen::JsonType::via`]).
+    pub via: Option<TokenStream>,
+}
+
+impl JsonRead {
+    /// The field's type: `ty`, in an `Option` when it can be absent.
+    pub fn field_type(&self) -> TokenStream {
+        let ty = &self.ty;
+        if self.nullable {
+            quote! { Option<#ty> }
+        } else {
+            quote! { #ty }
+        }
+    }
+
+    /// The `#[serde(with = …)]` of a struct field holding the column, when
+    /// it is read through a codec.
+    pub fn serde_with(&self) -> Option<TokenStream> {
+        let via = self.via.as_ref()?;
+        let via = if self.nullable { quote! { json_as::Opt<#via> } } else { via.clone() };
+        let path = format!("json_as::As::<{}>", via.to_string().replace(' ', ""));
+        Some(quote! { #[serde(with = #path)] })
+    }
+
+    /// The expression that reads the column at position `at` of `row`: a
+    /// `Result` of the field's type.
+    pub fn get(&self, at: &TokenStream) -> TokenStream {
+        let ty = &self.ty;
+        if let Some(via) = &self.via {
+            return if self.nullable {
+                quote! {
+                    row.try_get::<usize, Option<postgres_types::Json<Option<json_as::Via<#via, #ty>>>>>(#at)
+                        .map(|json| json.and_then(|json| json.0).map(|value| value.0))
+                }
+            } else {
+                quote! {
+                    row.try_get::<usize, postgres_types::Json<json_as::Via<#via, #ty>>>(#at)
+                        .map(|json| (json.0).0)
+                }
+            };
+        }
+        if self.nullable {
+            quote! {
+                row.try_get::<usize, Option<postgres_types::Json<Option<#ty>>>>(#at)
+                    .map(|json| json.and_then(|json| json.0))
+            }
+        } else {
+            quote! {
+                row.try_get::<usize, postgres_types::Json<#ty>>(#at).map(|json| json.0)
+            }
+        }
+    }
 }
 
 #[derive(Debug)]
@@ -96,6 +160,7 @@ pub struct RowField {
     pub ident: TokenStream,
     pub ty: TokenStream,
     pub attrs: TokenStream,
+    pub json: Option<JsonRead>,
 }
 
 #[derive(Debug)]
@@ -148,6 +213,7 @@ impl RowShape {
                 ident,
                 ty: parts.ty,
                 attrs: parts.attrs,
+                json: parts.json,
             }
         };
 
@@ -365,7 +431,13 @@ impl RowShape {
     /// the column as a `DecodeError`.
     fn read(&self, f: &RowField) -> TokenStream {
         let (at, err) = self.locate(f);
-        quote! { row.try_get(#at).map_err(#err)? }
+        match &f.json {
+            Some(json) => {
+                let get = json.get(&at);
+                quote! { #get.map_err(#err)? }
+            }
+            None => quote! { row.try_get(#at).map_err(#err)? },
+        }
     }
 
     /// Whether the column is NULL, read without committing to its type.
@@ -403,6 +475,7 @@ mod tests {
                 label: columns[place.index].0.to_string(),
                 ty: quote! { i32 },
                 attrs: quote! {},
+                json: None,
             },
         )
     }

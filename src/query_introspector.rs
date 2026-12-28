@@ -5,6 +5,7 @@ use crate::call_graph;
 use crate::diagnostics::Diagnostics;
 use crate::constraint_analysis::{constraints_from_deps, sql_rel_deps, trigger_rel_deps};
 use crate::fn_index::FunctionIndex;
+use crate::json_shape::{JsonNode, JSONB_OID, JSON_OID};
 use itertools::Itertools;
 use crate::exceptions::PgException;
 use crate::pg_constraint::Constraint;
@@ -43,6 +44,9 @@ pub struct QueryColumn {
     /// True if this column's nullability comes from a LEFT/RIGHT/FULL JOIN.
     /// Used by double-underscore column grouping.
     pub nullable_due_to_join: bool,
+    /// For a json / jsonb column the query builds: the shape of the value,
+    /// which the column is then decoded into (see [`crate::json_shape`]).
+    pub json: Option<JsonNode>,
 }
 
 #[derive(Debug, Clone)]
@@ -296,8 +300,17 @@ impl<'a> QueryIntrospector<'a> {
         let mut inferred_columns = None;
         let return_columns = match final_query_type {
             QueryType::One | QueryType::Opt | QueryType::Many => {
-                let mut cols =
-                    self.introspect_return_columns_from_stmt(&parsed.name, &stmt, ast, analysis);
+                let mut cols = self.introspect_return_columns_from_stmt(
+                    client,
+                    &parsed.postgres_sql,
+                    &parsed.name,
+                    &stmt,
+                    ast,
+                    analysis,
+                );
+                for problem in analysis.iter().flat_map(|a| &a.json_problems) {
+                    self.diagnostics.json_problem(&format!("query {}", parsed.name), problem);
+                }
                 inferred_columns = Some(cols.clone());
                 // `-- @pgrpc_not_null(col1, col2)` lets the user assert NOT NULL
                 // on columns whose nullability we couldn't (or won't) prove —
@@ -479,6 +492,8 @@ impl<'a> QueryIntrospector<'a> {
                 }
                 if let Some(columns) = columns {
                     let refined = self.introspect_return_columns_from_stmt(
+                        client,
+                        &candidate,
                         &parsed.name,
                         &stmt,
                         Some(&ast),
@@ -570,6 +585,8 @@ impl<'a> QueryIntrospector<'a> {
     /// Introspect return columns using the prepared statement metadata
     fn introspect_return_columns_from_stmt(
         &self,
+        client: &mut Client,
+        sql: &str,
         query_name: &str,
         stmt: &postgres::Statement,
         ast: Option<&pg_query::ParseResult>,
@@ -584,6 +601,7 @@ impl<'a> QueryIntrospector<'a> {
                 type_oid: col.type_().oid(),
                 nullable: true, // Default to nullable, will be refined by analysis
                 nullable_due_to_join: false,
+                json: None,
             })
             .collect();
 
@@ -595,7 +613,46 @@ impl<'a> QueryIntrospector<'a> {
             );
         }
 
-        self.refine_columns(query_name, ast, analysis, columns)
+        let mut columns = self.refine_columns(query_name, ast, analysis, columns);
+        self.resolve_json_types(client, sql, stmt.params().len(), &mut columns);
+        for col in &columns {
+            if let Some(json) = &col.json {
+                log::debug!("[JSON] {query_name}: column '{}' is {json}", col.name);
+            }
+        }
+        columns
+    }
+
+    /// Settle the scalars in the columns' JSON whose type the analysis left
+    /// open (an operator's result, a builtin it has no rule for), by asking
+    /// Postgres.
+    ///
+    /// Each such scalar is an argument `E` of a JSON constructor. The
+    /// statement is prepared again with every one written
+    /// `coalesce(E, $n)`, `$n` a parameter of its own: the statement means
+    /// the same, and Postgres reports for `$n` the type it resolved `E` to
+    /// (less any domain). Nothing is executed. Should the rewritten
+    /// statement not prepare, the arguments are tried one at a time; one
+    /// that still fails stays a `serde_json::Value`.
+    fn resolve_json_types(
+        &self,
+        client: &mut Client,
+        sql: &str,
+        param_count: usize,
+        columns: &mut [QueryColumn],
+    ) {
+        let mut sites: Vec<(i32, usize)> = Vec::new();
+        for site in columns.iter().filter_map(|c| c.json.as_ref()).flat_map(|json| json.unresolved()) {
+            if !sites.contains(&site) {
+                sites.push(site);
+            }
+        }
+        let resolved = probe_json_types(client, sql, param_count, sites);
+        for column in columns {
+            if let Some(json) = &mut column.json {
+                json.resolve(&|call, arg| resolved.get(&(call, arg)).copied());
+            }
+        }
     }
 
     /// Refine the nullability and types of a statement's result columns — a
@@ -637,6 +694,7 @@ impl<'a> QueryIntrospector<'a> {
                     type_oid: out.type_oid,
                     nullable: out.nullable,
                     nullable_due_to_join: false,
+                    json: None,
                 })
                 .collect();
         }
@@ -685,11 +743,18 @@ impl<'a> QueryIntrospector<'a> {
                     col.type_oid,
                     type_oid
                 );
+                // A shape is used when it says more than "JSON" and the
+                // column is what Postgres, too, calls json.
+                let json = output
+                    .json
+                    .clone()
+                    .filter(|json| json.is_structured() && matches!(col.type_oid, JSON_OID | JSONB_OID));
                 QueryColumn {
                     name: col.name,
                     type_oid,
                     nullable: output.nullability.is_nullable(),
                     nullable_due_to_join: output.nullability.nullable_due_to_join,
+                    json,
                 }
             })
             .collect()
@@ -1113,6 +1178,133 @@ fn removable_param_casts(
     casts.sort_by_key(|cast| cast.range.start);
     casts.dedup_by_key(|cast| cast.range.start);
     casts
+}
+
+/// The types Postgres gives the call arguments `sites` of `sql` (as
+/// `(call, arg)`, see [`crate::json_shape::JsonShape::Unresolved`]), for
+/// those it can be asked about; `sql` has `param_count` parameters of its
+/// own. See [`QueryIntrospector::resolve_json_types`] for how.
+pub(crate) fn probe_json_types(
+    client: &mut Client,
+    sql: &str,
+    param_count: usize,
+    sites: Vec<(i32, usize)>,
+) -> HashMap<(i32, usize), OID> {
+    let mut resolved: HashMap<(i32, usize), OID> = HashMap::new();
+    if sites.is_empty() {
+        return resolved;
+    }
+    let tokens = scan_tokens(sql);
+    let mut spans: Vec<((i32, usize), std::ops::Range<usize>)> = sites
+        .into_iter()
+        .filter_map(|(call, arg)| {
+            let span = call_argument_span(sql, &tokens, usize::try_from(call).ok()?, arg)?;
+            // What is wrapped must be an expression by itself.
+            pg_query::parse(&format!("SELECT {}", &sql[span.clone()])).ok()?;
+            Some(((call, arg), span))
+        })
+        .collect();
+    // Rewritten from the end of the text. Of two arguments one inside the
+    // other, only the inner one is asked about.
+    spans.sort_by_key(|(_, span)| std::cmp::Reverse(span.start));
+    let mut outer_start = usize::MAX;
+    spans.retain(|(_, span)| {
+        let disjoint = span.end <= outer_start;
+        if disjoint {
+            outer_start = span.start;
+        }
+        disjoint
+    });
+
+    let mut probe = |spans: &[((i32, usize), std::ops::Range<usize>)]| -> Option<Vec<OID>> {
+        let mut candidate = sql.to_string();
+        for (i, (_, span)) in spans.iter().enumerate() {
+            candidate.insert_str(span.end, &format!(", ${})", param_count + i + 1));
+            candidate.insert_str(span.start, "coalesce(");
+        }
+        let stmt = client.prepare(&candidate).ok()?;
+        let types: Vec<OID> = stmt.params().iter().skip(param_count).map(|t| t.oid()).collect();
+        (types.len() == spans.len()).then_some(types)
+    };
+    match probe(&spans) {
+        Some(types) => resolved.extend(spans.iter().map(|(site, _)| *site).zip(types)),
+        None if spans.len() > 1 => {
+            for span in &spans {
+                if let Some(types) = probe(std::slice::from_ref(span)) {
+                    resolved.insert(span.0, types[0]);
+                }
+            }
+        }
+        None => {}
+    }
+    resolved
+}
+
+/// The tokens of `sql` as byte ranges, comments left out.
+fn scan_tokens(sql: &str) -> Vec<std::ops::Range<usize>> {
+    use pg_query::protobuf::Token;
+    let Ok(scanned) = pg_query::scan(sql) else {
+        return Vec::new();
+    };
+    scanned
+        .tokens
+        .iter()
+        .filter(|t| !matches!(t.token(), Token::SqlComment | Token::CComment))
+        .filter_map(|t| Some(usize::try_from(t.start).ok()?..usize::try_from(t.end).ok()?))
+        .collect()
+}
+
+/// Where argument `arg` of the function call that starts at byte `call` is
+/// written: from its first token to its last. An aggregate's `DISTINCT` and
+/// `ORDER BY` are not part of an argument. `None` if the text there does not
+/// read as a call with that many arguments.
+fn call_argument_span(
+    sql: &str,
+    tokens: &[std::ops::Range<usize>],
+    call: usize,
+    arg: usize,
+) -> Option<std::ops::Range<usize>> {
+    let text = |token: &std::ops::Range<usize>| sql.get(token.clone()).unwrap_or_default();
+    let mut at = tokens.iter().position(|t| t.start == call)?;
+    // The (qualified) function name, up to its parenthesis.
+    let open = tokens[at..].iter().take(6).position(|t| text(t) == "(")?;
+    at += open + 1;
+    if matches!(text(tokens.get(at)?).to_ascii_lowercase().as_str(), "distinct" | "all") {
+        at += 1;
+    }
+
+    let mut depth = 0usize;
+    let mut current = 0usize;
+    let mut span: Option<std::ops::Range<usize>> = None;
+    for token in &tokens[at..] {
+        let word = text(token);
+        if depth == 0 {
+            let ends_argument =
+                matches!(word, ")" | ",") || word.eq_ignore_ascii_case("order");
+            if ends_argument {
+                if current == arg {
+                    return span;
+                }
+                if word != "," {
+                    return None;
+                }
+                current += 1;
+                continue;
+            }
+        }
+        match word {
+            "(" | "[" => depth += 1,
+            ")" | "]" => depth = depth.checked_sub(1)?,
+            _ => {}
+        }
+        if current == arg {
+            span = Some(match span {
+                Some(span) => span.start..token.end,
+                None => token.clone(),
+            });
+        }
+    }
+    None
 }
 
 /// Where the `::type` starting at `start` ends: after a (qualified, possibly
@@ -2111,6 +2303,7 @@ mod tests {
                 type_oid: TEXT,
                 nullable: true,
                 nullable_due_to_join: false,
+                json: None,
             })
             .collect();
         let ast = parse(sql);
@@ -2424,6 +2617,8 @@ mod tests {
             is_strict: false,
             return_not_null: false,
             return_fields_not_null: Default::default(),
+            return_json: None,
+            return_json_rounds: 0,
             is_procedure: false,
             overloaded: false,
             definition: String::new(),
@@ -2443,6 +2638,7 @@ mod tests {
             default_is_null: false,
             nullable,
             nullable_due_to_join: false,
+            json: None,
         }
     }
 
@@ -2587,5 +2783,31 @@ mod tests {
         // A scalar function in FROM is one column named after it.
         let cols = result_columns_in(&fixture, "SELECT slug_of FROM public.slug_of($1)", &["slug_of"]);
         assert_eq!(cols, vec![("slug_of".to_string(), false, SLUG)]);
+    }
+
+    #[test]
+    fn call_arguments_are_located_in_the_query_text() {
+        fn argument<'s>(sql: &'s str, name: &str, arg: usize) -> Option<&'s str> {
+            let call = sql.find(name).unwrap();
+            call_argument_span(sql, &scan_tokens(sql), call, arg).map(|span| &sql[span])
+        }
+        let sql = "select jsonb_build_object('a', t.x + 1, 'b', f(t.y, array[1, 2]), 'c,d', (select 1)) from t";
+        assert_eq!(argument(sql, "jsonb_build_object", 0), Some("'a'"));
+        assert_eq!(argument(sql, "jsonb_build_object", 1), Some("t.x + 1"));
+        assert_eq!(argument(sql, "jsonb_build_object", 3), Some("f(t.y, array[1, 2])"));
+        assert_eq!(argument(sql, "jsonb_build_object", 4), Some("'c,d'"));
+        assert_eq!(argument(sql, "jsonb_build_object", 5), Some("(select 1)"));
+        assert_eq!(argument(sql, "jsonb_build_object", 6), None);
+        // The inner call is found by where it starts.
+        assert_eq!(argument(sql, "f(", 1), Some("array[1, 2]"));
+
+        // An aggregate's DISTINCT and ORDER BY are not the argument; a
+        // comment is not a token; the name may be qualified.
+        let sql = "select pg_catalog.jsonb_agg(distinct x /* , */ * 2 order by x), \
+                   jsonb_agg(rank() over (order by y) -- )\n ) filter (where y > 0) from t";
+        assert_eq!(argument(sql, "pg_catalog.jsonb_agg", 0), Some("x /* , */ * 2"));
+        assert_eq!(argument(sql, "jsonb_agg(rank", 0), Some("rank() over (order by y)"));
+        // Not a call.
+        assert_eq!(argument("select x from t", "x", 0), None);
     }
 }

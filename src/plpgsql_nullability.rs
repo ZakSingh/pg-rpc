@@ -31,7 +31,8 @@ use pg_query::protobuf::node::Node as N;
 use regex::Regex;
 use serde_json::Value;
 use std::collections::{BTreeSet, HashMap, HashSet};
-use std::sync::LazyLock;
+use crate::json_shape::{JsonNode, JsonShape, JSONB_OID, JSON_OID};
+use std::sync::{Arc, LazyLock};
 
 /// What is known about a PL/pgSQL variable at one point of a body.
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
@@ -44,6 +45,14 @@ pub(crate) struct Variable {
     /// The composite type (or domain over one) the variable is declared as,
     /// whose own NOT NULL attributes hold for it too.
     pub type_oid: Option<OID>,
+    /// The type the variable is declared as, whatever its kind, when the
+    /// declaration is one the catalog resolves.
+    pub declared_type: Option<OID>,
+    /// For a json / jsonb variable: the shape of the value it holds when it
+    /// is not NULL. `None`: any JSON. A variable that has only ever been
+    /// NULL holds no JSON at all ([`JsonShape::Never`]), which joined with a
+    /// shape gives that shape.
+    pub json: Option<std::sync::Arc<crate::json_shape::JsonNode>>,
 }
 
 /// The variables of a function body, by name.
@@ -68,9 +77,16 @@ pub(crate) struct Inferred {
     pub out_not_null: Vec<bool>,
     /// When the returned value is a row: its fields that are never NULL.
     pub return_fields: BTreeSet<String>,
+    /// When the function returns JSON that every `RETURN` builds: the shape
+    /// of that value.
+    pub return_json: Option<JsonNode>,
 }
 
 const VOID_TYPE_OID: OID = 2278;
+
+/// How many passes over a loop body a JSON variable's shape may keep
+/// changing before it is given up on.
+const JSON_SETTLE_PASSES: usize = 3;
 const TRIGGER_TYPE_OID: OID = 2279;
 const EVENT_TRIGGER_TYPE_OID: OID = 3838;
 /// `ERROR` in elog.h: a `RAISE` at this level or above does not return.
@@ -168,6 +184,10 @@ enum Target {
 struct AssignedValue {
     not_null: bool,
     fields: BTreeSet<String>,
+    /// For JSON the expression builds: its shape.
+    json: Option<Arc<JsonNode>>,
+    /// The expression is the literal `NULL`.
+    null: bool,
 }
 
 impl AssignedValue {
@@ -175,6 +195,17 @@ impl AssignedValue {
         AssignedValue {
             not_null,
             fields: BTreeSet::new(),
+            json: None,
+            null: false,
+        }
+    }
+
+    fn of(variable: &Variable) -> Self {
+        AssignedValue {
+            not_null: variable.not_null,
+            fields: variable.fields.clone(),
+            json: variable.json.clone(),
+            null: false,
         }
     }
 }
@@ -251,10 +282,20 @@ fn join_into(into: &mut Variables, other: &Variables) {
             Some(theirs) => {
                 variable.not_null &= theirs.not_null;
                 variable.fields.retain(|field| theirs.fields.contains(field));
+                // Either path's value: a shape only if both have one.
+                if variable.json != theirs.json {
+                    variable.json = match (variable.json.take(), &theirs.json) {
+                        (Some(ours), Some(theirs)) => {
+                            Some(Arc::new((*ours).clone().join((**theirs).clone()).closed()))
+                        }
+                        _ => None,
+                    };
+                }
             }
             None => {
                 variable.not_null = false;
                 variable.fields.clear();
+                variable.json = None;
             }
         }
     }
@@ -349,6 +390,7 @@ impl<'a> Flow<'a> {
         let inputs: HashSet<&str> = f.args.iter().map(|a| a.name.as_str()).collect();
         let no_variables = Variables::new();
         for datum in datums {
+            let mut initial_json: Option<Arc<JsonNode>> = None;
             let (target, variable) = if let Some(var) = datum.get("PLpgSQL_var") {
                 let name = var.get("refname")?.as_str()?.to_string();
                 let kind = match flow.argument_type(&name) {
@@ -360,10 +402,17 @@ impl<'a> Flow<'a> {
                 // A default is evaluated again whenever the block is
                 // entered, by which time other variables may have changed:
                 // only what it proves on its own counts.
-                let default_not_null = var
+                let default = var
                     .get("default_val")
                     .and_then(expr_query)
-                    .is_some_and(|expr| flow.evaluate(&no_variables, expr, None).not_null);
+                    .map(|expr| flow.evaluate(&no_variables, expr, None));
+                let default_not_null = default.as_ref().is_some_and(|value| value.not_null);
+                // A local without a default starts out NULL: no JSON yet.
+                initial_json = match default {
+                    Some(value) => value.json,
+                    None if inputs.contains(name.as_str()) => None,
+                    None => Some(Arc::new(JsonNode::of(JsonShape::Never))),
+                };
                 if var.get("notnull").and_then(Value::as_bool) == Some(true) {
                     flow.always_not_null.insert(name.clone());
                 }
@@ -398,6 +447,10 @@ impl<'a> Flow<'a> {
                     Kind::Row(type_oid) => type_oid,
                     _ => None,
                 };
+                let declared_type = flow.argument_type(&name).or_else(|| {
+                    let typname = datum.pointer("/PLpgSQL_var/datatype/PLpgSQL_type/typname")?.as_str()?;
+                    flow.declared_type(typname)
+                });
                 flow.kinds.insert(name.clone(), kind);
                 flow.initial.insert(
                     name,
@@ -405,6 +458,8 @@ impl<'a> Flow<'a> {
                         not_null,
                         fields: BTreeSet::new(),
                         type_oid,
+                        declared_type,
+                        json: initial_json.filter(|_| flow.is_json_type(declared_type)),
                     },
                 );
             }
@@ -420,6 +475,31 @@ impl<'a> Flow<'a> {
             .chain(&self.f.out_args)
             .find(|arg| arg.name == name)
             .map(|arg| arg.type_oid)
+    }
+
+    /// The type a declaration names, as written (`int`, `numeric(10, 2)`,
+    /// `app.status[]`). `None` for what only the catalog of the moment can
+    /// say (`t.col%TYPE`) or that does not read as a type.
+    fn declared_type(&self, typname: &str) -> Option<OID> {
+        if typname.contains('%') {
+            return None;
+        }
+        let parsed = pg_query::parse(&format!("SELECT NULL::{typname}")).ok()?;
+        let Some(N::TypeCast(cast)) = sole_target(&parsed)?.node.as_ref() else {
+            return None;
+        };
+        self.cx
+            .composite_index
+            .resolve_type_name(cast.type_name.as_ref()?, self.cx.rel_index.search_path())
+    }
+
+    /// Whether a variable declared as `declared_type` holds json / jsonb
+    /// (or a domain over one): only then is what it was assigned still the
+    /// JSON that was built, and not its text.
+    fn is_json_type(&self, declared_type: Option<OID>) -> bool {
+        declared_type.is_some_and(|oid| {
+            matches!(self.cx.composite_index.base_type(oid), JSON_OID | JSONB_OID)
+        })
     }
 
     fn kind_of_type(&self, type_oid: OID, is_record: bool) -> Kind {
@@ -491,10 +571,25 @@ impl<'a> Flow<'a> {
             if !return_not_null {
                 return_fields.clear();
             }
+            // JSON of a known shape whichever `RETURN` is taken. `RETURN
+            // NULL` returns no JSON at all, so it says nothing of the shape.
+            let return_json = if !self.f.returns_set && self.is_json_type(Some(self.f.return_type_oid)) {
+                self.returns
+                    .iter()
+                    .filter(|value| !value.null)
+                    .map(|value| value.json.as_deref().cloned())
+                    .collect::<Option<Vec<JsonNode>>>()
+                    .and_then(|shapes| shapes.into_iter().reduce(JsonNode::join))
+                    // Only ever NULL: nothing to describe.
+                    .filter(|json| json.shape != JsonShape::Never)
+            } else {
+                None
+            };
             return Inferred {
                 return_not_null,
                 out_not_null: Vec::new(),
                 return_fields,
+                return_json,
             };
         }
         let out_not_null = self
@@ -517,6 +612,7 @@ impl<'a> Flow<'a> {
             return_not_null: false,
             out_not_null,
             return_fields: BTreeSet::new(),
+            return_json: None,
         }
     }
 
@@ -560,21 +656,34 @@ impl<'a> Flow<'a> {
         if let Some(N::ColumnRef(col_ref)) = target.and_then(|n| n.node.as_ref()) {
             if let [name] = col_ref.fields.as_slice() {
                 if let Some(variable) = crate::ast::string_value(name).and_then(|name| vars.get(name)) {
-                    return AssignedValue {
-                        not_null: variable.not_null,
-                        fields: variable.fields.clone(),
-                    };
+                    return AssignedValue::of(variable);
                 }
             }
         }
-        let not_null = self
-            .columns(vars, &parsed)
-            .is_some_and(|columns| matches!(columns.as_slice(), [only] if only.nullability.is_not_null()));
+        let columns = self.columns(vars, &parsed);
+        let only = match columns.as_deref() {
+            Some([only]) => Some(only),
+            _ => None,
+        };
+        let not_null = only.is_some_and(|only| only.nullability.is_not_null());
         let fields = match target {
             Some(target) if not_null => self.row_fields(vars, target, row_type),
             _ => BTreeSet::new(),
         };
-        AssignedValue { not_null, fields }
+        let null = matches!(
+            target.map(crate::ast::strip_cast).and_then(|n| n.node.as_ref()),
+            Some(N::AConst(constant)) if constant.isnull
+        );
+        // What the expression builds; for a literal (`'{}'`, `'[]'::jsonb`),
+        // what it reads as, which counts where the value is kept as JSON;
+        // for `NULL`, no JSON.
+        let json = match only.and_then(|only| only.json.clone()) {
+            Some(json) => Some(json.closed()),
+            None if null => Some(JsonNode::of(JsonShape::Never)),
+            None => target.and_then(crate::view_nullability::json_literal),
+        }
+        .map(Arc::new);
+        AssignedValue { not_null, fields, json, null }
     }
 
     /// The fields of a row-valued expression that are not NULL.
@@ -639,6 +748,7 @@ impl<'a> Flow<'a> {
                 if let Some(variable) = vars.get_mut(name) {
                     variable.not_null = value.not_null || self.always_not_null.contains(name);
                     variable.fields = value.fields;
+                    variable.json = value.json.filter(|_| self.is_json_type(variable.declared_type));
                 }
             }
             Target::Field(name, field) => {
@@ -715,7 +825,7 @@ impl<'a> Flow<'a> {
                         } else {
                             BTreeSet::new()
                         };
-                        AssignedValue { not_null: true, fields }
+                        AssignedValue { not_null: true, fields, json: None, null: false }
                     }
                     (Some(columns), None) => AssignedValue {
                         not_null: true,
@@ -724,6 +834,8 @@ impl<'a> Flow<'a> {
                             .filter(|column| not_null(column) && !column.name.is_empty())
                             .map(|column| column.name.clone())
                             .collect(),
+                        json: None,
+                        null: false,
                     },
                 };
                 return vec![(targets[0].clone(), value)];
@@ -739,7 +851,13 @@ impl<'a> Flow<'a> {
                     Target::Field(..) => true,
                 };
                 let column = columns.and_then(|columns| columns.get(i));
-                (target.clone(), AssignedValue::scalar(known && column.is_some_and(not_null)))
+                let mut value = AssignedValue::scalar(known && column.is_some_and(not_null));
+                if let (Target::Var(_), true) = (target, known) {
+                    value.json = column
+                        .and_then(|column| column.json.clone())
+                        .map(|json| Arc::new(json.closed()));
+                }
+                (target.clone(), value)
             })
             .collect()
     }
@@ -921,10 +1039,7 @@ impl<'a> Flow<'a> {
                             .get("retvarno")
                             .and_then(|number| self.variable_number(Some(number)))
                             .and_then(|name| state.vars.get(&name))
-                            .map(|variable| AssignedValue {
-                                not_null: variable.not_null,
-                                fields: variable.fields.clone(),
-                            })
+                            .map(AssignedValue::of)
                             .unwrap_or_default(),
                     };
                     self.returns.push(value);
@@ -1032,7 +1147,11 @@ impl<'a> Flow<'a> {
             self.assign(&mut state.vars, &Target::Var(name), value);
         } else if path.starts_with('[') {
             // Storing an element never makes the array NULL, and says
-            // nothing new about it.
+            // nothing new about it. A subscripted jsonb is no longer the
+            // value that was built.
+            if let Some(variable) = state.vars.get_mut(&name) {
+                variable.json = None;
+            }
         } else {
             let fields: Vec<&str> = path[1..].split(['.', '[']).collect();
             let field = ident(fields[0]);
@@ -1108,7 +1227,7 @@ impl<'a> Flow<'a> {
         let mut head = state.vars;
         let mut breaks: Vec<Variables> = Vec::new();
         let mut settled = false;
-        for _ in 0..MAX_LOOP_PASSES {
+        for pass_number in 0..MAX_LOOP_PASSES {
             let mut pass = State::of(head.clone());
             match kind {
                 "PLpgSQL_stmt_fori" => {
@@ -1137,6 +1256,15 @@ impl<'a> Flow<'a> {
                 join_into(&mut next, vars);
             }
             breaks.extend(frame.breaks);
+            // A shape still changing after a few passes is being grown by
+            // the loop: it has no one shape.
+            if pass_number >= JSON_SETTLE_PASSES {
+                for (name, variable) in next.iter_mut() {
+                    if head.get(name).is_some_and(|before| before.json != variable.json) {
+                        variable.json = None;
+                    }
+                }
+            }
             if next == head {
                 settled = true;
                 break;
@@ -1233,6 +1361,7 @@ mod tests {
             default_is_null: false,
             nullable: true,
             nullable_due_to_join: false,
+            json: None,
         }
     }
 
@@ -1255,6 +1384,8 @@ mod tests {
             is_strict: false,
             return_not_null: false,
             return_fields_not_null: BTreeSet::new(),
+            return_json: None,
+            return_json_rounds: 0,
             is_procedure: false,
             overloaded: false,
             definition: format!(
@@ -1624,5 +1755,198 @@ mod tests {
             "declare v int := 0; begin for i in 1..2 loop v := i; end loop; for i in 1..2 loop v := i; end loop; return v; end",
         );
         assert!(infer_with(&loops, vec![]).unwrap().return_not_null);
+    }
+
+    /// The shape of the JSON `body` returns, rendered (`JsonNode`'s
+    /// `Display`); "none" when it has none. The function takes `p` and `q`
+    /// (integers) and returns jsonb.
+    fn returned_json(body: &str) -> String {
+        returned_json_with(body, vec![])
+    }
+
+    fn returned_json_with(body: &str, others: Vec<PgFn>) -> String {
+        let mut f = function(1, "f", &["p", "q"], &[], body);
+        f.return_type_oid = JSONB_OID;
+        f.definition = f.definition.replace("returns int", "returns jsonb");
+        infer_with(&f, others)
+            .expect("the body is analyzed")
+            .return_json
+            .map_or("none".to_string(), |json| json.to_string())
+    }
+
+    #[test]
+    fn returned_json_has_the_shape_every_return_builds() {
+        assert_eq!(
+            returned_json("declare v text := 'x'; begin return jsonb_build_object('id', p, 'label', v); end"),
+            "{id: #23|null, label: #25}"
+        );
+        // Two ways out: either shape.
+        assert_eq!(
+            returned_json(
+                "begin
+                   if p is null then return jsonb_build_object('error', 'none'); end if;
+                   return jsonb_build_object('id', p);
+                 end"
+            ),
+            "{error?: #25, id?: #23}"
+        );
+        // `RETURN NULL` returns no JSON; a value of unknown shape does.
+        assert_eq!(
+            returned_json(
+                "begin
+                   if p is null then return null; end if;
+                   return jsonb_build_object('id', p);
+                 end"
+            ),
+            "{id: #23}"
+        );
+        assert_eq!(
+            returned_json(
+                "declare v jsonb; begin
+                   select u.name::jsonb into v from users u where u.id = p;
+                   if q is null then return v; end if;
+                   return jsonb_build_object('id', p);
+                 end"
+            ),
+            "none"
+        );
+    }
+
+    #[test]
+    fn a_json_variable_holds_what_was_last_assigned_on_every_path() {
+        assert_eq!(
+            returned_json(
+                "declare v jsonb; n bigint; begin
+                   select count(*) into n from users;
+                   v := jsonb_build_object('count', n);
+                   v := v || jsonb_build_object('asked', p);
+                   return v;
+                 end"
+            ),
+            "{count: #20, asked: #23|null}"
+        );
+        // Changed on one path only, in a way that is not followed.
+        assert_eq!(
+            returned_json(
+                "declare v jsonb; begin
+                   v := jsonb_build_object('id', p);
+                   if q > 0 then v := jsonb_set(v, '{id}', '0'); end if;
+                   return v;
+                 end"
+            ),
+            "none"
+        );
+        // Grown in a loop: an array, of what cannot be said.
+        assert_eq!(
+            returned_json(
+                "declare v jsonb; begin
+                   v := jsonb_build_array(p);
+                   for i in 1..3 loop v := jsonb_build_array(v); end loop;
+                   return v;
+                 end"
+            ),
+            "[any|null]"
+        );
+        // A subscripted assignment changes the value.
+        assert_eq!(
+            returned_json(
+                "declare v jsonb; begin
+                   v := jsonb_build_object('id', p);
+                   v['id'] := '1';
+                   return v;
+                 end"
+            ),
+            "none"
+        );
+    }
+
+    #[test]
+    fn json_from_a_called_function_has_its_shape() {
+        let mut callee = function(2, "g", &["p"], &[], "begin return null; end");
+        callee.return_type_oid = JSONB_OID;
+        callee.return_json = Some(JsonNode::of(crate::json_shape::JsonShape::Array(Box::new(JsonNode::of(
+            crate::json_shape::JsonShape::Scalar(INT4),
+        )))));
+        assert_eq!(
+            returned_json_with("begin return jsonb_build_object('items', g(p)); end", vec![callee]),
+            "{items: [#23]|null}"
+        );
+    }
+
+    #[test]
+    fn a_json_variable_has_either_shape_where_two_paths_meet() {
+        assert_eq!(
+            returned_json(
+                "declare v jsonb; begin
+                   if p > 0 then v := jsonb_build_object('id', p);
+                   else v := jsonb_build_object('id', p, 'q', q); end if;
+                   return v;
+                 end"
+            ),
+            "{id: #23|null, q?: #23|null}"
+        );
+        // Never assigned on one path: NULL there, which is no JSON.
+        assert_eq!(
+            returned_json(
+                "declare v jsonb; begin
+                   if p > 0 then v := jsonb_build_object('id', p); end if;
+                   return v;
+                 end"
+            ),
+            "{id: #23|null}"
+        );
+        // Of unknown shape on one path: unknown.
+        assert_eq!(
+            returned_json(
+                "declare v jsonb; begin
+                   v := jsonb_build_object('id', p);
+                   if q > 0 then select u.name::jsonb into v from users u; end if;
+                   return v;
+                 end"
+            ),
+            "none"
+        );
+    }
+
+    #[test]
+    fn a_json_variable_built_up_from_a_literal() {
+        assert_eq!(
+            returned_json(
+                "declare v jsonb := '{}'; begin
+                   v := v || jsonb_build_object('id', p);
+                   if q > 0 then v := v || jsonb_build_object('q', q); end if;
+                   return v;
+                 end"
+            ),
+            "{id: #23|null, q?: #23|null}"
+        );
+        // An array an object is added to on every pass of a loop.
+        assert_eq!(
+            returned_json(
+                "declare v jsonb := '[]'::jsonb; r record; begin
+                   for r in select u.id from users u loop
+                     v := v || jsonb_build_object('user', p);
+                   end loop;
+                   return v;
+                 end"
+            ),
+            "[{user: #23|null}]"
+        );
+        assert_eq!(returned_json("begin if p > 0 then return '[]'; end if; return jsonb_build_array(p, p); end"), "[#23|null]");
+    }
+
+    #[test]
+    fn a_variable_that_is_not_json_holds_text() {
+        // Assigned JSON, a text variable holds its text: put into JSON
+        // again it is a string.
+        assert_eq!(
+            returned_json(
+                "declare v text; begin
+                   v := jsonb_build_object('id', p);
+                   return jsonb_build_object('payload', v);
+                 end"
+            ),
+            "{payload: #25}"
+        );
     }
 }

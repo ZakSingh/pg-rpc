@@ -20,6 +20,10 @@ const VOID_TYPE_OID: u32 = 2278;
 /// the body analysis.
 const RETURN_VALUE: &str = "return value";
 
+/// How many times the shape of the JSON a PL/pgSQL function returns may be
+/// refined before it is given up on (see [`PgFn::apply_inferred`]).
+const MAX_JSON_ROUNDS: usize = 8;
+
 #[derive(Debug)]
 pub struct PgFn {
     pub oid: OID,
@@ -37,6 +41,11 @@ pub struct PgFn {
     /// When a PL/pgSQL function returns a row: the fields its body proves
     /// are never NULL in it, for the functions that call it.
     pub return_fields_not_null: BTreeSet<String>,
+    /// When the function returns json / jsonb that its body builds: the
+    /// shape of that value (see [`crate::json_shape`]).
+    pub return_json: Option<crate::json_shape::JsonNode>,
+    /// How many times the PL/pgSQL analysis has changed `return_json`.
+    pub return_json_rounds: usize,
     pub is_procedure: bool,
     /// Other functions share this one's schema and name. Only this one is
     /// indexed, so a call by that name may mean a function with another
@@ -75,6 +84,9 @@ pub struct PgArg {
     /// from the nullable side of an outer join. A `prefix__` group whose
     /// members all have this set becomes `Option<Struct>`.
     pub nullable_due_to_join: bool,
+    /// For a json / jsonb OUT column of a SQL function: the shape of the
+    /// value its body builds (see [`crate::json_shape`]).
+    pub json: Option<crate::json_shape::JsonNode>,
 }
 
 /// The OUT parameters a function's comment lists in `@pgrpc_not_null(a, b)`
@@ -142,8 +154,13 @@ impl PgFn {
             return Ok(());
         }
         let scalar = self.out_args.is_empty();
-        if scalar && (self.returns_set || self.return_type_oid == VOID_TYPE_OID) {
-            // Rows of a set are never NULL-wrapped; void has no value.
+        let is_json = |oid: OID| {
+            matches!(composite_index.base_type(oid), crate::json_shape::JSON_OID | crate::json_shape::JSONB_OID)
+        };
+        // Rows of a set are never NULL-wrapped, and void has no value: the
+        // body of such a function is only read for the JSON it returns.
+        let shape_only = scalar && (self.returns_set || self.return_type_oid == VOID_TYPE_OID);
+        if shape_only && !is_json(self.return_type_oid) {
             return Ok(());
         }
 
@@ -162,12 +179,28 @@ impl PgFn {
         };
         let certain_row = self.returns_set || self.always_yields_a_row(&parsed.protobuf, rel_index);
 
+        // The arguments, for what a reference to one says: its type.
+        // Nothing is known NOT NULL about them. A column of the same name
+        // is the column, in a SQL function as in a PL/pgSQL one.
+        let arguments: crate::plpgsql_nullability::Variables = self
+            .args
+            .iter()
+            .map(|arg| {
+                let variable = crate::plpgsql_nullability::Variable {
+                    declared_type: Some(arg.type_oid),
+                    ..Default::default()
+                };
+                (arg.name.clone(), variable)
+            })
+            .collect();
+
         // Create analyzer
         let mut analyzer = crate::view_nullability::ViewNullabilityAnalyzer::new(
             rel_index,
             view_nullability_cache,
         )
-        .with_composite_index(composite_index);
+        .with_composite_index(composite_index)
+        .with_variables(&arguments);
 
         // The output columns: the OUT parameters, or the one returned value
         let column_names: Vec<String> = if scalar {
@@ -195,6 +228,24 @@ impl PgFn {
             nullability_map
         );
         let owner = format!("function {}.{}", self.schema, self.name);
+
+        // The JSON the last statement builds: the value returned (each
+        // row's, for a set), or the OUT columns that are JSON.
+        let mut shapes = analyzer.take_output_json_positional().into_iter();
+        drop(analyzer);
+        if scalar {
+            if is_json(self.return_type_oid) {
+                self.return_json = shapes.next().flatten().map(crate::json_shape::JsonNode::closed);
+            }
+        } else {
+            for out_arg in &mut self.out_args {
+                let shape = shapes.next().flatten();
+                out_arg.json = shape.filter(|_| is_json(out_arg.type_oid)).map(crate::json_shape::JsonNode::closed);
+            }
+        }
+        if shape_only {
+            return Ok(());
+        }
 
         if scalar {
             let inferred = certain_row
@@ -253,6 +304,17 @@ impl PgFn {
         }
         for field in &inferred.return_fields {
             changed |= self.return_fields_not_null.insert(field.clone());
+        }
+        // The shape of the JSON returned can become more precise as the
+        // functions called become known. One that feeds on its own result
+        // would grow for ever, so after a few rounds it is left as it is.
+        if inferred.return_json != self.return_json && self.return_json_rounds < MAX_JSON_ROUNDS {
+            self.return_json = inferred.return_json.clone();
+            self.return_json_rounds += 1;
+            if self.return_json_rounds == MAX_JSON_ROUNDS {
+                self.return_json = None;
+            }
+            changed = true;
         }
         changed
     }
@@ -361,6 +423,8 @@ impl PgFn {
             is_strict: row.try_get("is_strict")?,
             return_not_null: false,
             return_fields_not_null: BTreeSet::new(),
+            return_json: None,
+            return_json_rounds: 0,
             is_procedure: prokind == b'p' as i8, // 'p' for procedure, 'f' for function
             overloaded: row.try_get::<_, i64>("overload_count")? > 1,
             language,
@@ -481,6 +545,7 @@ fn parse_args(
                 default_is_null: null_defaults.get(i).copied().unwrap_or(false),
                 nullable: false, // IN parameters are never nullable in function signatures
                 nullable_due_to_join: false,
+                json: None,
             });
         }
 
@@ -496,6 +561,7 @@ fn parse_args(
                 has_default: false,
                 default_is_null: false,
                 nullable_due_to_join: false,
+                json: None,
             });
         }
     }
