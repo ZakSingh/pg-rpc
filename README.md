@@ -121,7 +121,7 @@ schema that no longer has a type in use) is deleted, with its directory of units
 pgrpc did not generate are left alone.
 
 `build()` returns what the run noticed that is not an error: `redundant_annotations()`,
-`redundant_casts()` and `stable_hints()`. The same is summarized on stderr.
+`redundant_casts()`, `redundant_query_types()` and `stable_hints()`. The same is summarized on stderr.
 
 ### Query targets
 
@@ -623,6 +623,12 @@ anything unproven is `:many`:
 The inference never claims fewer rows than the query can return (partial unique indexes,
 `OR` between different key values, window functions, set-returning functions, `RIGHT`
 and `FULL` joins all fall back to `:many`).
+
+A declared `:type` overrules the inference, so one that says what is inferred anyway
+does nothing but keep doing so after the query changes. Such a type is warned about,
+like a redundant annotation: the run prints the count, `RUST_LOG=pgrpc=warn` lists each
+with its file and line, and `build()` returns them as `redundant_query_types()`.
+`:execrows` is never inferred, so never reported.
 
 A query name may be defined only once across all query files; a duplicate is a generation
 error listing every definition.
