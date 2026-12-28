@@ -266,6 +266,23 @@ static ASSIGN_TARGET: LazyLock<Regex> = LazyLock::new(|| {
     .unwrap()
 });
 
+/// An `INTO` target as the parser names it. The parser has no catalog, so a
+/// local of a composite type is a scalar to it, and `INTO v.field` comes out
+/// as the variable `v` under the name `v.field`: a write to that field, not
+/// to the variable. (A scalar reached through its block's label, `block.v`,
+/// has the same form but another first word.)
+fn field_of_scalar(target: Target, written: Option<&str>) -> Target {
+    let Target::Var(variable) = &target else {
+        return target;
+    };
+    match written.and_then(|written| written.split_once('.')) {
+        Some((first, field)) if ident(first) == *variable && !field.contains('.') => {
+            Target::Field(variable.clone(), ident(field))
+        }
+        _ => target,
+    }
+}
+
 /// An identifier as Postgres reads it: folded to lower case unless quoted.
 fn ident(text: &str) -> String {
     let text = text.trim();
@@ -782,6 +799,7 @@ impl<'a> Flow<'a> {
                         .get(datum_number(field.get("varno")))
                         .cloned()
                         .flatten()
+                        .map(|target| field_of_scalar(target, field.get("name").and_then(Value::as_str)))
                         .ok_or_else(|| "an INTO target that is not a variable".to_string())
                 })
                 .collect();
@@ -1624,6 +1642,26 @@ mod tests {
         assert!(!returns_not_null(
             "declare u users; begin select * into strict u from users where id = p; u := null; return u.id; end"
         ));
+        // A local of a composite type is a scalar to the parser, which has
+        // no catalog. A field of it is still written on its own, by
+        // assignment or by INTO ...
+        let loaded = "declare u users; n int; begin select * into strict u from users where id = p;";
+        assert!(returns_not_null(&format!("{loaded} u.name := 1; return u.name; end")));
+        assert!(!returns_not_null(&format!("{loaded} u.name := 1; u.name := q; return u.name; end")));
+        assert!(returns_not_null(&format!(
+            "{loaded} select 1 into strict u.name from users where id = q; return u.name; end"
+        )));
+        assert!(!returns_not_null(&format!(
+            "{loaded} u.name := 1; select 1 into u.name from users where id = q; return u.name; end"
+        )));
+        // ... next to other targets, and without touching the variable or
+        // its other fields.
+        assert!(returns_not_null(&format!(
+            "{loaded} select 1, 2 into strict n, u.name from users where id = q; return u.name; end"
+        )));
+        assert!(returns_not_null(&format!(
+            "{loaded} select name into u.name from users where id = q; return u.email; end"
+        )));
     }
 
     #[test]

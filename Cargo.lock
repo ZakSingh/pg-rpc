@@ -1700,7 +1700,7 @@ dependencies = [
 [[package]]
 name = "pg_query"
 version = "6.1.0"
-source = "git+https://github.com/ZakSingh/pg_query.git?rev=f1624a88bcf260416b25badb8dc6e3dfb0680f78#f1624a88bcf260416b25badb8dc6e3dfb0680f78"
+source = "git+https://github.com/ZakSingh/pg_query.git?rev=64e05a01087f3a02f38fa1abd886cc99e433a746#64e05a01087f3a02f38fa1abd886cc99e433a746"
 dependencies = [
  "bindgen",
  "cc",
