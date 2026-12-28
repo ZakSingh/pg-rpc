@@ -11,7 +11,7 @@ path = "src/lib.rs"
 tokio-postgres = { version = "0.7.12", features = ["with-serde_json-1", "array-impls", "with-time-0_3", "with-uuid-1"] }
 serde = { version = "1.0.217", features = ["derive"] }
 serde_json = "1.0.135"
-pg_query = { git = "https://github.com/ZakSingh/pg_query.git", rev = "f1624a88bcf260416b25badb8dc6e3dfb0680f78" }
+pg_query = { git = "https://github.com/ZakSingh/pg_query.git", rev = "64e05a01087f3a02f38fa1abd886cc99e433a746" }
 thiserror = "2.0.11"
 anyhow = "1.0.95"
 regex = "1.11.1"
