@@ -246,6 +246,28 @@ fn queries_are_values_behind_one_trait() {
     // A query's struct takes its name whatever that name is.
     assert!(!queries::Type.exec(&client).await.expect("type").is_empty());
 
+    // Read-only queries run together as a tuple: one round trip, the
+    // outputs in order, behind the same trait.
+    let together = (queries::ThingLabel { id: 1 }, queries::ThingIds, queries::StableLabel { id: 1 });
+    let (label, ids, stable) = assert_send(together.exec(&client)).await.expect("tuple exec");
+    assert_eq!((label.as_str(), ids, stable.as_deref()), ("one", vec![1], Some("one")));
+    let ((label, ids), name, read_only) = run(&(queries::ThingLabel { id: 1 }, queries::ThingIds), &client)
+        .await
+        .expect("generic tuple exec");
+    assert_eq!((label.as_str(), ids, name, read_only), ("one", vec![1], "tuple", true));
+    // The first error is the tuple's, as the shared error; the connection
+    // is fit for use afterwards.
+    match (queries::ThingIds, queries::ThingLabel { id: 9 }, queries::Labelled).exec(&client).await {
+        Err(PgRpcError::NoRows { item }) => assert_eq!(item, "thing_label"),
+        other => panic!("expected NoRows from the tuple, got {other:?}"),
+    }
+    assert_eq!(queries::ThingIds.exec(&client).await.expect("after a failed tuple"), vec![1]);
+    // Eight is the most.
+    let eight = (
+        queries::ThingIds, queries::ThingIds, queries::ThingIds, queries::ThingIds,
+        queries::ThingIds, queries::ThingIds, queries::ThingIds, queries::Labelled,
+    );
+    assert_eq!(eight.exec(&client).await.expect("eight").7.len(), 1);
     // What READ_ONLY promises: the statement runs in a read-only transaction.
     client.batch_execute("begin read only").await.expect("begin");
     let (ids, _, _) = run(&queries::ThingIds, &client).await.expect("read-only select");
@@ -260,6 +282,25 @@ fn queries_are_values_behind_one_trait() {
     client.batch_execute("rollback").await.expect("rollback");
 "#,
         );
+
+        // A tuple with a query that writes does not compile.
+        let name = "tuple_with_a_write";
+        crate::integration::compile_helpers::add_test_binary(
+            project.path(),
+            name,
+            &crate::integration::run_helpers::binary_source(
+                name,
+                "use test_project::runtime::Query;",
+                r#"
+    let _ = (queries::ThingIds, queries::AddThing { id: 5, label: "five" }).exec(&client).await;
+"#,
+            ),
+        );
+        let output = crate::integration::compile_helpers::compile_and_run_with_args(project.path(), name, &[conn_string]);
+        let stderr = String::from_utf8_lossy(&output.stderr);
+        assert!(!output.status.success(), "a tuple with a write should not compile");
+        assert!(stderr.contains("queries run together as a tuple must all be READ_ONLY"), "{stderr}");
+
     });
 }
 

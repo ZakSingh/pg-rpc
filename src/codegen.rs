@@ -304,6 +304,83 @@ pub mod json_as {
 }
 "#;
 
+/// `Query` for tuples of queries, appended to the `runtime` module.
+const QUERY_TUPLES: &str = r#"
+/// Several read-only queries run as one: `(a, b, c).exec(&client)` sends
+/// them all before waiting for the first answer, so the connection makes
+/// one round trip where running them in turn makes one each. The outputs
+/// come back as a tuple in the same order; the first error ends the wait,
+/// as the shared `PgRpcError`.
+///
+/// Every query of the tuple has to be `READ_ONLY`, which is checked when
+/// the tuple is compiled. The statements are all on their way before any
+/// has failed, so one that writes would be applied though the call as a
+/// whole reports another's error.
+macro_rules! query_tuple {
+    ($(($query:ident, $index:tt, $future:ident, $output:ident)),+) => {
+        impl<$($query),+> Query for ($($query,)+)
+        where
+            $($query: Query + Sync, $query::Output: Send,)+
+        {
+            type Output = ($($query::Output,)+);
+            type Error = super::errors::PgRpcError;
+            /// A tuple has no name of its own.
+            const NAME: &'static str = "tuple";
+            const READ_ONLY: bool = $($query::READ_ONLY)&&+;
+
+            fn exec<Client: GenericClient>(
+                &self,
+                client: &Client,
+            ) -> impl std::future::Future<Output = Result<Self::Output, Self::Error>> + Send {
+                const {
+                    assert!(
+                        $($query::READ_ONLY)&&+,
+                        "queries run together as a tuple must all be READ_ONLY"
+                    )
+                };
+                async move {
+                    use std::future::Future;
+                    use std::task::Poll;
+                    $(
+                        let mut $future = std::pin::pin!(Query::exec(&self.$index, client));
+                        let mut $output = None;
+                    )+
+                    // Polled in order, so the statements are sent in order.
+                    std::future::poll_fn(|cx| -> Poll<Result<(), Self::Error>> {
+                        $(
+                            if $output.is_none() {
+                                if let Poll::Ready(result) = $future.as_mut().poll(cx) {
+                                    let result: Result<$query::Output, $query::Error> = result;
+                                    match result {
+                                        Ok(value) => $output = Some(value),
+                                        Err(error) => return Poll::Ready(Err(error.into())),
+                                    }
+                                }
+                            }
+                        )+
+                        if $($output.is_some())&&+ {
+                            Poll::Ready(Ok(()))
+                        } else {
+                            Poll::Pending
+                        }
+                    })
+                    .await?;
+                    Ok(($($output.expect("every query has finished"),)+))
+                }
+            }
+        }
+    };
+}
+
+query_tuple!((A, 0, fa, a), (B, 1, fb, b));
+query_tuple!((A, 0, fa, a), (B, 1, fb, b), (C, 2, fc, c));
+query_tuple!((A, 0, fa, a), (B, 1, fb, b), (C, 2, fc, c), (D, 3, fd, d));
+query_tuple!((A, 0, fa, a), (B, 1, fb, b), (C, 2, fc, c), (D, 3, fd, d), (E, 4, fe, e));
+query_tuple!((A, 0, fa, a), (B, 1, fb, b), (C, 2, fc, c), (D, 3, fd, d), (E, 4, fe, e), (F, 5, ff, f));
+query_tuple!((A, 0, fa, a), (B, 1, fb, b), (C, 2, fc, c), (D, 3, fd, d), (E, 4, fe, e), (F, 5, ff, f), (G, 6, fg, g));
+query_tuple!((A, 0, fa, a), (B, 1, fb, b), (C, 2, fc, c), (D, 3, fd, d), (E, 4, fe, e), (F, 5, ff, f), (G, 6, fg, g), (H, 7, fh, h));
+"#;
+
 /// Codegen for the shared `datetime_serde` module: the `date_serde` and
 /// `timestamp_serde` codecs for `time::Date` and `time::PrimitiveDateTime`.
 fn generate_datetime_serde_module() -> TokenStream {
@@ -673,6 +750,7 @@ fn shared_modules(
 /// span is created by the query's `exec`, because a span's name is fixed
 /// where the macro is written.
 fn generate_runtime_module(config: &Config) -> TokenStream {
+    let query_tuples: TokenStream = QUERY_TUPLES.parse().expect("the tuple impls are Rust");
     let (span_param, instrument, instrument_use) = if config.tracing {
         (
             quote! { span: tracing::Span, },
@@ -761,6 +839,8 @@ fn generate_runtime_module(config: &Config) -> TokenStream {
                 client: &C,
             ) -> impl std::future::Future<Output = Result<Self::Output, Self::Error>> + Send;
         }
+
+        #query_tuples
 
         /// Every row `sql` returns.
         pub async fn query<C: GenericClient>(

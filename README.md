@@ -1046,6 +1046,33 @@ pub trait Query {
 
 Calling a query does not need the trait in scope; the struct has an `exec` of its own.
 
+**Several at once.** A tuple of up to eight queries is a query too. Its `exec` sends
+every statement before it waits for the first answer, so a page that needs four reads
+waits for the connection once, not four times (twice the first time a connection sees
+them, while they are prepared):
+
+```rust
+use generated::runtime::Query;
+
+let (item, seller, offers) = (
+    queries::GetItem { item_id },
+    queries::GetSeller { account_id },
+    queries::ListOffers { item_id },
+)
+    .exec(&client)
+    .await?;
+```
+
+The outputs come back in order. The error is the shared `PgRpcError`, the first one any
+of the queries reports. The trait has to be in scope, as a tuple has no `exec` of its
+own. The statements still run one after another on the server, on the one connection:
+what is saved is the waiting in between.
+
+Every query of the tuple must be `READ_ONLY` (below), and a tuple with one that is not
+does not compile: the error names the tuple at the line that runs it. By the time one
+statement has failed the others are already sent, so a write among them would be
+applied while the call reported a failure.
+
 `READ_ONLY` says the statement runs in a read-only transaction, which is what a read
 replica offers. With it, one function decides where every query goes:
 
