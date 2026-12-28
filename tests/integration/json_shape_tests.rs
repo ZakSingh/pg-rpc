@@ -152,6 +152,12 @@ const QUERIES: &str = indoc! {"
              'best', max(b.rating)) as stats
     from j.book b;
 
+    -- name: price_totals :one
+    select jsonb_build_object(
+             'total', sum((b.price).amount),
+             'amounts', jsonb_agg((b.price).amount order by b.id)) as totals
+    from j.book b;
+
     -- name: ratings :one
     select coalesce(jsonb_agg(b.rating order by b.id), '[]') from j.book b;
 
@@ -238,6 +244,13 @@ fn json_built_by_queries_is_decoded_into_generated_types() {
             assert!(stats.contains(expected), "missing `{expected}` in:\n{stats}");
         }
         assert!(source("ratings").contains("Result<Vec<Option<f64>>, RatingsError>"));
+        let totals = source("price_totals");
+        for expected in [
+            "pub total: Option<rust_decimal::Decimal>,",
+            "pub amounts: Option<Vec<Option<rust_decimal::Decimal>>>,",
+        ] {
+            assert!(totals.contains(expected), "missing `{expected}` in:\n{totals}");
+        }
         // A stored value may be the JSON `null`: dropped by strip_nulls,
         // NULL as text.
         let extras = source("book_extras");
@@ -338,6 +351,18 @@ fn json_built_by_queries_is_decoded_into_generated_types() {
     assert!(missing.book.is_none());
 
     assert_eq!(queries::AuthorPair { id: 2 }.exec(&client).await.expect("pair"), (2, "Bo".to_string()));
+
+    // A numeric is read from a number and written as one, where `Decimal`
+    // alone would write a string.
+    let totals = queries::PriceTotals.exec(&client).await.expect("totals");
+    let twelve_fifty: rust_decimal::Decimal = "12.5".parse().unwrap();
+    assert_eq!(totals.total, Some(twelve_fifty));
+    let json = serde_json::to_value(&totals).expect("serialize totals");
+    assert_eq!(json["total"], serde_json::json!(12.5));
+    assert!(json["amounts"][0].is_number(), "{json}");
+    assert!(json["amounts"][1].is_null(), "{json}");
+    let again: queries::PriceTotalsTotals = serde_json::from_value(json).expect("read back");
+    assert_eq!(again.total, Some(twelve_fifty));
 
     let stats = queries::BookStats.exec(&client).await.expect("stats");
     let ratings = stats.ratings.clone().expect("ratings");
