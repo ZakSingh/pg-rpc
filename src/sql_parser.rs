@@ -38,8 +38,10 @@ impl FromStr for QueryType {
 
 #[derive(Debug, Clone)]
 pub enum ParameterSpec {
-    /// Named parameter: :param_name (use @pgrpc_nullable annotation for nullable params)
-    Named { name: String, position: usize, nullable: bool },
+    /// Named parameter: :param_name. `nullable` is `@pgrpc_nullable` naming
+    /// it, `not_null` is `@pgrpc_not_null`: the two ways to overrule what is
+    /// inferred for it.
+    Named { name: String, position: usize, nullable: bool, not_null: bool },
     /// Positional parameter: $N
     Positional { position: usize },
 }
@@ -59,7 +61,8 @@ pub struct ParsedQuery {
     pub file_path: PathBuf,
     /// Line number in file
     pub line_number: usize,
-    /// Column names annotated as NOT NULL with @pgrpc_not_null(col1, col2)
+    /// Names annotated as NOT NULL with @pgrpc_not_null(a, b): result
+    /// columns, and parameters (which are also marked in `parameters`).
     pub not_null_annotations: HashSet<String>,
     /// Parameter names annotated as nullable with @pgrpc_nullable(param1, param2)
     pub nullable_param_annotations: HashSet<String>,
@@ -251,6 +254,26 @@ impl SqlParser {
                         )
                     })?;
 
+                // `@pgrpc_not_null` names result columns and parameters
+                // alike. Which of its names are columns is not known before
+                // the statement is prepared; the parameters are marked here.
+                let mut parameters = parameters;
+                for parameter in &mut parameters {
+                    if let ParameterSpec::Named { name: param, nullable, not_null, .. } = parameter {
+                        *not_null = not_null_annotations.contains(param);
+                        if *nullable && *not_null {
+                            return Err(anyhow!(
+                                "Query '{}' at {}:{}: parameter `{}` is named by both @pgrpc_nullable \
+                                 and @pgrpc_not_null",
+                                name,
+                                file_path.display(),
+                                line_number,
+                                param
+                            ));
+                        }
+                    }
+                }
+
                 queries.push(ParsedQuery {
                     name,
                     explicit_query_type,
@@ -413,6 +436,7 @@ impl SqlParser {
                     name: name.clone(),
                     position,
                     nullable: nullable_annotations.contains(name),
+                    not_null: false,
                 },
                 // A number that never appears still occupies its position.
                 None => ParameterSpec::Positional { position },
@@ -496,7 +520,7 @@ DELETE FROM authors WHERE id = :author_id;
         assert_eq!(params.len(), 2);
 
         match &params[0] {
-            ParameterSpec::Named { name, position, nullable } => {
+            ParameterSpec::Named { name, position, nullable, .. } => {
                 assert_eq!(name, "user_id");
                 assert_eq!(*position, 1);
                 assert!(!*nullable);
@@ -505,7 +529,7 @@ DELETE FROM authors WHERE id = :author_id;
         }
 
         match &params[1] {
-            ParameterSpec::Named { name, position, nullable } => {
+            ParameterSpec::Named { name, position, nullable, .. } => {
                 assert_eq!(name, "status");
                 assert_eq!(*position, 2);
                 assert!(!*nullable);
@@ -606,7 +630,7 @@ RETURNING *;
         assert_eq!(params.len(), 2);
 
         match &params[0] {
-            ParameterSpec::Named { name, position, nullable } => {
+            ParameterSpec::Named { name, position, nullable, .. } => {
                 assert_eq!(name, "user_id");
                 assert_eq!(*position, 1);
                 assert!(!*nullable);
@@ -629,7 +653,7 @@ RETURNING *;
         assert_eq!(params.len(), 2);
 
         match &params[0] {
-            ParameterSpec::Named { name, position, nullable } => {
+            ParameterSpec::Named { name, position, nullable, .. } => {
                 assert_eq!(name, "user_id");
                 assert_eq!(*position, 1);
                 assert!(!*nullable);
@@ -638,7 +662,7 @@ RETURNING *;
         }
 
         match &params[1] {
-            ParameterSpec::Named { name, position, nullable } => {
+            ParameterSpec::Named { name, position, nullable, .. } => {
                 assert_eq!(name, "email");
                 assert_eq!(*position, 2);
                 assert!(*nullable);
@@ -661,7 +685,7 @@ RETURNING *;
         assert_eq!(params.len(), 2);
 
         match &params[0] {
-            ParameterSpec::Named { name, position, nullable } => {
+            ParameterSpec::Named { name, position, nullable, .. } => {
                 assert_eq!(name, "user_id");
                 assert_eq!(*position, 1);
                 assert!(*nullable);
@@ -743,6 +767,37 @@ UPDATE users SET name = :name WHERE id = :id;
             assert!(err.contains(expected), "{annotation}: {err}");
             assert!(err.contains("GetUser"), "{err}");
         }
+    }
+
+    #[test]
+    fn not_null_marks_the_parameters_it_names() {
+        let parser = SqlParser::new();
+        let parsed = parser
+            .parse_content(
+                "-- name: q :one\n-- @pgrpc_not_null(note, total)\nselect :note::text as total, :other::int;\n",
+                PathBuf::from("q.sql"),
+            )
+            .unwrap();
+        let marked: Vec<(String, bool)> = parsed[0]
+            .parameters
+            .iter()
+            .map(|spec| match spec {
+                ParameterSpec::Named { name, not_null, .. } => (name.clone(), *not_null),
+                ParameterSpec::Positional { .. } => unreachable!(),
+            })
+            .collect();
+        assert_eq!(marked, vec![("note".to_string(), true), ("other".to_string(), false)]);
+        // `total` is left for the result columns.
+        assert!(parsed[0].not_null_annotations.contains("total"));
+
+        let err = parser
+            .parse_content(
+                "-- name: q :exec\n-- @pgrpc_not_null(note)\n-- @pgrpc_nullable(note)\nselect :note::text;\n",
+                PathBuf::from("q.sql"),
+            )
+            .unwrap_err()
+            .to_string();
+        assert!(err.contains("both @pgrpc_nullable and @pgrpc_not_null"), "{err}");
     }
 
     #[test]

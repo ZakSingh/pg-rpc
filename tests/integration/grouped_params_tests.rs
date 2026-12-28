@@ -41,6 +41,13 @@ fn groups_of_parameters_are_structs_and_rows() {
                         :touches__clicks::bigint[])
                    as t(visitor_id, code, kind, landing_url, referrer_url, clicks);
 
+            -- name: record_required_touches :execrows
+            -- @pgrpc_not_null(touches__referrer_url, source)
+            insert into g.touch (visitor_id, code, kind, landing_url, referrer_url, source)
+            select t.visitor_id, 'x', 'direct', '/', t.referrer_url, coalesce(:source, 'web')
+            from unnest(:touches__visitor_id::int[], :touches__referrer_url::text[])
+                   as t(visitor_id, referrer_url);
+
             -- name: touches_and_places :one
             with touched as (
                 insert into g.touch (visitor_id, code, kind, landing_url)
@@ -139,6 +146,18 @@ fn groups_of_parameters_are_structs_and_rows() {
         .await
         .expect("no touches");
     assert_eq!(none, 0);
+
+    // `@pgrpc_not_null` on parameters: a row field written to a nullable
+    // column and a parameter with a fallback are both required.
+    let required = queries::RecordRequiredTouches {
+        touches: &[queries::RecordRequiredTouchesTouches { visitor_id: 8, referrer_url: "https://r.example" }],
+        source: "ad",
+    }
+    .exec(&client)
+    .await
+    .expect("required touches");
+    assert_eq!(required, 1);
+    client.execute("delete from g.touch where visitor_id = 8", &[]).await.expect("tidy");
 
     // Two row groups and a plain parameter in one statement.
     let counts = queries::TouchesAndPlaces {
@@ -240,6 +259,23 @@ fn clashing_parameter_and_group_names_are_errors() {
             "-- name: clash :exec\nupdate g.place set city = :a__b::text, zip = :a::text;\n",
         );
         assert!(err.contains("`a` would be both a parameter and a group"), "{err}");
+
+        // `@pgrpc_not_null` names a result column or a parameter, not both and not neither.
+        let err = generation_error(
+            conn_string,
+            "-- name: q :exec\n-- @pgrpc_not_null(nothing)\nupdate g.place set zip = :zip;\n",
+        );
+        assert!(err.contains("`nothing`, which is not a parameter"), "{err}");
+        let err = generation_error(
+            conn_string,
+            "-- name: q :many\n-- @pgrpc_not_null(nothing)\nselect zip from g.place where city = :city;\n",
+        );
+        assert!(err.contains("`nothing`, which is neither a result column nor a parameter"), "{err}");
+        let err = generation_error(
+            conn_string,
+            "-- name: q :many\n-- @pgrpc_not_null(zip)\nselect zip from g.place where zip = :zip;\n",
+        );
+        assert!(err.contains("`zip`, which is both a result column and a parameter"), "{err}");
 
         let err = generation_error(
             conn_string,
