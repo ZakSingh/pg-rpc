@@ -268,6 +268,27 @@ fn queries_are_values_behind_one_trait() {
         queries::ThingIds, queries::ThingIds, queries::ThingIds, queries::Labelled,
     );
     assert_eq!(eight.exec(&client).await.expect("eight").7.len(), 1);
+    // `exec_unchecked` runs any queries together: here a read through a
+    // function left VOLATILE, which `exec` would not compile with.
+    {
+        use test_project::runtime::Queries;
+        let (ids, peeked) = assert_send((queries::ThingIds, queries::Peeked { id: 1 }).exec_unchecked(&client))
+            .await
+            .expect("unchecked tuple");
+        assert_eq!((ids, peeked.as_deref()), (vec![1], Some("one")));
+        // Writes too, and they are all applied in a transaction or not at all.
+        client.batch_execute("begin").await.expect("begin");
+        let failed = (
+            queries::AddThing { id: 7, label: "seven" },
+            queries::AddThing { id: 1, label: "taken" },
+        )
+            .exec_unchecked(&client)
+            .await;
+        assert!(failed.is_err(), "the second insert repeats a key");
+        client.batch_execute("rollback").await.expect("rollback");
+        assert_eq!(queries::ThingIds.exec(&client).await.expect("ids"), vec![1]);
+    }
+
     // What READ_ONLY promises: the statement runs in a read-only transaction.
     client.batch_execute("begin read only").await.expect("begin");
     let (ids, _, _) = run(&queries::ThingIds, &client).await.expect("read-only select");
@@ -299,7 +320,7 @@ fn queries_are_values_behind_one_trait() {
         let output = crate::integration::compile_helpers::compile_and_run_with_args(project.path(), name, &[conn_string]);
         let stderr = String::from_utf8_lossy(&output.stderr);
         assert!(!output.status.success(), "a tuple with a write should not compile");
-        assert!(stderr.contains("queries run together as a tuple must all be READ_ONLY"), "{stderr}");
+        assert!(stderr.contains("queries run together as a tuple must all be READ_ONLY (or use exec_unchecked)"), "{stderr}");
 
     });
 }
