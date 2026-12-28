@@ -34,6 +34,17 @@ pub struct QueryParam {
     /// Whether the column has a DEFAULT constraint.
     /// When true and the column is NOT NULL, passing None will emit DEFAULT instead of NULL.
     pub has_default: bool,
+    /// Set for an array that is one field of a row group: the `:rows__field`
+    /// parameters that one `unnest(...)` call turns back into rows. The
+    /// caller passes the rows and this array is built from their `field`.
+    pub row_field: Option<RowField>,
+}
+
+/// What is known of one field of a row group (see [`QueryParam::row_field`]).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct RowField {
+    /// A row may hold NULL here: the array's elements are `Option`.
+    pub nullable: bool,
 }
 
 #[derive(Debug, Clone, PartialEq)]
@@ -76,6 +87,8 @@ struct ParamInfo {
     /// compared with (which keeps a domain). `None`: what Postgres reports.
     inferred_type: Option<OID>,
     has_default: bool,
+    /// See [`QueryParam::row_field`].
+    row_field: Option<RowField>,
 }
 
 impl ParamInfo {
@@ -282,6 +295,7 @@ impl<'a> QueryIntrospector<'a> {
                     nullable: false,
                     inferred_type: None,
                     has_default: false,
+                    row_field: None,
                 });
 
                 QueryParam {
@@ -292,9 +306,30 @@ impl<'a> QueryIntrospector<'a> {
                     position: i + 1,
                     nullable: info.nullable,
                     has_default: info.has_default,
+                    row_field: info.row_field,
                 }
             })
             .collect();
+
+        // A row group is read back by `unnest`, so its fields are arrays.
+        // (`unnest` also takes a few things that are not, a `tsvector` for
+        // one; such a group is left as the plain parameters it is.)
+        let mut params = params;
+        let not_arrays: std::collections::HashSet<String> = params
+            .iter()
+            .zip(stmt.params())
+            .filter(|(param, ty)| {
+                param.row_field.is_some() && !matches!(ty.kind(), postgres::types::Kind::Array(_))
+            })
+            .filter_map(|(param, _)| param_group(&param.name).map(str::to_string))
+            .collect();
+        for param in &mut params {
+            if param_group(&param.name).is_some_and(|group| not_arrays.contains(group)) {
+                if let Some(field) = param.row_field.take() {
+                    param.nullable = field.nullable;
+                }
+            }
+        }
 
         // Get return columns using statement metadata
         let mut inferred_columns = None;
@@ -540,10 +575,12 @@ impl<'a> QueryIntrospector<'a> {
     /// The declared type of the catalog column or function result a value is
     /// read from.
     fn source_type(&self, source: crate::view_nullability::ColumnSource) -> Option<OID> {
-        if source.of_function {
-            self.fn_index.result_type(source.rel_oid, &source.column)
-        } else {
-            self.rel_index.column_type(source.rel_oid, &source.column)
+        use crate::view_nullability::SourceKind;
+        match source.kind {
+            SourceKind::Function => self.fn_index.result_type(source.rel_oid, &source.column),
+            SourceKind::Column => self.rel_index.column_type(source.rel_oid, &source.column),
+            // Postgres reports the type of what is read out of a parameter.
+            SourceKind::ArrayParam => None,
         }
     }
 
@@ -863,6 +900,20 @@ impl<'a> QueryIntrospector<'a> {
             .map(|parsed| self.params_for_null_default_args(parsed))
             .unwrap_or_default();
 
+        // The arrays that are the fields of a row group
+        let row_fields = parse_result
+            .map(|parsed| row_group_params(parsed, param_specs))
+            .unwrap_or_default();
+
+        // What the statement does with their elements, read back by `unnest`
+        let (element_targets, element_contexts) = match (parse_result, analysis) {
+            (Some(parsed), Some(analysis)) if !row_fields.is_empty() => (
+                extract_element_targets(parsed, analysis),
+                element_null_contexts(parsed, analysis),
+            ),
+            _ => Default::default(),
+        };
+
         let mut param_info = Vec::new();
         // Whether each name was written by the author (`:name`) or inferred.
         let mut inferred_name = Vec::new();
@@ -927,9 +978,45 @@ impl<'a> QueryIntrospector<'a> {
                 .or_else(|| compared_column.map(|compared| compared.column.clone()))
                 .unwrap_or_else(|| format!("param_{}", position));
 
+            // Only a name the author wrote puts a parameter in a group
+            // (`param_group`): one taken from a column (`product__name`, of
+            // a view with column groups) is kept flat. It is the same name
+            // in Rust either way.
+            let name = if inferred {
+                name.split('_').filter(|part| !part.is_empty()).join("_")
+            } else {
+                name
+            };
+
             // (Kept from the original behavior: with neither a spec nor a
             // compared column, a parameter gets no default handling.)
             let has_default = has_default && (spec.is_some() || has_column);
+
+            // A field of a row group is an array the caller never sees: what
+            // can be NULL is the field in one row, an element. The array
+            // itself is always sent.
+            //
+            // It may be NULL on the grounds a parameter may: the statement
+            // expects it to be (`coalesce`, `IS NULL`, `nullif`), or writes
+            // it only to columns that accept NULL.
+            if row_fields.contains(&position) {
+                let written_nullable = element_targets.get(&position).is_some_and(|t| {
+                    !t.columns.is_empty() && t.columns.iter().all(|c| self.column_allows_null(c))
+                });
+                let inferred_nullable = written_nullable || element_contexts.contains(&position);
+                if report && explicit_nullable && inferred_nullable {
+                    self.diagnostics.redundant_nullable(&format!("query {query_name}"), &name);
+                }
+                param_info.push(ParamInfo {
+                    name,
+                    nullable: false,
+                    inferred_type,
+                    has_default: false,
+                    row_field: Some(RowField { nullable: explicit_nullable || inferred_nullable }),
+                });
+                inferred_name.push(inferred);
+                continue;
+            }
 
             if report && explicit_nullable && nullable {
                 self.diagnostics.redundant_nullable(&format!("query {query_name}"), &name);
@@ -940,6 +1027,7 @@ impl<'a> QueryIntrospector<'a> {
                 nullable: explicit_nullable || nullable,
                 inferred_type,
                 has_default,
+                row_field: None,
             });
             inferred_name.push(inferred);
         }
@@ -1092,6 +1180,66 @@ struct ParamTargets {
     /// place it appears in the statement is a bare VALUES item or SET value.
     /// (`SELECT DEFAULT`, `DEFAULT::int` and `WHERE x = DEFAULT` are errors.)
     default_capable: bool,
+}
+
+/// The group a parameter name puts it in: `touches` for `touches__gclid`.
+/// The name is split at its first `__`, as result columns are.
+pub(crate) fn param_group(name: &str) -> Option<&str> {
+    name.split_once("__")
+        .filter(|(group, field)| !group.is_empty() && !field.is_empty())
+        .map(|(group, _)| group)
+}
+
+/// The parameters that are fields of a row group: those of a group
+/// (`:touches__visitor_id`, `:touches__gclid`) whose every parameter is an
+/// argument of one `unnest(...)` call. That call is where Postgres reads the
+/// arrays side by side as rows, so the group is rows to the caller as well.
+/// A parameter may be used elsewhere in the statement too.
+///
+/// A group that is not all in one such call is an ordinary nested struct.
+fn row_group_params(
+    parse_result: &pg_query::ParseResult,
+    specs: &[ParameterSpec],
+) -> std::collections::HashSet<usize> {
+    let mut groups: BTreeMap<&str, Vec<usize>> = BTreeMap::new();
+    for spec in specs {
+        if let ParameterSpec::Named { name, position, .. } = spec {
+            if let Some(group) = param_group(name) {
+                groups.entry(group).or_default().push(*position);
+            }
+        }
+    }
+    if groups.is_empty() {
+        return Default::default();
+    }
+
+    // The parameters each `unnest` call is given directly.
+    let mut calls: Vec<Vec<usize>> = Vec::new();
+    walk_statements(parse_result, &mut |node| {
+        if let N::FuncCall(call) = node {
+            if is_unnest(&call.funcname) {
+                calls.push(call.args.iter().filter_map(extract_param_position).collect());
+            }
+        }
+    });
+
+    groups
+        .into_values()
+        .filter(|fields| calls.iter().any(|call| fields.iter().all(|p| call.contains(p))))
+        .flatten()
+        .collect()
+}
+
+/// Whether a function name is the builtin `unnest`.
+fn is_unnest(funcname: &[pb::Node]) -> bool {
+    let name: Vec<&str> = funcname
+        .iter()
+        .filter_map(|part| match &part.node {
+            Some(N::String(s)) => Some(s.sval.as_str()),
+            _ => None,
+        })
+        .collect();
+    matches!(name.as_slice(), ["unnest"] | ["pg_catalog", "unnest"])
 }
 
 /// Extract ParamRef position from a node (handles TypeCast wrapping)
@@ -1443,13 +1591,141 @@ fn compared_columns(parse_result: &pg_query::ParseResult) -> HashMap<usize, Comp
 /// - `INSERT INTO t (a, b) SELECT $1, $2 ...`: the select list, by position.
 /// - `UPDATE t SET a = $1`, and the same in `ON CONFLICT DO UPDATE SET`.
 fn extract_param_targets(parse_result: &pg_query::ParseResult) -> HashMap<usize, ParamTargets> {
+    written_columns(parse_result, &extract_param_position)
+}
+
+/// The columns each parameter's elements are written to, for the array
+/// parameters a statement reads with `unnest` in FROM: `insert into t (a)
+/// select u.a from unnest($1) as u(a)` writes the elements of `$1` to `t.a`.
+/// The value written is a reference to the unnested column, with or without
+/// casts, however many CTEs and subqueries it has come through; or the
+/// columns of `select * from unnest(...)` in order.
+fn extract_element_targets(
+    parse_result: &pg_query::ParseResult,
+    analysis: &StatementAnalysis,
+) -> HashMap<usize, ParamTargets> {
+    let mut targets = written_columns(parse_result, &|value| element_param(value, analysis));
+
+    walk_statements(parse_result, &mut |node| {
+        let N::InsertStmt(insert) = node else { return };
+        let Some(relation) = &insert.relation else { return };
+        let Some(N::SelectStmt(select)) = insert.select_stmt.as_deref().and_then(|s| s.node.as_ref())
+        else {
+            return;
+        };
+        let star = match select.target_list.as_slice() {
+            [target] => matches!(
+                &target.node,
+                Some(N::ResTarget(t)) if t.indirection.is_empty()
+                    && t.val.as_deref().is_some_and(|v| match &v.node {
+                        // `*` alone, not `u.*`
+                        Some(N::ColumnRef(c)) => c.fields.len() == 1 && ast::is_star(v),
+                        _ => false,
+                    })
+            ),
+            _ => false,
+        };
+        let [from] = select.from_clause.as_slice() else { return };
+        let Some(N::RangeFunction(range_fn)) = &from.node else { return };
+        let [function] = range_fn.functions.as_slice() else { return };
+        // One function of a `ROWS FROM` list: [call, column definitions].
+        let call = match &function.node {
+            Some(N::List(list)) => list.items.first().and_then(|item| match &item.node {
+                Some(N::FuncCall(call)) => Some(call),
+                _ => None,
+            }),
+            _ => None,
+        };
+        let Some(call) = call.filter(|call| is_unnest(&call.funcname)) else { return };
+        if !star || select.op() != pb::SetOperation::SetopNone || range_fn.ordinality {
+            return;
+        }
+        let columns = insert.cols.iter().filter_map(|n| match &n.node {
+            Some(N::ResTarget(t)) => Some(t.name.as_str()),
+            _ => None,
+        });
+        for (arg, column) in call.args.iter().zip(columns) {
+            if let Some(position) = extract_param_position(arg) {
+                let column = TargetColumn {
+                    schema: (!relation.schemaname.is_empty()).then(|| relation.schemaname.clone()),
+                    table: relation.relname.clone(),
+                    column: column.to_string(),
+                };
+                let columns = &mut targets.entry(position).or_default().columns;
+                if !columns.contains(&column) {
+                    columns.push(column);
+                }
+            }
+        }
+    });
+    targets
+}
+
+/// The array parameter `node` reads an element of: a reference to a column
+/// that `unnest` made of the parameter, with or without casts.
+fn element_param(node: &pb::Node, analysis: &StatementAnalysis) -> Option<usize> {
+    match node.node.as_ref()? {
+        N::ColumnRef(column) => analysis
+            .column_ref_source(column.location)?
+            .array_param_number(),
+        N::TypeCast(cast) => element_param(cast.arg.as_deref()?, analysis),
+        _ => None,
+    }
+}
+
+/// The array parameters whose elements the statement expects to be NULL
+/// sometimes: it tests one with `IS [NOT] NULL` or gives it a fallback with
+/// `coalesce` or `nullif`, as [`infer_parameter_nullability_from_ast`] has it
+/// for a parameter itself.
+fn element_null_contexts(
+    parse_result: &pg_query::ParseResult,
+    analysis: &StatementAnalysis,
+) -> std::collections::HashSet<usize> {
+    fn mark(node: &pb::Node, analysis: &StatementAnalysis, found: &mut std::collections::HashSet<usize>) {
+        if let Some(position) = element_param(node, analysis) {
+            found.insert(position);
+        } else if let Some(N::AExpr(expr)) = &node.node {
+            for side in [&expr.lexpr, &expr.rexpr].into_iter().flatten() {
+                mark(side, analysis, found);
+            }
+        }
+    }
+
+    let mut found = std::collections::HashSet::new();
+    walk_statements(parse_result, &mut |node| match node {
+        N::CoalesceExpr(coalesce) => {
+            for arg in coalesce.args.iter().take(coalesce.args.len().saturating_sub(1)) {
+                mark(arg, analysis, &mut found);
+            }
+        }
+        N::NullTest(null_test) => {
+            if let Some(arg) = &null_test.arg {
+                mark(arg, analysis, &mut found);
+            }
+        }
+        N::AExpr(expr) if expr.kind() == pb::AExprKind::AexprNullif => {
+            if let Some(first) = &expr.lexpr {
+                mark(first, analysis, &mut found);
+            }
+        }
+        _ => {}
+    });
+    found
+}
+
+/// The columns each parameter is written to by INSERT and UPDATE, where
+/// `value_param` says which parameter a written value is.
+fn written_columns(
+    parse_result: &pg_query::ParseResult,
+    value_param: &dyn Fn(&pb::Node) -> Option<usize>,
+) -> HashMap<usize, ParamTargets> {
     // (position, column, whether this occurrence may become DEFAULT)
     let mut writes: Vec<(usize, TargetColumn, bool)> = Vec::new();
     // How often each parameter appears in the statement at all.
     let mut occurrences: HashMap<usize, usize> = HashMap::new();
 
     let mut record = |value: &pb::Node, relation: &pb::RangeVar, column: &str, in_values: bool| {
-        if let Some(position) = extract_param_position(value) {
+        if let Some(position) = value_param(value) {
             let bare = matches!(value.node, Some(N::ParamRef(_)));
             writes.push((
                 position,
@@ -1975,6 +2251,194 @@ mod tests {
             .into_iter()
             .map(|p| (p.name, p.nullable, p.inferred_type, p.has_default))
             .collect()
+    }
+
+    /// For a query written with `:name` parameters under the comment lines
+    /// `header`: each parameter's name and, for a field of a row group,
+    /// whether a row may hold NULL there.
+    fn row_fields_with(header: &str, sql: &str) -> Vec<(String, Option<bool>)> {
+        let parsed = crate::sql_parser::SqlParser::new()
+            .parse_content(
+                &format!("-- name: q :exec\n{header}{sql};\n"),
+                std::path::PathBuf::from("q.sql"),
+            )
+            .unwrap()
+            .remove(0);
+        let ast = parse(&parsed.postgres_sql);
+        let fixture = Fixture::new();
+        let introspector = fixture.introspector();
+        let analysis = introspector.analyze_statement("q", &ast);
+        introspector
+            .determine_parameter_info(
+                "q",
+                &parsed.parameters,
+                Some(&ast),
+                analysis.as_ref(),
+                parsed.parameters.len(),
+                true,
+            )
+            .into_iter()
+            .map(|p| {
+                // The array itself is never optional.
+                assert!(p.row_field.is_none() || !p.nullable, "{}", p.name);
+                (p.name, p.row_field.map(|field| field.nullable))
+            })
+            .collect()
+    }
+
+    fn row_fields(sql: &str) -> Vec<Option<bool>> {
+        row_fields_with("", sql).into_iter().map(|(_, field)| field).collect()
+    }
+
+    #[test]
+    fn a_group_read_by_one_unnest_is_rows() {
+        // Every parameter of the group in one call.
+        assert_eq!(
+            row_fields("select * from unnest(:t__a::int[], :t__b::text[]), teams where id = :id"),
+            vec![Some(false), Some(false), None]
+        );
+        assert_eq!(
+            row_fields("select pg_catalog.unnest(:only__a::int[])"),
+            vec![Some(false)]
+        );
+        // Used elsewhere as well, and next to an array of no group.
+        assert_eq!(
+            row_fields(
+                "select * from unnest(:t__a::int[], :other::int[], :t__b::text[]) \
+                 where :t__a::int[] is not null"
+            ),
+            vec![Some(false), None, Some(false)]
+        );
+        // Two groups, each in a call of its own.
+        assert_eq!(
+            row_fields(
+                "select * from unnest(:t__a::int[], :t__b::int[]) x, unnest(:u__a::int[]) y"
+            ),
+            vec![Some(false), Some(false), Some(false)]
+        );
+    }
+
+    #[test]
+    fn a_group_that_no_single_unnest_reads_is_not_rows() {
+        // Two calls: nothing says the arrays are as long as each other.
+        assert_eq!(
+            row_fields("select * from unnest(:t__a::int[]) x, unnest(:t__b::int[]) y"),
+            vec![None, None]
+        );
+        // One of the group is used some other way.
+        assert_eq!(
+            row_fields("select * from unnest(:t__a::int[]) x where x = any(:t__b::int[])"),
+            vec![None, None]
+        );
+        assert_eq!(
+            row_fields("select * from unnest(array_append(:t__a::int[], 1), :t__b::int[])"),
+            vec![None, None]
+        );
+        // No group: the name has to have both halves.
+        assert_eq!(
+            row_fields("select * from unnest(:a::int[], :b__::int[], :__c::int[])"),
+            vec![None, None, None]
+        );
+        // Some other function.
+        assert_eq!(row_fields("select cardinality(:t__a::int[])"), vec![None]);
+    }
+
+    #[test]
+    fn a_row_field_is_optional_when_only_written_to_nullable_columns() {
+        // users: id and name NOT NULL, bio nullable.
+        let unnest = "unnest(:u__id::int[], :u__name::text[], :u__bio::text[])";
+        let expected = vec![Some(false), Some(false), Some(true)];
+
+        assert_eq!(
+            row_fields(&format!(
+                "insert into users (id, name, bio) select t.id, t.name, t.bio \
+                 from {unnest} as t(id, name, bio)"
+            )),
+            expected
+        );
+        // `*` of the call alone is its arrays in order.
+        assert_eq!(
+            row_fields(&format!("insert into users (id, name, bio) select * from {unnest}")),
+            expected
+        );
+        // Through a CTE and a subquery, renamed and cast on the way.
+        assert_eq!(
+            row_fields(&format!(
+                "with input as (select * from {unnest} as t(id, name, bio)) \
+                 insert into users (id, name, bio) \
+                 select s.id, s.label, s.about::text \
+                 from (select i.id, i.name as label, i.bio as about from input i) s"
+            )),
+            expected
+        );
+        // UPDATE ... FROM; `id` is only compared.
+        assert_eq!(
+            row_fields(&format!(
+                "update users set name = t.name, bio = t.bio from {unnest} as t(id, name, bio) \
+                 where users.id = t.id"
+            )),
+            expected
+        );
+        // A NOT NULL column among the columns written.
+        assert_eq!(
+            row_fields(&format!(
+                "insert into users (id, name, bio) select t.id, t.bio, t.bio \
+                 from {unnest} as t(id, name, bio)"
+            )),
+            vec![Some(false), Some(false), Some(false)]
+        );
+        // An expression is a value of its own.
+        assert_eq!(
+            row_fields(&format!(
+                "insert into users (id, name, bio) select t.id, t.name, lower(t.bio) \
+                 from {unnest} as t(id, name, bio)"
+            )),
+            vec![Some(false), Some(false), Some(false)]
+        );
+        // `*` with anything else in FROM says nothing of positions.
+        assert_eq!(
+            row_fields(&format!(
+                "insert into users (id, name, bio) select * from {unnest} with ordinality"
+            )),
+            vec![Some(false), Some(false), Some(false)]
+        );
+    }
+
+    #[test]
+    fn a_row_field_is_optional_when_the_statement_expects_null() {
+        assert_eq!(
+            row_fields(
+                "insert into users (id, name, bio) \
+                 select t.id, coalesce(t.name, 'none'), nullif(t.bio, '') \
+                 from unnest(:u__id::int[], :u__name::text[], :u__bio::text[], :u__flag::bool[]) \
+                        as t(id, name, bio, flag) \
+                 where t.flag is not null"
+            ),
+            vec![Some(false), Some(true), Some(true), Some(true)]
+        );
+    }
+
+    #[test]
+    fn an_inferred_name_is_never_a_group() {
+        let info = param_info(
+            "select * from (select id as owner__id from users) u where owner__id = $1",
+            &[],
+            1,
+        );
+        assert_eq!(info[0].0, "owner_id");
+    }
+
+    #[test]
+    fn an_annotation_makes_a_row_field_optional() {
+        let fields = row_fields_with(
+            "-- @pgrpc_nullable(u__name)\n",
+            "select * from users join unnest(:u__id::int[], :u__name::text[]) as t(id, name) \
+             on users.id = t.id",
+        );
+        assert_eq!(
+            fields,
+            vec![("u__id".to_string(), Some(false)), ("u__name".to_string(), Some(true))]
+        );
     }
 
     /// The type each parameter takes from the column it is compared with.
