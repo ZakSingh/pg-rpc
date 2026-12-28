@@ -811,6 +811,100 @@ pub struct ItemRowProduct {
 The group is `Option<Struct>` when its columns come from the nullable side of an outer
 join; inside the struct, fields keep the nullability of their base table.
 
+### JSON columns
+
+A `json` / `jsonb` column is a `serde_json::Value`, unless the query builds the value
+itself. Then its keys are written in the query and its values have SQL types, and the
+column is decoded into generated types:
+
+```sql
+-- name: get_order :one
+select o.order_id,
+       coalesce((
+         select jsonb_agg(jsonb_build_object(
+                  'title', l.title,
+                  'quantity', l.quantity,
+                  'note', l.note,
+                  'total', l.quantity * l.unit_price)
+                order by l.position)
+         from order_line l where l.order_id = o.order_id), '[]') as lines
+from "order" o
+where o.order_id = :order_id;
+```
+
+```rust
+pub struct GetOrderLines {
+    pub title: String,
+    pub quantity: i32,
+    pub note: Option<String>,        // nullable on order_line: `null` in the JSON
+    pub total: rust_decimal::Decimal,
+}
+
+pub struct GetOrderRow {
+    pub order_id: i64,
+    pub lines: Vec<GetOrderLines>,   // not Option: the coalesce
+}
+```
+
+Structs are named after the query and the column, then the key: an object under the key
+`address` of `lines` is `GetOrderLinesAddress`. They derive `Serialize` and `Deserialize`.
+
+What is followed:
+
+| SQL | Rust |
+|---|---|
+| `jsonb_build_object('k', v, …)` with literal keys | a struct, one field per key |
+| `jsonb_agg(v)`, `jsonb_agg_strict(v)` | `Vec<T>`; `Vec<Option<T>>` when `v` is nullable (for `_strict`, only when `v` can be the JSON `null`) |
+| `… FILTER (WHERE p.id IS NOT NULL)` on an aggregate | what the filter proves holds for the values aggregated: over a `LEFT JOIN`, the columns of `p` are not `Option` because of the join |
+| `array_agg(v)`, `ARRAY[a, b]`, `ARRAY(SELECT …)` put into JSON | `Vec<T>`; `Vec<Option<T>>` when an element is nullable |
+| `jsonb_object_agg(k, v)` | `HashMap<String, T>` |
+| `jsonb_build_array(a, b)` | `(A, B)`; `Vec<T>` when every element has one shape |
+| `to_jsonb(v)`, `row_to_json(r)`, `array_to_json(a)` | the type of `v`; for a whole row (`to_jsonb(t)`), a struct of its columns |
+| `jsonb_strip_nulls(j)` | nullable fields become keys that may be missing (still `Option`) |
+| `coalesce(j, '[]')`, `CASE`, `UNION` | the shape of either side; a key only one side has is an `Option` |
+| `j -> 'key'`, `a \|\| b`, `j - 'key'` on JSON the query builds | the field, the merged object (or the array with one more element), the object without the key |
+
+The `json_` spellings are the same. Shapes are carried through CTEs, subqueries, views,
+and functions that return `json` / `jsonb`: a `LANGUAGE sql` function's last statement
+(the value returned, each value of a `SETOF`, or its `OUT` / `TABLE` columns), or every
+`RETURN` of a PL/pgSQL one. A `jsonb` variable is followed through its assignments: it
+starts as its default (`'{}'`, `'[]'`), and where two paths meet (`IF`, a loop that adds
+to it with `||`) it has either path's shape.
+
+A field has the Rust type its SQL type has everywhere else, when that type's serde impl
+reads what Postgres writes for it in JSON: integers, `numeric`, `bool`, text, `uuid`,
+enums, domains, composites and arrays of those. Floats (`"NaN"` and `"Infinity"` are
+written as strings) and `timestamptz` / `timestamp` / `date` are read by a codec from the
+generated `json_as` module, as fields and inside arrays alike. The type of a column, a
+cast, a literal, a function result, or arithmetic on numbers of one type is read off the
+query; for anything else (`l.quantity * l.unit_price` above) Postgres is asked, by
+preparing the statement (a query, or a view's definition) with the expression wrapped as
+`coalesce(expr, $n)` and reading the type it gives `$n`. A function's body cannot be
+asked about, so there such a value is a `serde_json::Value`.
+
+Whatever is not provably of one shape stays a `serde_json::Value`, at whatever depth it
+occurs: a stored `jsonb` column, a parameter, a key that is computed, `jsonb_set` and the
+other functions not in the table, and a type whose text form no serde impl reads
+(`bytea`, `inet`, `time`, `interval`, geometry). A field is `Option` exactly when the value it is built from is nullable by the
+[nullability analysis](#nullability-analysis); a `null` where the analysis is told
+otherwise (`@pgrpc_not_null` on a composite attribute that is in fact NULL) is a
+[decode error](#decode-errors), as it is for a column.
+
+Two things to know:
+
+- JSON has one number type. A `numeric` is read through the number `serde_json` parsed:
+  exact up to about 15 significant digits, and without the scale (`12.50` reads as
+  `12.5`). For exact reads enable `rust_decimal`'s `serde-with-arbitrary-precision`
+  feature, which turns on `serde_json`'s `arbitrary_precision`. A `numeric` that is
+  `NaN` or infinite, and a date or timestamp that is `infinity`, are written as strings
+  no Rust value of the type holds, and fail to decode.
+- An array column (`tags text[]`) is a `Vec<T>` here as it is everywhere else, so a NULL
+  element in a stored array fails to decode. Arrays the query builds know their NULLs.
+- A stored `jsonb` value can be the JSON `null` in a NOT NULL column. `->>` of such a
+  field is nullable, and under `jsonb_strip_nulls` its key may be missing.
+- A key written twice in one `jsonb_build_object` is reported (`RUST_LOG=pgrpc=warn`) and
+  the object left a `serde_json::Value`: only one of the two values is ever read.
+
 ### Usage
 
 Each query is a struct named after it (`get_author` and `GetAuthor` are both
@@ -1206,6 +1300,8 @@ API responses. However, it comes with numerous downsides:
 
 1. Lack of type safety. Composite and domain types add verbosity, but they also ensure you never return an invalid
    reponse back to the client. They also permit us to generate type definitions in Rust for function responses.
+   (JSON that a query or function builds with the JSON constructors is typed, see [JSON columns](#json-columns);
+   JSON that is stored is not.)
 2. Lower performance. Encoding JSON is more expensive than aggregating arrays. Additionally, sending JSON over the wire
    is slower, as it means re-sending all of the column names, and can't take advantage of the binary protocol, so we
    have to parse the JSON on the receiver end.

@@ -255,6 +255,7 @@ fn composite_shape(
                 label: field.name.clone(),
                 ty,
                 attrs,
+                json: None,
             }
         },
     )

@@ -46,6 +46,8 @@ mod pg_rel;
 mod pg_type;
 mod plpgsql_nullability;
 mod query_index;
+pub mod json_codegen;
+pub mod json_shape;
 pub mod query_introspector;
 mod read_only;
 pub mod rel_index;

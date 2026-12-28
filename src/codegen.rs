@@ -31,14 +31,266 @@ pub fn datetime_serde_reexport() -> TokenStream {
     // Unused in a module none of whose fields is a date or a timestamp.
     quote! {
         #[allow(unused_imports)]
-        pub use super::datetime_serde::{date_serde, timestamp_serde};
+        pub use super::datetime_serde::{date_serde, json_as, timestamp_serde};
     }
 }
+
+/// The `json_as` codecs: how a value inside JSON a query builds is read
+/// when Postgres does not write it the way the value's own serde impl
+/// reads. A float that is `NaN` or infinite is written as a string; a date
+/// or a time has a format of its own, which a `#[serde(with)]` on a struct
+/// field provides but nothing provides for an element of an array.
+///
+/// A codec is a type naming how to read another: `Seq<Opt<Float>>` reads a
+/// `Vec<Option<f64>>`. A field uses one through
+/// `#[serde(with = "json_as::As::<…>")]`, a column through `Via`.
+const JSON_AS_MODULE: &str = r#"
+pub mod json_as {
+    use serde::{Deserialize, Deserializer, Serialize, Serializer};
+    use std::marker::PhantomData;
+
+    /// `Self` reads and writes a `T` as Postgres writes it in JSON.
+    pub trait JsonAs<T> {
+        fn serialize<S: Serializer>(value: &T, serializer: S) -> Result<S::Ok, S::Error>;
+        fn deserialize<'de, D: Deserializer<'de>>(deserializer: D) -> Result<T, D::Error>;
+    }
+
+    /// For `#[serde(with = "json_as::As::<A>")]`.
+    pub struct As<A>(PhantomData<A>);
+
+    impl<A> As<A> {
+        pub fn serialize<T, S>(value: &T, serializer: S) -> Result<S::Ok, S::Error>
+        where
+            A: JsonAs<T>,
+            S: Serializer,
+        {
+            A::serialize(value, serializer)
+        }
+
+        pub fn deserialize<'de, T, D>(deserializer: D) -> Result<T, D::Error>
+        where
+            A: JsonAs<T>,
+            D: Deserializer<'de>,
+        {
+            A::deserialize(deserializer)
+        }
+    }
+
+    /// A `T` deserialized by the codec `A`.
+    pub struct Via<A, T>(pub T, PhantomData<A>);
+
+    impl<'de, A: JsonAs<T>, T> Deserialize<'de> for Via<A, T> {
+        fn deserialize<D: Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
+            A::deserialize(deserializer).map(|value| Via(value, PhantomData))
+        }
+    }
+
+    struct Ser<'a, A, T>(&'a T, PhantomData<A>);
+
+    impl<A: JsonAs<T>, T> Serialize for Ser<'_, A, T> {
+        fn serialize<S: Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
+            A::serialize(self.0, serializer)
+        }
+    }
+
+    /// The value's own serde impl.
+    pub struct Same;
+
+    impl<T: Serialize + for<'de> Deserialize<'de>> JsonAs<T> for Same {
+        fn serialize<S: Serializer>(value: &T, serializer: S) -> Result<S::Ok, S::Error> {
+            value.serialize(serializer)
+        }
+
+        fn deserialize<'de, D: Deserializer<'de>>(deserializer: D) -> Result<T, D::Error> {
+            T::deserialize(deserializer)
+        }
+    }
+
+    /// `float4` / `float8`: a number, or one of the strings `"NaN"`,
+    /// `"Infinity"` and `"-Infinity"`.
+    pub struct Float;
+
+    // Read through `serde_json::Value`, which knows a number however
+    // `serde_json` is configured to carry one (`arbitrary_precision`).
+    fn read_float<'de, D: Deserializer<'de>>(deserializer: D) -> Result<f64, D::Error> {
+        let not_a_float = |value: &serde_json::Value| serde::de::Error::custom(format!("{value} is not a float"));
+        match serde_json::Value::deserialize(deserializer)? {
+            serde_json::Value::Number(number) => {
+                number.as_f64().ok_or_else(|| not_a_float(&serde_json::Value::Number(number.clone())))
+            }
+            serde_json::Value::String(text) => match text.as_str() {
+                "NaN" => Ok(f64::NAN),
+                "Infinity" => Ok(f64::INFINITY),
+                "-Infinity" => Ok(f64::NEG_INFINITY),
+                _ => Err(not_a_float(&serde_json::Value::String(text))),
+            },
+            other => Err(not_a_float(&other)),
+        }
+    }
+
+    fn write_float<S: Serializer>(value: f64, serializer: S) -> Result<S::Ok, S::Error> {
+        if value.is_nan() {
+            serializer.serialize_str("NaN")
+        } else if value == f64::INFINITY {
+            serializer.serialize_str("Infinity")
+        } else if value == f64::NEG_INFINITY {
+            serializer.serialize_str("-Infinity")
+        } else {
+            serializer.serialize_f64(value)
+        }
+    }
+
+    impl JsonAs<f64> for Float {
+        fn serialize<S: Serializer>(value: &f64, serializer: S) -> Result<S::Ok, S::Error> {
+            write_float(*value, serializer)
+        }
+
+        fn deserialize<'de, D: Deserializer<'de>>(deserializer: D) -> Result<f64, D::Error> {
+            read_float(deserializer)
+        }
+    }
+
+    impl JsonAs<f32> for Float {
+        fn serialize<S: Serializer>(value: &f32, serializer: S) -> Result<S::Ok, S::Error> {
+            if value.is_finite() {
+                serializer.serialize_f32(*value)
+            } else {
+                write_float(f64::from(*value), serializer)
+            }
+        }
+
+        fn deserialize<'de, D: Deserializer<'de>>(deserializer: D) -> Result<f32, D::Error> {
+            read_float(deserializer).map(|value| value as f32)
+        }
+    }
+
+    /// `timestamptz`, as RFC 3339.
+    pub struct Timestamptz;
+
+    impl JsonAs<time::OffsetDateTime> for Timestamptz {
+        fn serialize<S: Serializer>(value: &time::OffsetDateTime, serializer: S) -> Result<S::Ok, S::Error> {
+            time::serde::rfc3339::serialize(value, serializer)
+        }
+
+        fn deserialize<'de, D: Deserializer<'de>>(deserializer: D) -> Result<time::OffsetDateTime, D::Error> {
+            time::serde::rfc3339::deserialize(deserializer)
+        }
+    }
+
+    /// `timestamp` without time zone.
+    pub struct Timestamp;
+
+    impl JsonAs<time::PrimitiveDateTime> for Timestamp {
+        fn serialize<S: Serializer>(value: &time::PrimitiveDateTime, serializer: S) -> Result<S::Ok, S::Error> {
+            super::timestamp_serde::serialize(value, serializer)
+        }
+
+        fn deserialize<'de, D: Deserializer<'de>>(deserializer: D) -> Result<time::PrimitiveDateTime, D::Error> {
+            super::timestamp_serde::deserialize(deserializer)
+        }
+    }
+
+    /// `date`.
+    pub struct Date;
+
+    impl JsonAs<time::Date> for Date {
+        fn serialize<S: Serializer>(value: &time::Date, serializer: S) -> Result<S::Ok, S::Error> {
+            super::date_serde::serialize(value, serializer)
+        }
+
+        fn deserialize<'de, D: Deserializer<'de>>(deserializer: D) -> Result<time::Date, D::Error> {
+            super::date_serde::deserialize(deserializer)
+        }
+    }
+
+    /// A value that can be `null`.
+    pub struct Opt<A>(PhantomData<A>);
+
+    impl<A: JsonAs<T>, T> JsonAs<Option<T>> for Opt<A> {
+        fn serialize<S: Serializer>(value: &Option<T>, serializer: S) -> Result<S::Ok, S::Error> {
+            value.as_ref().map(|value| Ser::<A, T>(value, PhantomData)).serialize(serializer)
+        }
+
+        fn deserialize<'de, D: Deserializer<'de>>(deserializer: D) -> Result<Option<T>, D::Error> {
+            Ok(Option::<Via<A, T>>::deserialize(deserializer)?.map(|value| value.0))
+        }
+    }
+
+    /// An array.
+    pub struct Seq<A>(PhantomData<A>);
+
+    impl<A: JsonAs<T>, T> JsonAs<Vec<T>> for Seq<A> {
+        fn serialize<S: Serializer>(value: &Vec<T>, serializer: S) -> Result<S::Ok, S::Error> {
+            serializer.collect_seq(value.iter().map(|value| Ser::<A, T>(value, PhantomData)))
+        }
+
+        fn deserialize<'de, D: Deserializer<'de>>(deserializer: D) -> Result<Vec<T>, D::Error> {
+            Ok(Vec::<Via<A, T>>::deserialize(deserializer)?.into_iter().map(|value| value.0).collect())
+        }
+    }
+
+    /// An object with any keys.
+    pub struct Map<A>(PhantomData<A>);
+
+    impl<A: JsonAs<T>, T> JsonAs<std::collections::HashMap<String, T>> for Map<A> {
+        fn serialize<S: Serializer>(
+            value: &std::collections::HashMap<String, T>,
+            serializer: S,
+        ) -> Result<S::Ok, S::Error> {
+            serializer.collect_map(value.iter().map(|(key, value)| (key, Ser::<A, T>(value, PhantomData))))
+        }
+
+        fn deserialize<'de, D: Deserializer<'de>>(
+            deserializer: D,
+        ) -> Result<std::collections::HashMap<String, T>, D::Error> {
+            Ok(std::collections::HashMap::<String, Via<A, T>>::deserialize(deserializer)?
+                .into_iter()
+                .map(|(key, value)| (key, value.0))
+                .collect())
+        }
+    }
+
+    /// An array of a fixed length: a codec per position.
+    macro_rules! tuple_codec {
+        ($(($codec:ident, $value:ident, $at:tt)),+) => {
+            impl<$($codec, $value),+> JsonAs<($($value,)+)> for ($($codec,)+)
+            where
+                $($codec: JsonAs<$value>),+
+            {
+                fn serialize<S: Serializer>(value: &($($value,)+), serializer: S) -> Result<S::Ok, S::Error> {
+                    ($(Ser::<$codec, $value>(&value.$at, PhantomData),)+).serialize(serializer)
+                }
+
+                fn deserialize<'de, D: Deserializer<'de>>(deserializer: D) -> Result<($($value,)+), D::Error> {
+                    let value = <($(Via<$codec, $value>,)+)>::deserialize(deserializer)?;
+                    Ok(($(value.$at.0,)+))
+                }
+            }
+        };
+    }
+
+    tuple_codec!((A0, T0, 0));
+    tuple_codec!((A0, T0, 0), (A1, T1, 1));
+    tuple_codec!((A0, T0, 0), (A1, T1, 1), (A2, T2, 2));
+    tuple_codec!((A0, T0, 0), (A1, T1, 1), (A2, T2, 2), (A3, T3, 3));
+    tuple_codec!((A0, T0, 0), (A1, T1, 1), (A2, T2, 2), (A3, T3, 3), (A4, T4, 4));
+    tuple_codec!((A0, T0, 0), (A1, T1, 1), (A2, T2, 2), (A3, T3, 3), (A4, T4, 4), (A5, T5, 5));
+    tuple_codec!((A0, T0, 0), (A1, T1, 1), (A2, T2, 2), (A3, T3, 3), (A4, T4, 4), (A5, T5, 5), (A6, T6, 6));
+    tuple_codec!((A0, T0, 0), (A1, T1, 1), (A2, T2, 2), (A3, T3, 3), (A4, T4, 4), (A5, T5, 5), (A6, T6, 6), (A7, T7, 7));
+    tuple_codec!((A0, T0, 0), (A1, T1, 1), (A2, T2, 2), (A3, T3, 3), (A4, T4, 4), (A5, T5, 5), (A6, T6, 6), (A7, T7, 7), (A8, T8, 8));
+    tuple_codec!((A0, T0, 0), (A1, T1, 1), (A2, T2, 2), (A3, T3, 3), (A4, T4, 4), (A5, T5, 5), (A6, T6, 6), (A7, T7, 7), (A8, T8, 8), (A9, T9, 9));
+    tuple_codec!((A0, T0, 0), (A1, T1, 1), (A2, T2, 2), (A3, T3, 3), (A4, T4, 4), (A5, T5, 5), (A6, T6, 6), (A7, T7, 7), (A8, T8, 8), (A9, T9, 9), (A10, T10, 10));
+    tuple_codec!((A0, T0, 0), (A1, T1, 1), (A2, T2, 2), (A3, T3, 3), (A4, T4, 4), (A5, T5, 5), (A6, T6, 6), (A7, T7, 7), (A8, T8, 8), (A9, T9, 9), (A10, T10, 10), (A11, T11, 11));
+}
+"#;
 
 /// Codegen for the shared `datetime_serde` module: the `date_serde` and
 /// `timestamp_serde` codecs for `time::Date` and `time::PrimitiveDateTime`.
 fn generate_datetime_serde_module() -> TokenStream {
+    let json_as: TokenStream = JSON_AS_MODULE.parse().expect("the json_as module is Rust");
     quote! {
+        #json_as
+
         /// Custom serde module for time::Date using YYYY-MM-DD format
         pub mod date_serde {
             use serde::{self, Deserialize, Deserializer, Serializer};
@@ -1278,26 +1530,36 @@ fn generate_query_code(
         (QueryType::One | QueryType::Opt | QueryType::Many, Some(columns)) => {
             // What one row is, how `row` is read, and how all `rows` are: a
             // single column is returned bare, several as a generated struct.
+            // JSON columns of a known shape get types of their own.
+            let (json_columns, json_structs) = json_column_types(query, columns, type_index);
+            let json_structs = quote! { #(#json_structs)* };
             let (row_type, row_struct, decode_row, decode_rows) = if columns.len() == 1 {
-                let scalar_type = get_column_type(&columns[0], type_index);
                 let decode = decode_err(&query.name, &columns[0].name, 0);
+                let (scalar_type, get) = match &json_columns[0] {
+                    Some(json) => (json.field_type(), json.get(&quote! { 0 })),
+                    None => (get_column_type(&columns[0], type_index), quote! { row.try_get(0) }),
+                };
                 let decode_row = quote! {
-                    row.try_get(0).map_err(#decode).map_err(#error_enum_name::from)
+                    #get.map_err(#decode).map_err(#error_enum_name::from)
                 };
                 let decode_rows = quote! {
                     rows.into_iter().map(|row| #decode_row).collect()
                 };
-                (scalar_type, quote! {}, decode_row, decode_rows)
+                (scalar_type, json_structs, decode_row, decode_rows)
             } else {
                 let struct_name = quote::format_ident!(
                     "{}Row",
                     crate::ident::sql_to_rs_string(&query.name, CaseType::Pascal)
                         .trim_start_matches("r#")
                 );
-                let row_struct = generate_row_struct(&struct_name, columns, type_index);
+                let row_struct = generate_row_struct(&struct_name, columns, &json_columns, type_index);
                 (
                     quote! { #struct_name },
-                    row_struct,
+                    quote! {
+                        #json_structs
+
+                        #row_struct
+                    },
                     quote! { #struct_name::try_from(row).map_err(#error_enum_name::from) },
                     quote! { #struct_name::decode_all(rows).map_err(#error_enum_name::from) },
                 )
@@ -1694,6 +1956,49 @@ fn generate_query_error_enum(
     )
 }
 
+/// For each result column that is JSON of a known shape, how it is read
+/// (`None` for every other column), and the structs those types are made
+/// of. They are named after the query and the column: `GetOrderLines` for
+/// column `lines` of `get_order`, `GetOrderLinesAddress` for an object
+/// under its key `address`.
+fn json_column_types(
+    query: &crate::query_introspector::IntrospectedQuery,
+    columns: &[crate::query_introspector::QueryColumn],
+    type_index: &TypeIndex,
+) -> (Vec<Option<crate::row_struct::JsonRead>>, Vec<TokenStream>) {
+    use crate::ident::{sql_to_rs_string, CaseType};
+
+    let pascal = |name: &str| {
+        sql_to_rs_string(name, CaseType::Pascal).trim_start_matches("r#").to_string()
+    };
+    let query_name = pascal(&query.name);
+    // The names the query's other types have: the query struct itself, its
+    // row (and the row's groups, which start with its name) and its error.
+    let row_name = format!("{query_name}Row");
+    let mut taken: BTreeSet<String> =
+        [query_name.clone(), row_name.clone(), format!("{query_name}Error")].into();
+
+    let mut structs = Vec::new();
+    let reads = columns
+        .iter()
+        .map(|column| {
+            let json = column.json.as_ref()?;
+            let mut name = format!("{query_name}{}", pascal(&column.name));
+            if name.starts_with(&row_name) {
+                name.push_str("Json");
+            }
+            let generated = crate::json_codegen::json_type(json, &name, type_index, &mut taken);
+            structs.extend(generated.structs);
+            Some(crate::row_struct::JsonRead {
+                ty: generated.ty,
+                nullable: column.nullable || json.nullable,
+                via: generated.via,
+            })
+        })
+        .collect();
+    (reads, structs)
+}
+
 /// Generate a row struct for query results, decoded by column name.
 ///
 /// Columns with double-underscore names (`prefix__field`) are automatically
@@ -1701,6 +2006,7 @@ fn generate_query_error_enum(
 fn generate_row_struct(
     struct_name: &proc_macro2::Ident,
     columns: &[crate::query_introspector::QueryColumn],
+    json_columns: &[Option<crate::row_struct::JsonRead>],
     type_index: &TypeIndex,
 ) -> TokenStream {
     use crate::ident::{sql_to_rs_string, CaseType};
@@ -1726,11 +2032,28 @@ fn generate_row_struct(
             // because of the join.
             let name = place.member.unwrap_or(&col.name);
             let nullable = col.nullable || (place.member.is_some() && col.nullable_due_to_join);
+            if let Some(json) = &json_columns[place.index] {
+                let json = crate::row_struct::JsonRead {
+                    ty: json.ty.clone(),
+                    nullable: json.nullable || nullable,
+                    via: json.via.clone(),
+                };
+                let attrs = field_serde_attrs(None, json.nullable, Some(name));
+                let with = json.serde_with();
+                return FieldParts {
+                    column: col.name.clone(),
+                    label: name.to_string(),
+                    ty: json.field_type(),
+                    attrs: quote! { #attrs #with },
+                    json: Some(json),
+                };
+            }
             FieldParts {
                 column: col.name.clone(),
                 label: name.to_string(),
                 ty: column_type(col.type_oid, nullable, type_index),
                 attrs: field_serde_attrs(type_index.get(&col.type_oid), nullable, Some(name)),
+                json: None,
             }
         },
     );

@@ -85,7 +85,7 @@ pub fn create_test_cargo_project_reporting(
         deadpool-postgres = "0.14"
         tokio = { version = "1.0", features = ["full"] }
         postgis-butmaintained = "0.12"
-        rust_decimal = "1"
+        rust_decimal = { version = "1", features = ["db-tokio-postgres"] }
         tracing = "0.1"
         uuid = { version = "1", features = ["serde", "v4"] }
         derive_more = { version = "2", features = ["full"] }

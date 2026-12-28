@@ -2017,6 +2017,8 @@ mod tests {
             is_strict: false,
             return_not_null: false,
             return_fields_not_null: Default::default(),
+            return_json: None,
+            return_json_rounds: 0,
             is_procedure: false,
             overloaded: false,
             definition: String::new(),
@@ -2276,6 +2278,8 @@ mod tests {
             is_strict: false,
             return_not_null: false,
             return_fields_not_null: Default::default(),
+            return_json: None,
+            return_json_rounds: 0,
             is_procedure: false,
             overloaded: false,
             definition: String::new(),
@@ -2296,6 +2300,7 @@ mod tests {
             default_is_null: false,
             nullable: true,
             nullable_due_to_join: false,
+            json: None,
         };
         FunctionIndex::from_fns([
             PgFn { return_type_oid: VOID_TYPE_OID, ..test_function(1, "notify") },
