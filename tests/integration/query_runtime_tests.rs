@@ -449,3 +449,64 @@ fn errors_are_classified_once_and_narrowed_per_query() {
         );
     });
 }
+
+/// A declared `:type` that says what is inferred anyway is reported, like a
+/// redundant annotation; one that overrules the inference is not.
+#[test]
+fn a_declared_query_type_that_is_inferred_anyway_is_reported() {
+    with_isolated_database_and_container(|client, _container, conn_string| {
+        execute_sql(
+            client,
+            "create schema q; create table q.thing (id int primary key, label text not null);",
+        )
+        .expect("schema");
+
+        let (_queries_dir, queries) = queries_config(indoc! {"
+            -- name: by_key :opt
+            select label from q.thing where id = :id;
+
+            -- name: all_of_them :many
+            select id from q.thing;
+
+            -- name: how_many :one
+            select count(*) from q.thing;
+
+            -- name: add :exec
+            insert into q.thing (id, label) values (:id, :label);
+
+            -- name: must_exist :one
+            select label from q.thing where id = :id;
+
+            -- name: at_most_one :opt
+            select label from q.thing where label = :label limit 1;
+
+            -- name: removed :execrows
+            delete from q.thing where id = :id;
+
+            -- name: undeclared
+            select id from q.thing;
+        "});
+
+        let out = tempfile::TempDir::new().expect("temp dir");
+        let diagnostics = pgrpc::PgrpcBuilder::new()
+            .connection_string(conn_string)
+            .output_path(out.path())
+            .queries_config(queries)
+            .build()
+            .expect("generation");
+
+        let redundant: Vec<(String, String)> = diagnostics.redundant_query_types();
+        let redundant: Vec<(&str, &str)> =
+            redundant.iter().map(|(query, kind)| (query.as_str(), kind.as_str())).collect();
+        assert_eq!(
+            redundant,
+            [
+                ("add", "exec"),
+                ("all_of_them", "many"),
+                ("at_most_one", "opt"),
+                ("by_key", "opt"),
+                ("how_many", "one"),
+            ]
+        );
+    });
+}

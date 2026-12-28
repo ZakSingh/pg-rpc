@@ -1,5 +1,5 @@
 //! What a run noticed that is worth telling its author but is not an error:
-//! annotations and casts that change nothing, functions that could be
+//! annotations, casts and query types that change nothing, functions that could be
 //! declared `STABLE`. Each is logged as it is found (`RUST_LOG=pgrpc=warn`)
 //! and counted here, for the summary [`crate::PgrpcBuilder::build`] prints
 //! and returns.
@@ -18,6 +18,7 @@ pub struct Diagnostics {
 struct Inner {
     redundant_annotations: usize,
     redundant_casts: Vec<(String, String, String)>,
+    redundant_query_types: Vec<(String, String)>,
     stable_hints: BTreeSet<String>,
     json_problems: usize,
 }
@@ -48,6 +49,18 @@ impl Diagnostics {
         ));
         let places = if places > 1 { format!(" (written {places} times)") } else { String::new() };
         log::warn!("{at}: {owner}: the cast `::{type_text}` on `{param}`{places} is redundant, the parameter has that type without it");
+    }
+
+    /// A query whose declared type (`:one`, `:opt`, `:many`, `:exec`) is the
+    /// one inferred for it without the declaration. Left in place it would
+    /// go on overruling the inference when the query changes.
+    pub(crate) fn redundant_query_type(&self, query: &str, query_type: &str, at: &str) {
+        self.inner
+            .lock()
+            .unwrap()
+            .redundant_query_types
+            .push((query.to_string(), query_type.to_string()));
+        log::warn!("{at}: query {query}: `:{query_type}` is redundant, it is already inferred");
     }
 
     /// A function (`schema.function`) that keeps a query from being read-only
@@ -85,6 +98,14 @@ impl Diagnostics {
         self.inner.lock().unwrap().redundant_casts.clone()
     }
 
+    /// The queries whose declared type is the inferred one, as (query, type):
+    /// `("get_user", "opt")`, in name order.
+    pub fn redundant_query_types(&self) -> Vec<(String, String)> {
+        let mut found = self.inner.lock().unwrap().redundant_query_types.clone();
+        found.sort();
+        found
+    }
+
     /// The functions that could be declared `STABLE`, in name order.
     pub fn stable_hints(&self) -> Vec<String> {
         self.inner.lock().unwrap().stable_hints.iter().cloned().collect()
@@ -94,12 +115,16 @@ impl Diagnostics {
     pub(crate) fn summary(&self) -> Vec<String> {
         let inner = self.inner.lock().unwrap();
         let mut notes = Vec::new();
-        if inner.redundant_annotations > 0 || !inner.redundant_casts.is_empty() {
+        if inner.redundant_annotations > 0
+            || !inner.redundant_casts.is_empty()
+            || !inner.redundant_query_types.is_empty()
+        {
             notes.push(format!(
-                "pgrpc: {} @pgrpc annotation(s) and {} parameter cast(s) are redundant \
-                 (already inferred); run with RUST_LOG=pgrpc=warn to list them",
+                "pgrpc: {} @pgrpc annotation(s), {} parameter cast(s) and {} query type(s) are \
+                 redundant (already inferred); run with RUST_LOG=pgrpc=warn to list them",
                 inner.redundant_annotations,
-                inner.redundant_casts.len()
+                inner.redundant_casts.len(),
+                inner.redundant_query_types.len()
             ));
         }
         if inner.json_problems > 0 {

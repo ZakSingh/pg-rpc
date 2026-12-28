@@ -215,45 +215,53 @@ impl<'a> QueryIntrospector<'a> {
         let analysis = ast.and_then(|ast| self.analyze_statement(&parsed.name, ast));
         let analysis = analysis.as_ref();
 
-        // Determine the final query type: use explicit if specified, otherwise infer
-        let final_query_type = match &parsed.explicit_query_type {
-            Some(explicit) => {
-                log::info!(
-                    "Query '{}' has explicit type: {:?}",
-                    parsed.name,
-                    explicit
-                );
-                explicit.clone()
-            }
-            None => {
-                // Infer cardinality from SQL structure and database constraints
-                let analyzer =
-                    CardinalityAnalyzer::new(self.rel_index).with_fn_index(Some(self.fn_index));
-                let inferred = match ast {
-                    Some(ast) => analyzer.infer_parsed(&ast.protobuf),
-                    None => Err(anyhow::anyhow!("SQL did not parse")),
-                };
-                match inferred {
-                    Ok(inference) => {
-                        log::info!(
-                            "Inferred {:?} for '{}': {:?} (confidence: {:?})",
-                            inference.cardinality,
-                            parsed.name,
-                            inference.reason,
-                            inference.confidence
-                        );
-                        inference.cardinality.into()
-                    }
-                    Err(e) => {
+        // Infer cardinality from SQL structure and database constraints.
+        // Anything unproven is `:many`.
+        let inferred_query_type = {
+            let analyzer =
+                CardinalityAnalyzer::new(self.rel_index).with_fn_index(Some(self.fn_index));
+            let inferred = match ast {
+                Some(ast) => analyzer.infer_parsed(&ast.protobuf),
+                None => Err(anyhow::anyhow!("SQL did not parse")),
+            };
+            match inferred {
+                Ok(inference) => {
+                    log::info!(
+                        "Inferred {:?} for '{}': {:?} (confidence: {:?})",
+                        inference.cardinality,
+                        parsed.name,
+                        inference.reason,
+                        inference.confidence
+                    );
+                    inference.cardinality.into()
+                }
+                Err(e) => {
+                    if parsed.explicit_query_type.is_none() {
                         log::warn!(
                             "Failed to infer cardinality for '{}': {}. Defaulting to :many",
                             parsed.name,
                             e
                         );
-                        QueryType::Many
                     }
+                    QueryType::Many
                 }
             }
+        };
+
+        // The type the author wrote wins. One that says what is inferred
+        // anyway changes nothing, and is reported like a redundant annotation.
+        let final_query_type = match &parsed.explicit_query_type {
+            Some(explicit) => {
+                if *explicit == inferred_query_type {
+                    self.diagnostics.redundant_query_type(
+                        &parsed.name,
+                        explicit.as_str(),
+                        &format!("{}:{}", parsed.file_path.display(), parsed.line_number),
+                    );
+                }
+                explicit.clone()
+            }
+            None => inferred_query_type,
         };
         // Use rust-postgres prepare() to get statement metadata
         // This works for ALL query types including CTEs with data-modifying statements

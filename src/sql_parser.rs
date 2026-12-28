@@ -21,6 +21,19 @@ pub enum QueryType {
     ExecRows,
 }
 
+impl QueryType {
+    /// The type as written after a query's name, without the colon.
+    pub fn as_str(&self) -> &'static str {
+        match self {
+            QueryType::One => "one",
+            QueryType::Opt => "opt",
+            QueryType::Many => "many",
+            QueryType::Exec => "exec",
+            QueryType::ExecRows => "execrows",
+        }
+    }
+}
+
 impl FromStr for QueryType {
     type Err = anyhow::Error;
 
