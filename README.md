@@ -249,7 +249,7 @@ query file):
 | Annotation | Where | Effect |
 |---|---|---|
 | `@pgrpc_not_null` | view column, composite attribute, function returning a single value | This column / the return value is never NULL |
-| `@pgrpc_not_null(a, b)` | view, composite type, function (`OUT` / `TABLE` params), query | The named columns are never NULL |
+| `@pgrpc_not_null(a, b)` | view, composite type, function (`OUT` / `TABLE` params), query | The named columns are never NULL. In a query a name may also be a `:parameter`, which is then required |
 | `@pgrpc_not_null(*)` | standalone composite type | Every attribute is never NULL |
 | `@pgrpc_nullable` | composite attribute | Exception to the type's `@pgrpc_not_null(*)` |
 | `@pgrpc_nullable(a, b)` | query; composite type | Query: make the named parameters `Option<T>`; for a field of a [row group](#parameter-groups), the field in each row. Type: exceptions to its `@pgrpc_not_null(*)` |
@@ -632,6 +632,12 @@ error listing every definition.
   cannot prove it. Naming a column that is not in the result is an error. A warning is
   logged if the column provably comes from the nullable side of an outer join, or if
   the analysis already proves it NOT NULL (the annotation is redundant).
+- `-- @pgrpc_not_null(param1)` - the same tag makes a `:parameter` required where it is
+  inferred nullable: one written to a nullable column that the caller always has a value
+  for, say. `DEFAULT` then never stands in for it. It works on a field of a
+  [row group](#parameter-groups) too. A name that is both a result column and a
+  parameter, or neither, is an error; so is naming a parameter in both tags. Redundant
+  when the parameter is required anyway.
 - `-- @pgrpc_nullable(param1, param2)` - make parameters `Option<T>`. Naming something
   that is not a `:parameter` of the query is an error. Not needed, and warned about as
   redundant, for a parameter that is already inferred nullable: one written to a
@@ -753,6 +759,9 @@ A field is `Option` in each row, and its array is sent with NULL elements, when
   `IS NOT NULL`, or given a fallback with `coalesce` or `nullif`; or
 - `@pgrpc_nullable(touches__referrer_url)` says so, for what those rules do not see (a
   field passed through an expression, or to a function).
+
+`@pgrpc_not_null(touches__referrer_url)` does the opposite: the field is required
+whatever the statement does with it.
 
 The array itself is never optional: no rows is an empty slice.
 

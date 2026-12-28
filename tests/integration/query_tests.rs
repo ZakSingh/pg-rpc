@@ -26,7 +26,7 @@ UPDATE users SET name = :name, email = :email WHERE id = :user_id;
     assert_eq!(get_user.explicit_query_type, Some(pgrpc::sql_parser::QueryType::One));
     assert_eq!(get_user.parameters.len(), 1);
 
-    if let pgrpc::sql_parser::ParameterSpec::Named { name, position, nullable } = &get_user.parameters[0] {
+    if let pgrpc::sql_parser::ParameterSpec::Named { name, position, nullable, .. } = &get_user.parameters[0] {
         assert_eq!(name, "user_id");
         assert_eq!(*position, 1);
         assert!(!(*nullable));

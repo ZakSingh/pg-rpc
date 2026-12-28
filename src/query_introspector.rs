@@ -331,6 +331,13 @@ impl<'a> QueryIntrospector<'a> {
             }
         }
 
+        // `@pgrpc_not_null` names result columns and `:parameters` alike.
+        let is_parameter = |name: &String| {
+            parsed.parameters.iter().any(
+                |spec| matches!(spec, ParameterSpec::Named { name: param, .. } if param == name),
+            )
+        };
+
         // Get return columns using statement metadata
         let mut inferred_columns = None;
         let return_columns = match final_query_type {
@@ -353,12 +360,21 @@ impl<'a> QueryIntrospector<'a> {
                 // anywhere the user's invariants are stronger than the SQL.
                 if !parsed.not_null_annotations.is_empty() {
                     for name in &parsed.not_null_annotations {
-                        if !cols.iter().any(|col| &col.name == name) {
-                            anyhow::bail!(
-                                "query {}: @pgrpc_not_null names `{}`, which is not a result column",
+                        let is_column = cols.iter().any(|col| &col.name == name);
+                        match (is_column, is_parameter(name)) {
+                            (true, true) => anyhow::bail!(
+                                "query {}: @pgrpc_not_null names `{}`, which is both a result column \
+                                 and a parameter; rename one",
                                 parsed.name,
                                 name
-                            );
+                            ),
+                            (false, false) => anyhow::bail!(
+                                "query {}: @pgrpc_not_null names `{}`, which is neither a result \
+                                 column nor a parameter",
+                                parsed.name,
+                                name
+                            ),
+                            _ => {}
                         }
                     }
                     for col in &mut cols {
@@ -387,7 +403,18 @@ impl<'a> QueryIntrospector<'a> {
                 }
                 Some(cols)
             }
-            QueryType::Exec | QueryType::ExecRows => None,
+            QueryType::Exec | QueryType::ExecRows => {
+                // No result columns: every name has to be a parameter.
+                if let Some(name) = parsed.not_null_annotations.iter().find(|name| !is_parameter(name)) {
+                    anyhow::bail!(
+                        "query {}: @pgrpc_not_null names `{}`, which is not a parameter, and the \
+                         query returns no columns",
+                        parsed.name,
+                        name
+                    );
+                }
+                None
+            }
         };
 
         if let Some(ast) = ast {
@@ -971,6 +998,9 @@ impl<'a> QueryIntrospector<'a> {
                 Some(ParameterSpec::Positional { .. }) => (None, false, true),
                 None => (None, false, true),
             };
+            // `@pgrpc_not_null` on the parameter: required, whatever the
+            // statement does with it.
+            let explicit_not_null = matches!(spec, Some(ParameterSpec::Named { not_null: true, .. }));
 
             // Priority 2: the compared column's name. Priority 3: a fallback.
             let has_column = compared_column.is_some();
@@ -1007,12 +1037,17 @@ impl<'a> QueryIntrospector<'a> {
                 if report && explicit_nullable && inferred_nullable {
                     self.diagnostics.redundant_nullable(&format!("query {query_name}"), &name);
                 }
+                if report && explicit_not_null && !inferred_nullable {
+                    self.diagnostics.redundant_not_null(&format!("query {query_name}"), &name);
+                }
                 param_info.push(ParamInfo {
                     name,
                     nullable: false,
                     inferred_type,
                     has_default: false,
-                    row_field: Some(RowField { nullable: explicit_nullable || inferred_nullable }),
+                    row_field: Some(RowField {
+                        nullable: !explicit_not_null && (explicit_nullable || inferred_nullable),
+                    }),
                 });
                 inferred_name.push(inferred);
                 continue;
@@ -1021,12 +1056,16 @@ impl<'a> QueryIntrospector<'a> {
             if report && explicit_nullable && nullable {
                 self.diagnostics.redundant_nullable(&format!("query {query_name}"), &name);
             }
+            if report && explicit_not_null && !nullable {
+                self.diagnostics.redundant_not_null(&format!("query {query_name}"), &name);
+            }
 
             param_info.push(ParamInfo {
                 name,
-                nullable: explicit_nullable || nullable,
+                nullable: !explicit_not_null && (explicit_nullable || nullable),
                 inferred_type,
-                has_default,
+                // A required parameter is always sent: DEFAULT never stands in.
+                has_default: has_default && !explicit_not_null,
                 row_field: None,
             });
             inferred_name.push(inferred);
@@ -2257,6 +2296,20 @@ mod tests {
     /// `header`: each parameter's name and, for a field of a row group,
     /// whether a row may hold NULL there.
     fn row_fields_with(header: &str, sql: &str) -> Vec<(String, Option<bool>)> {
+        annotated_params(header, sql)
+            .into_iter()
+            .map(|(name, nullable, field)| {
+                // The array itself is never optional.
+                assert!(field.is_none() || !nullable, "{name}");
+                (name, field)
+            })
+            .collect()
+    }
+
+    /// For a query written with `:name` parameters under the comment lines
+    /// `header`: each parameter's name, whether it is optional, and what
+    /// `row_fields_with` says of it.
+    fn annotated_params(header: &str, sql: &str) -> Vec<(String, bool, Option<bool>)> {
         let parsed = crate::sql_parser::SqlParser::new()
             .parse_content(
                 &format!("-- name: q :exec\n{header}{sql};\n"),
@@ -2278,12 +2331,31 @@ mod tests {
                 true,
             )
             .into_iter()
-            .map(|p| {
-                // The array itself is never optional.
-                assert!(p.row_field.is_none() || !p.nullable, "{}", p.name);
-                (p.name, p.row_field.map(|field| field.nullable))
-            })
+            .map(|p| (p.name, p.nullable, p.row_field.map(|field| field.nullable)))
             .collect()
+    }
+
+    #[test]
+    fn not_null_makes_a_parameter_required() {
+        // users: bio is nullable, id and status have defaults.
+        let sql = "insert into users (id, name, bio) values (:id, :name, coalesce(:bio, :fallback))";
+        let optional = |header: &str| -> Vec<bool> {
+            annotated_params(header, sql).into_iter().map(|(_, nullable, _)| nullable).collect()
+        };
+        // id: DEFAULT can stand in; bio: has a fallback; the fallback itself: required.
+        assert_eq!(optional(""), vec![true, false, true, false]);
+        assert_eq!(optional("-- @pgrpc_not_null(id)\n"), vec![false, false, true, false]);
+        assert_eq!(optional("-- @pgrpc_not_null(id, bio)\n"), vec![false, false, false, false]);
+
+        // A field of a row group, inferred optional from the column it is written to.
+        let rows = "insert into users (id, name, bio) select * \
+                    from unnest(:u__id::int[], :u__name::text[], :u__bio::text[])";
+        assert_eq!(row_fields(rows), vec![Some(false), Some(false), Some(true)]);
+        let fields: Vec<_> = row_fields_with("-- @pgrpc_not_null(u__bio)\n", rows)
+            .into_iter()
+            .map(|(_, field)| field)
+            .collect();
+        assert_eq!(fields, vec![Some(false), Some(false), Some(false)]);
     }
 
     fn row_fields(sql: &str) -> Vec<Option<bool>> {
@@ -2672,6 +2744,7 @@ mod tests {
             name: "id".to_string(),
             position: 2,
             nullable: false,
+            not_null: false,
         }];
         let info = param_info("SELECT * FROM users WHERE id > $1 AND name = $2", &specs, 2);
         let names: Vec<&str> = info.iter().map(|i| i.0.as_str()).collect();
