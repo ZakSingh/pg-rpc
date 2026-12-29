@@ -234,6 +234,10 @@ impl PgrpcBuilder {
     /// error. Parameters are never captured, so secrets passed to a query
     /// stay out of logs and traces.
     ///
+    /// The span's target is `pgrpc`, not the module the query was generated
+    /// into: a layer or filter that looks for query spans matches that one
+    /// target, wherever the queries of a workspace live.
+    ///
     /// Users must add `tracing = "0.1"` to their Cargo.toml when this is enabled.
     pub fn enable_tracing(mut self, enabled: bool) -> Self {
         self.config.tracing = enabled;
