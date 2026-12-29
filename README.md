@@ -95,7 +95,7 @@ Everything is set through `PgrpcBuilder`.
 | `exception` | | Name a SQLSTATE: `("P0001", "Custom application error")` |
 | `enable_task_queue` | off | Schema of the task payload types; `task_queue_table_schema`, `task_queue_table_name`, `task_queue_task_name_column` and `task_queue_payload_column` override the `mq.task` / `task_name` / `payload` defaults (see [Task Queue Integration](#task-queue-integration)) |
 | `enable_errors` | off | Schema of the typed error payloads; `raise_function` overrides `core.raise_error` (see [Typed errors](#typed-errors)) |
-| `enable_tracing` | `false` | Run each query inside a `tracing` span named `queries.name` (INFO), covering its round trips to the database. Arguments are never recorded. Requires `tracing = "0.1"` |
+| `enable_tracing` | `false` | Run each query inside a `tracing` span named `queries.name` (INFO, target `pgrpc` whichever crate the query is generated into), covering its round trips to the database. Arguments are never recorded. Requires `tracing = "0.1"` |
 
 There is no list of schemas to generate. A type is generated when something uses it:
 every type a query takes or returns (wherever it lives, and the types it is made of), and

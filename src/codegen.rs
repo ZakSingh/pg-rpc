@@ -1653,9 +1653,11 @@ fn generate_query_code(
     };
     // The span is named `queries.<query_name>`, at INFO like
     // `#[tracing::instrument]`'s. It covers the round trips to the database.
+    // Its target is `pgrpc` whichever crate the query is generated into, so
+    // that one filter finds every query's span.
     let span_arg = if config.tracing {
         let span_name = format!("queries.{}", query.name);
-        quote! { tracing::info_span!(#span_name), }
+        quote! { tracing::info_span!(target: "pgrpc", #span_name), }
     } else {
         quote! {}
     };

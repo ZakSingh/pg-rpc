@@ -108,7 +108,7 @@ fn a_query_runs_in_its_span() {
         let generated = project.path().join("src/generated");
 
         let unit = read_pretty(generated.join("queries/count_spanned.rs"));
-        assert!(unit.contains(r#"tracing::info_span!("queries.count_spanned")"#), "{unit}");
+        assert!(unit.contains(r#"tracing::info_span!(target : "pgrpc", "queries.count_spanned")"#), "{unit}");
         assert!(!unit.contains("instrument"), "{unit}");
         let runtime = read_pretty(generated.join("runtime.rs"));
         assert_eq!(runtime.matches(".instrument(span)").count(), 3, "{runtime}");
@@ -126,6 +126,7 @@ fn a_query_runs_in_its_span() {
                 #[derive(Clone, Default)]
                 struct Names {
                     created: Arc<Mutex<Vec<&'static str>>>,
+                    targets: Arc<Mutex<Vec<&'static str>>>,
                     entered: Arc<Mutex<Vec<u64>>>,
                 }
 
@@ -136,6 +137,7 @@ fn a_query_runs_in_its_span() {
                     fn new_span(&self, span: &Attributes<'_>) -> Id {
                         let mut created = self.created.lock().unwrap();
                         created.push(span.metadata().name());
+                        self.targets.lock().unwrap().push(span.metadata().target());
                         Id::from_u64(created.len() as u64)
                     }
                     fn record(&self, _: &Id, _: &Record<'_>) {}
@@ -158,10 +160,13 @@ fn a_query_runs_in_its_span() {
     let created = names.created.lock().unwrap().clone();
     let ours: Vec<&str> = created.iter().copied().filter(|name| name.starts_with("queries.")).collect();
     assert_eq!(ours, ["queries.add_spanned", "queries.count_spanned", "queries.spanned_ids"]);
-    // Each was entered: the work happened inside it.
+    // Each was entered: the work happened inside it. And each has the one
+    // target, not this crate's module path.
     let entered = names.entered.lock().unwrap().clone();
+    let targets = names.targets.lock().unwrap().clone();
     for (index, name) in created.iter().enumerate() {
         if name.starts_with("queries.") {
+            assert_eq!(targets[index], "pgrpc", "{name}");
             assert!(entered.contains(&(index as u64 + 1)), "{name} was never entered");
         }
     }
