@@ -806,6 +806,15 @@ impl<'a> QueryIntrospector<'a> {
                     .get(&col.name)
                     .copied()
                     .or_else(|| self.source_type(output.source?))
+                    // A computed value of a domain type (a scalar subquery
+                    // over a domain column, a `coalesce` of two): Postgres
+                    // reports the base type. Nothing else the analyzer
+                    // says about a type is taken over what Postgres says.
+                    .or_else(|| {
+                        output.ty.filter(|ty| {
+                            *ty != col.type_oid && self.composite_index.base_type(*ty) == col.type_oid
+                        })
+                    })
                     .unwrap_or(col.type_oid);
                 log::debug!(
                     "[REFINE] Column '{}': nullable={} (join_nullable={}), type_oid={} -> {}",
