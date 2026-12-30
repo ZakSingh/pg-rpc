@@ -632,6 +632,9 @@ pub struct OutputColumn {
     pub nullability: ColumnNullability,
     /// Set when the column is a plain reference to a catalog column.
     pub source: Option<ColumnSource>,
+    /// The type of a computed column, when its expression says it: a
+    /// column without a `source` whose type the analyzer could tell.
+    pub ty: Option<OID>,
     /// Set when the column is JSON the statement builds: its shape.
     pub json: Option<JsonNode>,
 }
@@ -1045,6 +1048,7 @@ impl<'a> ViewNullabilityAnalyzer<'a> {
                     name,
                     nullability: col.cn,
                     source: col.source,
+                    ty: col.ty,
                     json: col.json.map(|json| (*json).clone()),
                 })
                 .collect()
@@ -3448,7 +3452,10 @@ impl<'a> ViewNullabilityAnalyzer<'a> {
                 if results.clone().count() != case.args.len() {
                     return None;
                 }
-                self.common_type(results.chain(case.defresult.as_deref()))
+                let ty = self.common_type(results.chain(case.defresult.as_deref()))?;
+                // Without an ELSE the result may be an untyped NULL, which
+                // has the others resolved under their domains.
+                Some(if case.defresult.is_some() { ty } else { catalog.base_type(ty) })
             }
             N::SqlvalueFunction(svf) => match svf.op() {
                 SqlValueFunctionOp::SvfopCurrentTimestamp

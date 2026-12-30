@@ -469,7 +469,7 @@ fn a_mapped_domain_is_reexported_and_sent_in_every_position() {
 
     // Inside a composite, where the field's type is the domain.
     let tagged = Tagged { slug: Some(home.clone()), weight: Some(1) };
-    assert_eq!(queries::EchoTagged { tagged: &tagged }.exec(&client).await.expect("composite"), Some("home".to_string()));
+    assert_eq!(queries::EchoTagged { tagged: &tagged }.exec(&client).await.expect("composite"), Some(home.clone()));
 
     // The CHECK is the database's to enforce, and is a typed error.
     let shouting = Slug("LOUD".to_string());
@@ -477,5 +477,76 @@ fn a_mapped_domain_is_reexported_and_sent_in_every_position() {
     assert_eq!(err.as_db_error().and_then(|db| db.constraint()), Some("slug_lowercase"), "{err:?}");
 "#,
         );
+    });
+}
+
+/// A computed column keeps the domain its expression has. Postgres reports
+/// the base type of every domain column, so the generator takes the domain
+/// from the expression, and only where Postgres would give it.
+#[test]
+fn a_computed_column_keeps_its_domain() {
+    with_isolated_database_and_container(|client, _container, conn_string| {
+        execute_sql(
+            client,
+            r#"
+            create domain object_path as text check (value <> '');
+            create table product (product_id int primary key);
+            create table product_image (
+                product_id    int references product,
+                path          object_path not null,
+                alt_path      object_path,
+                display_order int
+            );
+            "#,
+        )
+        .expect("schema");
+
+        let (_queries_dir, queries) = queries_config(indoc! {"
+            -- name: computed :many
+            select (select pi.path from product_image pi
+                    where pi.product_id = p.product_id
+                    order by pi.display_order limit 1) as sub,
+                   d.through,
+                   coalesce(d.alt_path, d.path) as both,
+                   coalesce(d.alt_path, 'none') as literal,
+                   case when d.display_order > 0 then d.path end as no_else,
+                   case when d.display_order > 0 then d.path else d.alt_path end as with_else,
+                   (select max(pi.path) from product_image pi) as biggest
+            from product p
+            join (select x.*, (select y.path from product_image y limit 1) as through
+                  from product_image x) d using (product_id);
+        "});
+        let project = generate_project(conn_string, |b| b.queries_config(queries));
+        let code = read_pretty(project.path().join("src/generated/queries/computed.rs"));
+
+        // The domain, as `pg_typeof` says.
+        for field in ["sub", "through", "with_else"] {
+            let expected = format!("pub {field}: Option<super::public::ObjectPath>,");
+            assert!(code.contains(&expected), "{field}:\n{code}");
+        }
+        assert!(code.contains("pub both: super::public::ObjectPath,"), "{code}");
+        // The base type: an untyped literal (the NULL of a missing ELSE is
+        // one) resolves the others under their domains, and `max` is a
+        // function of the base type.
+        assert!(code.contains("pub literal: String,"), "{code}");
+        for field in ["no_else", "biggest"] {
+            let expected = format!("pub {field}: Option<String>,");
+            assert!(code.contains(&expected), "{field}:\n{code}");
+        }
+
+        for (expr, expected) in [
+            ("(select pi.path from product_image pi limit 1)", "object_path"),
+            ("coalesce(d.alt_path, d.path)", "object_path"),
+            ("coalesce(d.alt_path, 'none')", "text"),
+            ("case when true then d.path end", "text"),
+            ("case when true then d.path else d.alt_path end", "object_path"),
+            ("(select max(pi.path) from product_image pi)", "text"),
+        ] {
+            let sql = format!(
+                "select pg_typeof({expr})::text from (select null::object_path as path, null::object_path as alt_path) d"
+            );
+            let actual: String = client.query_one(&sql, &[]).expect("pg_typeof").get(0);
+            assert_eq!(actual, expected, "{expr}");
+        }
     });
 }
